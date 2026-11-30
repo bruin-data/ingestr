@@ -1704,7 +1704,7 @@ func oracleColumnUsesLOB(col schema.Column) bool {
 // of its region table per value, which dominated insert CPU.
 func insertPlaceholder(dt arrow.DataType, pos int) string {
 	if ts, ok := underlyingType(dt).(*arrow.TimestampType); ok && ts.TimeZone != "" {
-		return fmt.Sprintf("FROM_TZ(:%d, 'UTC')", pos)
+		return fmt.Sprintf("FROM_TZ(CAST(:%d AS TIMESTAMP(9)), 'UTC')", pos)
 	}
 	return fmt.Sprintf(":%d", pos)
 }
