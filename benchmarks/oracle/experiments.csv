@@ -3,3 +3,4 @@ iteration,experiment,result_100k,result_1m,gain,decision
 1,"Source reports enforced (ENABLED+VALIDATED) Oracle PKs as unique so replace skips the 40s staging dedup MERGE","4.1-6.3s","30.6-33.8s","~2.3x on 1M",keep
 2,"Dest binds dates/timestamps as go-ora TIMESTAMP and wraps zoned columns in FROM_TZ(:n,'UTC'), avoiding go-ora's per-value linear scan of its timezone table (47% of client CPU)","3.9-6.7s","35-39s (client CPU 21s -> 10.5s)","none e2e (dest server conventional INSERT is the bottleneck); halves ingestr CPU",keep
 3,"Source sets go-ora PREFETCH_ROWS=5000 by default (was 25 rows per round trip)","4.2-6.0s","36-39s e2e; isolated source read (oracle->duckdb) 11.5s -> 2.5s","4.6x source read; none e2e until dest is faster",keep
+5,"Create _ingestr_run_id as VARCHAR2(64 CHAR) instead of CLOB (run ids are 32-hex tokens)","1.7s","54-128s (noise)","neutral alone under noise; removes a LOB write per row and unblocks direct-path loads (LOBs cannot be streamed)",keep
