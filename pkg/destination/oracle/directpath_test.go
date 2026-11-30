@@ -1,7 +1,9 @@
 package oracle
 
 import (
+	"encoding/binary"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,13 +96,65 @@ func TestDirectPathBatchEncoding(t *testing.T) {
 	require.NotNil(t, plan)
 	assert.Equal(t, []string{"ID", "NAME", "AMOUNT", "RATIO", "AT"}, plan.names)
 
-	rows, _, ok := encodeDirectPathBatch(plan, record)
+	stream, _, ok := encodeDirectPathBatch(plan, record)
 	require.True(t, ok)
+	rows := parseDirectPathStream(t, stream)
 	require.Len(t, rows, 3)
+	require.Len(t, rows[0], 5)
 	assert.Equal(t, []byte("ééé"), rows[0][1])
 	assert.Nil(t, rows[1][1], "empty strings load as NULL")
 	assert.Nil(t, rows[2][1])
 	assert.Equal(t, []byte{0x3f, 0x02, 0x66}, rows[0][2], "-0.99")
+}
+
+func parseDirectPathStream(t *testing.T, stream []byte) [][][]byte {
+	t.Helper()
+	var rows [][][]byte
+	for len(stream) > 0 {
+		require.Equal(t, byte(0x3C), stream[0])
+		rowLen := int(binary.BigEndian.Uint16(stream[1:3]))
+		row, cols := stream[4:rowLen], int(stream[3])
+		var values [][]byte
+		for range cols {
+			switch {
+			case row[0] == 0xFF:
+				values, row = append(values, nil), row[1:]
+			case row[0] == 0xFE:
+				n := int(binary.BigEndian.Uint16(row[1:3]))
+				values, row = append(values, row[3:3+n]), row[3+n:]
+			default:
+				n := int(row[0])
+				values, row = append(values, row[1:1+n]), row[1+n:]
+			}
+		}
+		require.Empty(t, row)
+		rows = append(rows, values)
+		stream = stream[rowLen:]
+	}
+	return rows
+}
+
+func TestDirectPathLongValueFraming(t *testing.T) {
+	columns := []directPathColumn{{name: "BODY", dataType: "VARCHAR2", nullable: true, byteLen: 4000}}
+	sc := arrow.NewSchema([]arrow.Field{{Name: "body", Type: arrow.BinaryTypes.String, Nullable: true}}, nil)
+	b := array.NewRecordBuilder(memory.NewGoAllocator(), sc)
+	defer b.Release()
+	long := strings.Repeat("x", 300)
+	b.Field(0).(*array.StringBuilder).AppendValues([]string{long, "short"}, nil)
+	record := b.NewRecordBatch()
+	defer record.Release()
+
+	plan := planDirectPath(columns, sc)
+	require.NotNil(t, plan)
+	stream, _, ok := encodeDirectPathBatch(plan, record)
+	require.True(t, ok)
+	assert.Equal(t, []byte{0x3C, 0x01, 0x33, 0x01, 0xFE, 0x01, 0x2C}, stream[:7])
+	rows := parseDirectPathStream(t, stream)
+	assert.Equal(t, [][][]byte{{[]byte(long)}, {[]byte("short")}}, rows)
+}
+
+func TestBulkCopyStreamFieldsPresent(t *testing.T) {
+	assert.True(t, directPathSupported, "go-ora BulkCopy no longer has the stream fields the direct-path writer appends to")
 }
 
 func TestDirectPathBatchFallsBackOnValuesInsertWouldReject(t *testing.T) {

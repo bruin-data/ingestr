@@ -1,18 +1,22 @@
 package oracle
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -52,12 +56,12 @@ type directPathPlan struct {
 	encoders []directPathEncoder
 }
 
-// directPathBatch carries the record until it is loaded; rows is nil when the
+// directPathBatch carries the record until it is loaded; stream is nil when the
 // batch must be inserted.
 type directPathBatch struct {
 	record  arrow.RecordBatch
 	columns []string
-	rows    [][]any
+	stream  []byte
 }
 
 func (d *OracleDestination) markCreatedTable(table string) {
@@ -90,7 +94,7 @@ func (d *OracleDestination) databaseIsAL32UTF8(ctx context.Context) bool {
 // created, or false when the table must be loaded with INSERTs.
 func (d *OracleDestination) directPathTable(ctx context.Context, table string) (string, string, []directPathColumn, bool, error) {
 	schemaName, tableName := d.effectiveSchemaTable(table)
-	if !d.createdByThisRun(schemaName, tableName) || !d.databaseIsAL32UTF8(ctx) {
+	if !directPathSupported || !d.createdByThisRun(schemaName, tableName) || !d.databaseIsAL32UTF8(ctx) {
 		return "", "", nil, false, nil
 	}
 
@@ -423,10 +427,13 @@ func numberEncoder(col directPathColumn, dt arrow.DataType) directPathEncoder {
 	return nil
 }
 
-// encodeDirectPathBatch converts a record into BulkCopy rows. It returns false
-// and the offending column when a value cannot be stored exactly, so the batch
-// takes the INSERT path.
-func encodeDirectPathBatch(plan *directPathPlan, record arrow.RecordBatch) ([][]any, string, bool) {
+// encodeDirectPathBatch renders a record as direct-path stream rows, framed as
+// go-ora's BulkCopy.AddRow does: 0x3C, the row length as a big-endian uint16,
+// the column count, then each value as 0xFF for NULL or its length (one byte,
+// or 0xFE and a big-endian uint16 above 0xFA) followed by its bytes. It returns
+// false and the offending column when a value cannot be stored exactly, so the
+// batch takes the INSERT path.
+func encodeDirectPathBatch(plan *directPathPlan, record arrow.RecordBatch) ([]byte, string, bool) {
 	numRows := int(record.NumRows())
 	numCols := len(plan.encoders)
 	cols := make([]arrow.Array, numCols)
@@ -438,48 +445,62 @@ func encodeDirectPathBatch(plan *directPathPlan, record arrow.RecordBatch) ([][]
 		cols[i] = col
 	}
 
-	buf := make([]byte, 0, numRows*numCols*8)
-	type span struct{ start, end int }
-	spans := make([]span, numRows*numCols)
+	out := make([]byte, 0, numRows*(4+numCols*10))
+	var value []byte
 	for row := 0; row < numRows; row++ {
+		rowStart := len(out)
+		out = append(out, 0x3C, 0, 0, byte(numCols))
 		for c, arr := range cols {
-			s := &spans[row*numCols+c]
-			if arr.IsNull(row) {
+			if !arr.IsNull(row) {
+				var ok bool
+				value, ok = plan.encoders[c](value[:0], arr, row)
+				if !ok {
+					return nil, plan.names[c], false
+				}
+			}
+			// Oracle stores empty strings and RAWs as NULL.
+			if arr.IsNull(row) || len(value) == 0 {
 				if !plan.columns[c].nullable {
 					return nil, plan.names[c], false
 				}
-				s.start = -1
+				out = append(out, 0xFF)
 				continue
 			}
-			start := len(buf)
-			var ok bool
-			buf, ok = plan.encoders[c](buf, arr, row)
-			if !ok {
-				return nil, plan.names[c], false
+			if len(value) > 0xFA {
+				out = append(out, 0xFE)
+				out = binary.BigEndian.AppendUint16(out, uint16(len(value)))
+			} else {
+				out = append(out, byte(len(value)))
 			}
-			if len(buf) == start {
-				// Oracle stores empty strings and RAWs as NULL.
-				if !plan.columns[c].nullable {
-					return nil, plan.names[c], false
-				}
-				s.start = -1
-				continue
-			}
-			s.start, s.end = start, len(buf)
+			out = append(out, value...)
 		}
+		rowLen := len(out) - rowStart
+		if rowLen > 0xFFFF {
+			return nil, "", false
+		}
+		binary.BigEndian.PutUint16(out[rowStart+1:], uint16(rowLen))
 	}
+	return out, "", true
+}
 
-	rows := make([][]any, numRows)
-	values := make([]any, numRows*numCols)
-	for i, s := range spans {
-		if s.start >= 0 {
-			values[i] = buf[s.start:s.end:s.end]
-		}
-	}
-	for row := range rows {
-		rows[row] = values[row*numCols : (row+1)*numCols : (row+1)*numCols]
-	}
-	return rows, "", true
+// bulkCopyStream exposes BulkCopy's pending stream buffer so pre-encoded rows
+// can be appended without AddRow's per-value reflection. go-ora's AddRow writes
+// the same framing into this field; directPathSupported reports whether the
+// pinned go-ora version still has it.
+func bulkCopyStream(bulk *goora.BulkCopy) *bytes.Buffer {
+	return (*bytes.Buffer)(unsafe.Add(unsafe.Pointer(bulk), bulkCopyStreamOffset))
+}
+
+var bulkCopyStreamOffset, directPathSupported = func() (uintptr, bool) {
+	field, ok := reflect.TypeFor[goora.BulkCopy]().FieldByName("data")
+	columns, hasColumns := reflect.TypeFor[goora.BulkCopy]().FieldByName("columns")
+	return field.Offset, ok && field.Type == reflect.TypeFor[bytes.Buffer]() && hasColumns && columns.Type.Kind() == reflect.Slice
+}()
+
+// bulkCopyColumnCount is the column count the server returned when the load
+// was prepared; every streamed row must carry exactly that many values.
+func bulkCopyColumnCount(bulk *goora.BulkCopy) int {
+	return reflect.ValueOf(bulk).Elem().FieldByName("columns").Len()
 }
 
 func (d *OracleDestination) writeDirectPath(ctx context.Context, records <-chan source.RecordBatchResult, table string, workers int, schemaName, tableName string, columns []directPathColumn) (int64, error) {
@@ -537,8 +558,8 @@ func (d *OracleDestination) writeDirectPath(ctx context.Context, records <-chan 
 				}
 				batch := directPathBatch{record: result.Batch}
 				if p := planFor(result.Batch.Schema()); p != nil {
-					if rows, column, ok := encodeDirectPathBatch(p, result.Batch); ok {
-						batch.columns, batch.rows = p.names, rows
+					if stream, column, ok := encodeDirectPathBatch(p, result.Batch); ok {
+						batch.columns, batch.stream = p.names, stream
 					} else {
 						config.Debug("[ORACLE] Batch of %d rows needs INSERT: a %s value has no exact direct-path encoding", result.Batch.NumRows(), column)
 					}
@@ -618,7 +639,7 @@ func (d *OracleDestination) loadDirectPath(ctx context.Context, batches <-chan d
 					return "", fail(fmt.Errorf("failed to finish direct-path load: %w", err))
 				}
 			}
-			if bulk == nil && !disabled && batch.rows != nil {
+			if bulk == nil && !disabled && batch.stream != nil {
 				bulk = goora.NewBulkCopy(oraConn, tableName)
 				bulk.SchemaName = schemaName
 				bulk.ColumnNames = batch.columns
@@ -627,19 +648,17 @@ func (d *OracleDestination) loadDirectPath(ctx context.Context, batches <-chan d
 					// Nothing was streamed yet, so the rest of the load can use INSERT.
 					config.Debug("[ORACLE] Direct-path load into %s unavailable, using INSERT: %v", table, err)
 					bulk, disabled = nil, true
+				} else if n := bulkCopyColumnCount(bulk); n != len(batch.columns) {
+					return "", fail(fmt.Errorf("direct-path load into %s prepared %d columns, expected %d", table, n, len(batch.columns)))
 				}
 			}
-			if bulk == nil || batch.rows == nil {
+			if bulk == nil || batch.stream == nil {
 				if _, err := d.writeRecordBatch(ctx, batch.record, table); err != nil {
 					return "", fail(fmt.Errorf("failed to write batch %d: %w", batchNum, err))
 				}
 				return "INSERT", nil
 			}
-			for _, row := range batch.rows {
-				if err := bulk.AddRow(row...); err != nil {
-					return "", fail(fmt.Errorf("failed to encode direct-path row: %w", err))
-				}
-			}
+			bulkCopyStream(bulk).Write(batch.stream)
 			if err := bulk.EndStream(); err != nil {
 				return "", fail(fmt.Errorf("failed to stream batch %d into %s: %w", batchNum, table, err))
 			}
@@ -652,7 +671,7 @@ func (d *OracleDestination) loadDirectPath(ctx context.Context, batches <-chan d
 			}
 			batchNum++
 			start := time.Now()
-			if batch.rows == nil {
+			if batch.stream == nil {
 				if err := finish(); err != nil {
 					batch.record.Release()
 					return fail(fmt.Errorf("failed to finish direct-path load: %w", err))
