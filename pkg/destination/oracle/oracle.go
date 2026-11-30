@@ -34,6 +34,11 @@ type OracleDestination struct {
 	uri             string
 	currentUser     string
 	identifierLimit int
+
+	createdMu       sync.Mutex
+	createdTables   map[string]bool
+	charsetOnce     sync.Once
+	charsetAL32UTF8 bool
 }
 
 type oracleCDCInternalAliases struct {
@@ -225,6 +230,7 @@ func (d *OracleDestination) PrepareTable(ctx context.Context, opts destination.P
 			}
 		} else {
 			config.Debug("[ORACLE] CREATE TABLE took %v", time.Since(startCreate))
+			d.markCreatedTable(opts.Table)
 		}
 	}
 	if opts.RequirePrimaryKeyMatch {
@@ -324,6 +330,21 @@ func (d *OracleDestination) WriteParallel(ctx context.Context, records <-chan so
 
 	startTime := time.Now()
 	config.Debug("[ORACLE] Starting write to %s with %d worker(s)", opts.Table, workers)
+
+	if opts.StagingTable {
+		schemaName, tableName, columns, ok, err := d.directPathTable(ctx, opts.Table)
+		if err != nil {
+			return err
+		}
+		if ok {
+			rows, err := d.writeDirectPath(ctx, records, opts.Table, max(workers, 1), schemaName, tableName, columns)
+			if err != nil {
+				return err
+			}
+			config.Debug("[ORACLE] Total: %d rows written in %v", rows, time.Since(startTime))
+			return nil
+		}
+	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
