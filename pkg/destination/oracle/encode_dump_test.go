@@ -3,7 +3,6 @@ package oracle
 import (
 	"database/sql"
 	"fmt"
-	_ "github.com/sijms/go-ora/v2"
 	"math"
 	"math/rand"
 	"os"
@@ -11,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	_ "github.com/sijms/go-ora/v2"
 )
 
 func dumpHex(b []byte) string {
