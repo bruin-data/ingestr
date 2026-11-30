@@ -20,7 +20,7 @@ import (
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/bruin-data/ingestr/pkg/tablename"
-	_ "github.com/sijms/go-ora/v2"
+	goora "github.com/sijms/go-ora/v2"
 )
 
 const (
@@ -414,8 +414,9 @@ func (d *OracleDestination) writeRecordBatch(ctx context.Context, record arrow.R
 	colNames := make([]string, numCols)
 	placeholders := make([]string, numCols)
 	for i := 0; i < numCols; i++ {
-		colNames[i] = quoteColumn(record.Schema().Field(i).Name)
-		placeholders[i] = fmt.Sprintf(":%d", i+1)
+		field := record.Schema().Field(i)
+		colNames[i] = quoteColumn(field.Name)
+		placeholders[i] = insertPlaceholder(field.Type, i+1)
 	}
 
 	insertSQL := fmt.Sprintf(
@@ -1698,6 +1699,23 @@ func oracleColumnUsesLOB(col schema.Column) bool {
 	}
 }
 
+// insertPlaceholder binds zoned timestamps as plain UTC TIMESTAMPs and attaches the zone
+// server-side: go-ora encodes time.Time as TIMESTAMP WITH TIME ZONE through a linear scan
+// of its region table per value, which dominated insert CPU.
+func insertPlaceholder(dt arrow.DataType, pos int) string {
+	if ts, ok := underlyingType(dt).(*arrow.TimestampType); ok && ts.TimeZone != "" {
+		return fmt.Sprintf("FROM_TZ(:%d, 'UTC')", pos)
+	}
+	return fmt.Sprintf(":%d", pos)
+}
+
+func underlyingType(dt arrow.DataType) arrow.DataType {
+	if ext, ok := dt.(arrow.ExtensionType); ok {
+		return underlyingType(ext.StorageType())
+	}
+	return dt
+}
+
 func extractValue(arr arrow.Array, idx int) interface{} {
 	if arr.IsNull(idx) {
 		return nil
@@ -1736,9 +1754,9 @@ func extractValue(arr arrow.Array, idx int) interface{} {
 	case *array.Binary:
 		return a.Value(idx)
 	case *array.Date32:
-		return a.Value(idx).ToTime()
+		return goora.TimeStamp(a.Value(idx).ToTime())
 	case *array.Date64:
-		return a.Value(idx).ToTime()
+		return goora.TimeStamp(a.Value(idx).ToTime())
 	case *array.Time32:
 		v := int64(a.Value(idx))
 		switch a.DataType().(*arrow.Time32Type).Unit {
@@ -1756,7 +1774,7 @@ func extractValue(arr arrow.Array, idx int) interface{} {
 		}
 		return formatTimeOfDay(micros)
 	case *array.Timestamp:
-		return a.Value(idx).ToTime(a.DataType().(*arrow.TimestampType).Unit)
+		return goora.TimeStamp(a.Value(idx).ToTime(a.DataType().(*arrow.TimestampType).Unit))
 	case *array.Decimal128:
 		return a.Value(idx).ToString(int32(a.DataType().(*arrow.Decimal128Type).Scale))
 	case *array.Decimal256:
