@@ -43,7 +43,7 @@ func (s *OracleSource) Connect(ctx context.Context, uri string) error {
 	var db *sql.DB
 	var lastErr error
 	for _, connStr := range connStrs {
-		db, err = sql.Open("oracle", connStr)
+		db, err = sql.Open("oracle", oracleutil.WithDefaultPrefetch(connStr))
 		if err != nil {
 			lastErr = err
 			continue
