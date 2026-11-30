@@ -199,12 +199,13 @@ func (s *OracleSource) GetTable(ctx context.Context, req source.TableRequest) (s
 	tzCols := s.tzColumns // snapshot per table to avoid shared state across GetTable calls
 
 	return &source.DynamicSourceTable{
-		TableName:              tableName,
-		TablePrimaryKeys:       pks,
-		TablePrimaryKeysUnique: pksUnique,
-		TableIncrementalKey:    req.IncrementalKey,
-		TableStrategy:          strategy,
-		KnownSchema:            true,
+		TableName:                        tableName,
+		TablePrimaryKeys:                 pks,
+		TablePrimaryKeysUnique:           pksUnique,
+		TableIncrementalKey:              req.IncrementalKey,
+		TableStrategy:                    strategy,
+		TableSupportsExtractPartitioning: true,
+		KnownSchema:                      true,
 		SchemaFn: func(ctx context.Context) (*schema.TableSchema, error) {
 			return tableSchema, nil
 		},
@@ -362,12 +363,57 @@ func (s *OracleSource) read(ctx context.Context, table string, tableSchema *sche
 		batchSize = 100000
 	}
 
-	results := make(chan source.RecordBatchResult, 8)
+	read := func(ctx context.Context, readOpts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
+		return s.readQuery(ctx, table, columns, arrowSchema, batchSize, startTotal, readOpts, tzColumns)
+	}
+	discover := func(ctx context.Context, readOpts source.ReadOptions) (source.ExtractPartitionBounds, error) {
+		return s.discoverExtractPartitionBounds(ctx, table, readOpts)
+	}
+	if opts.ExtractPartitioningEnabled() {
+		if col, err := source.ValidateExtractPartitionColumn(tableSchema, opts.ExtractPartitionBy); err == nil {
+			for _, c := range tableSchema.Columns {
+				if c.Name == col && !oracleNumericPartitionColumn(c) {
+					return nil, fmt.Errorf("oracle extract partitioning supports integer columns only; %q is %s", col, c.DataType)
+				}
+			}
+		}
+	}
+	return source.ReadExtractPartitions(ctx, opts, tableSchema, read, discover)
+}
+
+func oracleNumericPartitionColumn(col schema.Column) bool {
+	switch col.DataType {
+	case schema.TypeInt8, schema.TypeInt16, schema.TypeInt32, schema.TypeInt64:
+		return true
+	case schema.TypeDecimal:
+		return col.Scale == 0
+	}
+	return false
+}
+
+func (s *OracleSource) discoverExtractPartitionBounds(ctx context.Context, table string, opts source.ReadOptions) (source.ExtractPartitionBounds, error) {
+	partition := quoteIdentifier(opts.ExtractPartitionBy)
+	query := fmt.Sprintf("SELECT MIN(%s), MAX(%s), COUNT(*), COUNT(%s) FROM %s", partition, partition, partition, quoteTable(table))
+	var minValue, maxValue sql.NullInt64
+	var totalCount, nonNullCount int64
+	if err := s.db.QueryRowContext(ctx, query).Scan(&minValue, &maxValue, &totalCount, &nonNullCount); err != nil {
+		return source.ExtractPartitionBounds{}, fmt.Errorf("failed to discover extract partition bounds: %w", err)
+	}
+	var lo, hi any
+	if minValue.Valid {
+		lo, hi = minValue.Int64, maxValue.Int64
+	}
+	return source.ExtractPartitionBoundsFromValues(opts.ExtractPartitionKind, lo, hi, totalCount, nonNullCount)
+}
+
+func (s *OracleSource) readQuery(ctx context.Context, table string, columns []schema.Column, arrowSchema *arrow.Schema, batchSize int, startTotal time.Time, opts source.ReadOptions, tzColumns map[string]bool) (<-chan source.RecordBatchResult, error) {
+	results := make(chan source.RecordBatchResult, source.RecordBatchBufferSize(opts, 8))
 
 	go func() {
 		defer close(results)
 
 		query := buildSelectQuery(table, columns, opts, tzColumns)
+		config.Debug("[SOURCE] Query: %s", query)
 
 		startQuery := time.Now()
 		rows, err := s.db.QueryContext(ctx, query)
@@ -397,7 +443,12 @@ func (s *OracleSource) read(ctx context.Context, table string, tableSchema *sche
 			totalRows += count
 			config.Debug("[SOURCE] Batch %d: %d rows read in %v (total: %d)", batchNum, count, time.Since(startBatch), totalRows)
 
-			results <- source.RecordBatchResult{Batch: record}
+			select {
+			case results <- source.RecordBatchResult{Batch: record}:
+			case <-ctx.Done():
+				record.Release()
+				return
+			}
 		}
 
 		config.Debug("[SOURCE] Total: %d rows in %d batches, read time: %v", totalRows, batchNum, time.Since(startTotal))
@@ -528,6 +579,12 @@ func buildSelectQuery(table string, columns []schema.Column, opts source.ReadOpt
 		if opts.IntervalEnd != nil {
 			conditions = append(conditions, fmt.Sprintf("%s <= TO_TIMESTAMP('%s', 'YYYY-MM-DD HH24:MI:SS')", quoteIdentifier(opts.IncrementalKey), opts.IntervalEnd.Format("2006-01-02 15:04:05")))
 		}
+	}
+
+	if opts.ExtractPartitionIsNull {
+		conditions = append(conditions, quoteIdentifier(opts.ExtractPartitionBy)+" IS NULL")
+	} else if opts.ExtractPartitionBy != "" {
+		conditions = append(conditions, source.SQLNumericRangeConditions(opts.ExtractPartitionBy, opts.ExtractPartitionNumericStart, opts.ExtractPartitionNumericEnd, opts.ExtractPartitionEndOperator(), quoteIdentifier)...)
 	}
 
 	if len(conditions) > 0 {

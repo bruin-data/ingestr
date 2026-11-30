@@ -260,3 +260,21 @@ func TestQuoteTable(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildSelectQueryNumericExtractPartition(t *testing.T) {
+	start, end := int64(10), int64(20)
+	columns := []schema.Column{{Name: "ID", DataType: schema.TypeInt64}}
+	query := buildSelectQuery("bench.t", columns, source.ReadOptions{
+		ExtractPartitionBy:           "ID",
+		ExtractPartitionKind:         source.ExtractPartitionKindNumeric,
+		ExtractPartitionNumericStart: &start,
+		ExtractPartitionNumericEnd:   &end,
+	}, nil)
+	if want := `SELECT "ID" FROM "BENCH"."T" WHERE "ID" >= 10 AND "ID" < 20`; query != want {
+		t.Fatalf("query = %s, want %s", query, want)
+	}
+	query = buildSelectQuery("bench.t", columns, source.ReadOptions{ExtractPartitionBy: "ID", ExtractPartitionIsNull: true}, nil)
+	if want := `SELECT "ID" FROM "BENCH"."T" WHERE "ID" IS NULL`; query != want {
+		t.Fatalf("query = %s, want %s", query, want)
+	}
+}
