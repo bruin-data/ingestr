@@ -23,6 +23,7 @@ type OracleSource struct {
 	db        *sql.DB
 	uri       string
 	tzColumns map[string]bool // columns that are TIMESTAMP WITH TIME ZONE — need SYS_EXTRACT_UTC
+	pkUnique  bool
 }
 
 func NewOracleSource() *OracleSource {
@@ -187,10 +188,7 @@ func (s *OracleSource) GetTable(ctx context.Context, req source.TableRequest) (s
 		return nil, err
 	}
 
-	pks := req.PrimaryKeys
-	if len(pks) == 0 {
-		pks = tableSchema.PrimaryKeys
-	}
+	pks, pksUnique := source.ResolvePrimaryKeys(req.PrimaryKeys, tableSchema.PrimaryKeys, s.pkUnique)
 
 	strategy := req.Strategy
 	if strategy == "" {
@@ -201,11 +199,12 @@ func (s *OracleSource) GetTable(ctx context.Context, req source.TableRequest) (s
 	tzCols := s.tzColumns // snapshot per table to avoid shared state across GetTable calls
 
 	return &source.DynamicSourceTable{
-		TableName:           tableName,
-		TablePrimaryKeys:    pks,
-		TableIncrementalKey: req.IncrementalKey,
-		TableStrategy:       strategy,
-		KnownSchema:         true,
+		TableName:              tableName,
+		TablePrimaryKeys:       pks,
+		TablePrimaryKeysUnique: pksUnique,
+		TableIncrementalKey:    req.IncrementalKey,
+		TableStrategy:          strategy,
+		KnownSchema:            true,
 		SchemaFn: func(ctx context.Context) (*schema.TableSchema, error) {
 			return tableSchema, nil
 		},
@@ -307,7 +306,7 @@ func (s *OracleSource) getSchema(ctx context.Context, table string) (*schema.Tab
 	}
 
 	pkQuery := `
-		SELECT cc.COLUMN_NAME
+		SELECT cc.COLUMN_NAME, c.STATUS, c.VALIDATED
 		FROM ALL_CONSTRAINTS c
 		JOIN ALL_CONS_COLUMNS cc
 			ON c.CONSTRAINT_NAME = cc.CONSTRAINT_NAME
@@ -319,16 +318,20 @@ func (s *OracleSource) getSchema(ctx context.Context, table string) (*schema.Tab
 	`
 
 	var primaryKeys []string
+	enforced := true
 	pkRows, err := s.db.QueryContext(ctx, pkQuery, strings.ToUpper(schemaName), strings.ToUpper(tableName))
 	if err == nil {
 		defer func() { _ = pkRows.Close() }()
 		for pkRows.Next() {
-			var pkName string
-			if err := pkRows.Scan(&pkName); err == nil {
+			var pkName, status, validated string
+			if err := pkRows.Scan(&pkName, &status, &validated); err == nil {
 				primaryKeys = append(primaryKeys, pkName)
+				enforced = enforced && status == "ENABLED" && validated == "VALIDATED"
 			}
 		}
+		enforced = enforced && pkRows.Err() == nil
 	}
+	s.pkUnique = enforced && len(primaryKeys) > 0
 
 	for i := range columns {
 		for _, pk := range primaryKeys {
