@@ -490,6 +490,9 @@ func (d *OracleDestination) SwapTable(ctx context.Context, opts destination.Swap
 	if !d.sameSchema(stagingSchema, targetSchema) {
 		return d.copySwapTable(ctx, opts)
 	}
+	if err := d.addPrimaryKeyIfMissing(ctx, opts.StagingTable, opts.PrimaryKeys); err != nil {
+		return err
+	}
 
 	targetExists, err := d.tableExists(ctx, opts.TargetTable)
 	if err != nil {
@@ -528,6 +531,33 @@ func (d *OracleDestination) SwapTable(ctx context.Context, opts destination.Swap
 	}
 
 	config.Debug("[ORACLE] Table swap completed in %v", time.Since(startSwap))
+	return nil
+}
+
+// DeferReplaceStagingPrimaryKey loads known-unique replace staging tables without
+// the primary key index; SwapTable creates it in one pass after the load.
+func (d *OracleDestination) DeferReplaceStagingPrimaryKey() bool    { return true }
+func (d *OracleDestination) DeferredReplaceStagingParallelism() int { return 0 }
+
+func (d *OracleDestination) addPrimaryKeyIfMissing(ctx context.Context, table string, primaryKeys []string) error {
+	if len(primaryKeys) == 0 {
+		return nil
+	}
+	schemaName, tableName := d.effectiveSchemaTable(table)
+	existing, err := d.getPrimaryKeys(ctx, schemaName, tableName)
+	if err != nil {
+		return err
+	}
+	if len(existing) > 0 {
+		return nil
+	}
+	start := time.Now()
+	addSQL := fmt.Sprintf("ALTER TABLE %s ADD PRIMARY KEY (%s)", quoteTable(table), strings.Join(quoteColumns(primaryKeys), ", "))
+	if _, err := d.db.ExecContext(ctx, addSQL); err != nil {
+		config.LogFailedQuery(addSQL, err)
+		return fmt.Errorf("failed to add primary key to %s: %w", table, err)
+	}
+	config.Debug("[ORACLE] Deferred primary key created in %v", time.Since(start))
 	return nil
 }
 
