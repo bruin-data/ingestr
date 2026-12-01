@@ -249,7 +249,10 @@ func (s *ConfluenceSource) read(ctx context.Context, table string, opts source.R
 		}
 
 		if err != nil {
-			results <- source.RecordBatchResult{Err: err}
+			select {
+			case results <- source.RecordBatchResult{Err: err}:
+			case <-ctx.Done():
+			}
 		}
 	}()
 

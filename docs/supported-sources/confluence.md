@@ -66,7 +66,7 @@ Create a service account in [Atlassian Administration](https://admin.atlassian.c
 Use these as the `--source-table` parameter in the `ingestr ingest` command.
 
 > [!NOTE]
-> Trashing, archiving or restoring content doesn't create a new version, so incremental runs don't pick up those status changes. Run without an interval (or with `--full-refresh`) to refresh them. Label changes on pages are also not tracked by `lastModifiedAt`.
+> Trashing, archiving or restoring content doesn't create a new version, so incremental runs don't pick up those status changes. Run without `--interval-start` and `--interval-end` to refresh them: that reads every page and blog post in every status, while any run with an interval, including one with `--full-refresh`, only sees current content. Label changes on pages are also not tracked by `lastModifiedAt`.
 
 > [!NOTE]
 > The `users` table returns at most 10,000 users, a limit of the Confluence user search API.
