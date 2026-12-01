@@ -49,6 +49,7 @@ Use this page to browse platforms by category. The sidebar keeps the full alphab
 - [Salesforce](/supported-sources/salesforce.md)
 - [Sumble](/supported-sources/sumble.md)
 - [Twenty CRM](/supported-sources/twenty.md)
+- [Vitally](/supported-sources/vitally.md)
 - [Zendesk](/supported-sources/zendesk.md)
 
 ## Commerce, payments, billing, and finance
