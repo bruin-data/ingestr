@@ -41,6 +41,7 @@ Use this page to browse platforms by category. The sidebar keeps the full alphab
 
 - [Attio](/supported-sources/attio.md)
 - [Freshdesk](/supported-sources/freshdesk.md)
+- [Gong](/supported-sources/gong.md)
 - [Gorgias](/supported-sources/gorgias.md)
 - [HubSpot](/supported-sources/hubspot.md)
 - [Intercom](/supported-sources/intercom.md)
