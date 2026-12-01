@@ -290,6 +290,7 @@ func GetConnectors() []ConnectorType {
 
 	connectors = append(
 		connectors,
+		genericURIConnector("11x", "11x", []string{"11x"}, true, false),
 		genericURIConnector("abra", "ABRA Flexi", []string{"abra", "flexibee"}, true, false),
 		genericURIConnector("adjust", "Adjust", []string{"adjust"}, true, false),
 		genericURIConnector("adapty", "Adapty", []string{"adapty"}, true, false),
