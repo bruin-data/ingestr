@@ -235,14 +235,16 @@ func (s *AvalaraSource) GetTable(ctx context.Context, req source.TableRequest) (
 	}, nil
 }
 
-// emptyExtractSchema lets an empty replace load still run, so rows deleted upstream are cleared.
+// emptyExtractSchema lets an empty replace load still run with the documented columns, so rows
+// deleted upstream are cleared without dropping columns.
 func emptyExtractSchema(name string, tc tableConfig) (*schema.TableSchema, error) {
-	if tc.strategy != config.StrategyReplace {
+	cols, ok := referenceColumns[name]
+	if tc.strategy != config.StrategyReplace || !ok {
 		return nil, fmt.Errorf("avalara source does not have a predefined schema; schema inference is required")
 	}
 	return &schema.TableSchema{
 		Name:        name,
-		Columns:     []schema.Column{{Name: "id", DataType: schema.TypeInt64, IsPrimaryKey: true}},
+		Columns:     cols.columns(),
 		PrimaryKeys: []string{"id"},
 	}, nil
 }

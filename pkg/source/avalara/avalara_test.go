@@ -139,8 +139,23 @@ func TestGetTable(t *testing.T) {
 			}
 			continue
 		}
-		if err != nil || len(sch.Columns) != 1 || sch.Columns[0].Name != "id" {
-			t.Errorf("%s: empty-extract fallback schema = %+v, %v; want just id", name, sch, err)
+		if err != nil {
+			t.Fatalf("%s: empty-extract fallback schema: %v", name, err)
+		}
+		seen := map[string]bool{}
+		for _, c := range sch.Columns {
+			if seen[c.Name] {
+				t.Errorf("%s: duplicate fallback column %q", name, c.Name)
+			}
+			seen[c.Name] = true
+		}
+		for _, want := range []string{"id", "modifiedDate", "createdDate"} {
+			if !seen[want] {
+				t.Errorf("%s: fallback schema is missing %q", name, want)
+			}
+		}
+		if sch.Columns[0].Name != "id" || !sch.Columns[0].IsPrimaryKey || sch.Columns[0].Nullable {
+			t.Errorf("%s: first fallback column = %+v, want non-null PK id", name, sch.Columns[0])
 		}
 	}
 

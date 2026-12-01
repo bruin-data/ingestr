@@ -604,7 +604,9 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 			if extractReadSchema != nil && len(extractReadSchema.Columns) > 0 {
 				tableSchema = extractReadSchema
 				config.Debug("[PIPELINE] Using custom query metadata schema (%d columns) for empty extract", len(extractReadSchema.Columns))
-			} else if fallback, err := table.GetSchema(ctx); err == nil && fallback != nil && len(fallback.Columns) > 0 {
+			} else if fallback, err := p.emptyExtractFallbackSchema(ctx, table); err != nil {
+				return err
+			} else if fallback != nil {
 				tableSchema = fallback
 				config.Debug("[PIPELINE] Using source-provided schema (%d columns) for empty extract", len(fallback.Columns))
 			} else if synthetic, err := schemainfer.TableSchemaFromColumnOverrides(p.config.Columns, table.Name(), p.config.SchemaNaming); err != nil {
@@ -1133,6 +1135,23 @@ func (p *Pipeline) schemaFromColumnOverrides(table source.SourceTable) (*schema.
 	}
 
 	return tableSchema, nil
+}
+
+// emptyExtractFallbackSchema returns the source's own schema for an extract with no rows, with
+// --columns applied as for an inferred schema. It returns nil when the source has none.
+func (p *Pipeline) emptyExtractFallbackSchema(ctx context.Context, table source.SourceTable) (*schema.TableSchema, error) {
+	fallback, err := table.GetSchema(ctx)
+	if err != nil || fallback == nil || len(fallback.Columns) == 0 {
+		return nil, nil //nolint:nilerr // a source without a fallback schema falls through to --columns
+	}
+	fallback = cloneTableSchema(fallback)
+	if err := p.applyColumnOverrides(fallback); err != nil {
+		return nil, fmt.Errorf("failed to apply column overrides: %w", err)
+	}
+	if err := schemainfer.AppendMissingOverrideColumns(fallback, p.config.Columns, p.config.SchemaNaming); err != nil {
+		return nil, fmt.Errorf("failed to append missing override columns: %w", err)
+	}
+	return fallback, nil
 }
 
 func applyExtractReadSchemaOverrides(tableSchema *schema.TableSchema, columnsSpec, schemaNaming string) error {
