@@ -56,6 +56,7 @@ Use this page to browse platforms by category. The sidebar keeps the full alphab
 - [2Checkout](/supported-sources/twocheckout.md)
 - [ABRA Flexi](/supported-sources/abra.md)
 - [Apple App Store](/supported-sources/appstore.md)
+- [Avalara AvaTax](/supported-sources/avalara.md)
 - [Chargebee](/supported-sources/chargebee.md)
 - [Fakturoid](/supported-sources/fakturoid.md)
 - [FastSpring](/supported-sources/fastspring.md)
