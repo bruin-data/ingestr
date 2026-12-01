@@ -300,6 +300,7 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
               { text: "Reddit Ads", link: "/supported-sources/reddit_ads.md" },
               { text: "RevenueCat", link: "/supported-sources/revenuecat.md" },
               { text: "S3", link: "/supported-sources/s3.md" },
+              { text: "Sage Intacct", link: "/supported-sources/sageintacct.md" },
               { text: "Salesforce", link: "/supported-sources/salesforce.md" },
               { text: "SatisMeter", link: "/supported-sources/satismeter.md" },
               { text: "SendGrid", link: "/supported-sources/sendgrid.md" },
