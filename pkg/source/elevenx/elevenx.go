@@ -560,9 +560,9 @@ func conversationDays(start, end *time.Time, now time.Time) (time.Time, time.Tim
 	return first, last
 }
 
+// truncateDay keeps the bound's own calendar day, matching the days delete+insert deletes.
 func truncateDay(t time.Time) time.Time {
-	utc := t.UTC()
-	return time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, time.UTC)
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
 }
 
 func sendBatch(ctx context.Context, items []map[string]interface{}, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {

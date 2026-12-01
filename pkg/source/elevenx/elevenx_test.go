@@ -144,7 +144,7 @@ func TestCreditUsageDays(t *testing.T) {
 		{"mid-day bounds cover their whole days", ts("2026-10-01T12:00:00Z"), ts("2026-10-03T23:59:59Z"), "2026-10-01", "2026-10-03"},
 		{"future end is clamped to today", ts("2026-11-18T00:00:00Z"), ts("2026-12-31T00:00:00Z"), "2026-11-18", "2026-11-20"},
 		{"start only runs to today", ts("2026-11-19T00:00:00Z"), nil, "2026-11-19", "2026-11-20"},
-		{"non-UTC offsets are normalized", ts("2026-10-01T02:00:00+02:00"), ts("2026-10-02T01:00:00+02:00"), "2026-10-01", "2026-10-01"},
+		{"non-UTC offsets keep their own calendar day", ts("2026-10-01T02:00:00+02:00"), ts("2026-10-02T01:00:00+02:00"), "2026-10-01", "2026-10-02"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
