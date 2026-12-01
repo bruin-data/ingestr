@@ -423,3 +423,37 @@ func TestNPSResponsesReadsBothTargetsOnce(t *testing.T) {
 		t.Fatalf("ids = %v, want each response once", got)
 	}
 }
+
+func TestReadStopsWhenConsumerCancels(t *testing.T) {
+	wide := strings.Repeat("x", 2048)
+	m := &mockVitally{t: t}
+	m.handle = func(path string, q url.Values) (int, any) {
+		rows := make([]map[string]any, 0, 50)
+		for i := 0; i < 50; i++ {
+			rows = append(rows, map[string]any{"id": fmt.Sprint(i), "name": wide})
+		}
+		return http.StatusOK, page("", rows...)
+	}
+	s := m.start()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	results, err := s.read(ctx, "organizations", source.ReadOptions{MaxBatchBytes: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One row per batch fills the 8-slot channel long before 50 rows; a blocked send must give up on cancel.
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	time.Sleep(200 * time.Millisecond)
+
+	var rows int64
+	for res := range results {
+		if res.Batch != nil {
+			rows += res.Batch.NumRows()
+			res.Batch.Release()
+		}
+	}
+	if rows >= 50 {
+		t.Fatalf("read delivered all %d rows after cancellation; the send ignored ctx", rows)
+	}
+}

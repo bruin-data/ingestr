@@ -219,7 +219,10 @@ func (s *VitallySource) read(ctx context.Context, table string, opts source.Read
 			err = s.readTable(ctx, table, meta, nil, opts, results)
 		}
 		if err != nil {
-			results <- source.RecordBatchResult{Err: err}
+			select {
+			case results <- source.RecordBatchResult{Err: err}:
+			case <-ctx.Done():
+			}
 		}
 	}()
 
@@ -311,7 +314,7 @@ func (s *VitallySource) paginateAndSend(ctx context.Context, table string, meta 
 			items = append(items, item)
 		}
 
-		n, err := sendItems(table, items, opts, results)
+		n, err := sendItems(ctx, table, items, opts, results)
 		if err != nil {
 			return err
 		}
@@ -457,11 +460,11 @@ func (s *VitallySource) sendCustomFields(ctx context.Context, params map[string]
 		}
 	}
 
-	_, err = sendItems("custom_fields", items, opts, results)
+	_, err = sendItems(ctx, "custom_fields", items, opts, results)
 	return err
 }
 
-func sendItems(table string, rows []map[string]any, opts source.ReadOptions, results chan<- source.RecordBatchResult) (int, error) {
+func sendItems(ctx context.Context, table string, rows []map[string]any, opts source.ReadOptions, results chan<- source.RecordBatchResult) (int, error) {
 	sent := 0
 	var batch []map[string]any
 	var accBytes int64
@@ -473,7 +476,12 @@ func sendItems(table string, rows []map[string]any, opts source.ReadOptions, res
 		if err != nil {
 			return fmt.Errorf("failed to build arrow record for %s: %w", table, err)
 		}
-		results <- source.RecordBatchResult{Batch: record}
+		select {
+		case results <- source.RecordBatchResult{Batch: record}:
+		case <-ctx.Done():
+			record.Release()
+			return ctx.Err()
+		}
 		sent += len(batch)
 		batch = nil
 		accBytes = 0
