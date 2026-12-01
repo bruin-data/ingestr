@@ -60,37 +60,31 @@ func (d *OracleDestination) Connect(ctx context.Context, uri string) error {
 		return fmt.Errorf("failed to parse Oracle URI: %w", err)
 	}
 
-	var lastErr error
-	for _, connStr := range connStrs {
+	db, _, err := oracleutil.OpenFirst(ctx, connStrs, func(connStr string) (*sql.DB, error) {
 		db, err := sql.Open("oracle", connStr)
 		if err != nil {
-			lastErr = err
-			continue
+			return nil, err
 		}
-
 		db.SetMaxOpenConns(10)
 		db.SetMaxIdleConns(5)
 		db.SetConnMaxLifetime(5 * time.Minute)
-
-		if err := db.PingContext(ctx); err != nil {
-			_ = db.Close()
-			lastErr = err
-			config.Debug("[ORACLE] Connection attempt failed: %v", err)
-			continue
-		}
-
-		d.db = db
-		d.uri = uri
-		if err := d.db.QueryRowContext(ctx, "SELECT USER FROM DUAL").Scan(&d.currentUser); err != nil {
-			_ = db.Close()
-			return fmt.Errorf("failed to get current Oracle user: %w", err)
-		}
-		config.Debug("[ORACLE] Connected as: %s", d.currentUser)
-		d.identifierLimit = d.queryIdentifierLimit(ctx)
-		return nil
+		return db, nil
+	}, func(_ string, err error) {
+		config.Debug("[ORACLE] Connection attempt failed: %v", err)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to connect to Oracle: %w", err)
 	}
 
-	return fmt.Errorf("failed to connect to Oracle: %w", lastErr)
+	d.db = db
+	d.uri = uri
+	if err := d.db.QueryRowContext(ctx, "SELECT USER FROM DUAL").Scan(&d.currentUser); err != nil {
+		_ = db.Close()
+		return fmt.Errorf("failed to get current Oracle user: %w", err)
+	}
+	config.Debug("[ORACLE] Connected as: %s", d.currentUser)
+	d.identifierLimit = d.queryIdentifierLimit(ctx)
+	return nil
 }
 
 // queryIdentifierLimit returns 30 or 128 by COMPATIBLE on 12.2+; servers

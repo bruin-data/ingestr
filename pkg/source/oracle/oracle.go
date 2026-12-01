@@ -45,42 +45,35 @@ func (s *OracleSource) Connect(ctx context.Context, uri string) error {
 		return fmt.Errorf("failed to parse Oracle URI: %w", err)
 	}
 
-	var db *sql.DB
-	var lastErr error
-	for _, connStr := range connStrs {
-		db, err = sql.Open("oracle", oracleutil.WithDefaultPrefetch(connStr))
+	db, connStr, err := oracleutil.OpenFirst(ctx, connStrs, func(connStr string) (*sql.DB, error) {
+		db, err := sql.Open("oracle", oracleutil.WithDefaultPrefetch(connStr))
 		if err != nil {
-			lastErr = err
-			continue
+			return nil, err
 		}
-
 		db.SetMaxOpenConns(10)
 		db.SetMaxIdleConns(5)
 		db.SetConnMaxLifetime(5 * time.Minute)
-
-		if err = db.PingContext(ctx); err != nil {
-			_ = db.Close()
-			lastErr = err
-			config.Debug("[SOURCE] Oracle connection attempt failed: %v", err)
-			continue
-		}
-
-		dataDB, err := sql.Open("oracle", oracleutil.WithOption(oracleutil.WithDefaultPrefetch(connStr), "RAW_COLUMNS", "TRUE"))
-		if err != nil {
-			_ = db.Close()
-			return fmt.Errorf("failed to open Oracle data connection: %w", err)
-		}
-		dataDB.SetMaxOpenConns(10)
-		dataDB.SetMaxIdleConns(5)
-		dataDB.SetConnMaxLifetime(5 * time.Minute)
-
-		s.db = db
-		s.dataDB = dataDB
-		s.uri = uri
-		return nil
+		return db, nil
+	}, func(_ string, err error) {
+		config.Debug("[SOURCE] Oracle connection attempt failed: %v", err)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to connect to Oracle: %w", err)
 	}
 
-	return fmt.Errorf("failed to connect to Oracle: %w", lastErr)
+	dataDB, err := sql.Open("oracle", oracleutil.WithOption(oracleutil.WithDefaultPrefetch(connStr), "RAW_COLUMNS", "TRUE"))
+	if err != nil {
+		_ = db.Close()
+		return fmt.Errorf("failed to open Oracle data connection: %w", err)
+	}
+	dataDB.SetMaxOpenConns(10)
+	dataDB.SetMaxIdleConns(5)
+	dataDB.SetConnMaxLifetime(5 * time.Minute)
+
+	s.db = db
+	s.dataDB = dataDB
+	s.uri = uri
+	return nil
 }
 
 // buildConnStrings returns one or more go-ora connection strings to try.
