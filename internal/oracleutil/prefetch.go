@@ -27,3 +27,21 @@ func WithDefaultPrefetch(connStr string) string {
 	u.RawQuery = query.Encode()
 	return u.String()
 }
+
+// WithOption sets a go-ora connection string option, replacing any value the
+// URI already has for it.
+func WithOption(connStr, key, value string) string {
+	u, err := url.Parse(connStr)
+	if err != nil {
+		return connStr
+	}
+	query := u.Query()
+	for k := range query {
+		if strings.EqualFold(k, key) {
+			query.Del(k)
+		}
+	}
+	query.Set(key, value)
+	u.RawQuery = query.Encode()
+	return u.String()
+}

@@ -3,6 +3,7 @@ package oracle
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"net/url"
 	"strings"
@@ -16,11 +17,15 @@ import (
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
-	_ "github.com/sijms/go-ora/v2"
+	goora "github.com/sijms/go-ora/v2"
 )
 
 type OracleSource struct {
-	db        *sql.DB
+	db *sql.DB
+	// dataDB reads table data in the driver's raw column mode (see rawrows.go).
+	// Result sets in that mode can only be read with NextRaw, so metadata and
+	// custom queries use db.
+	dataDB    *sql.DB
 	uri       string
 	tzColumns map[string]bool // columns that are TIMESTAMP WITH TIME ZONE — need SYS_EXTRACT_UTC
 	pkUnique  bool
@@ -60,7 +65,17 @@ func (s *OracleSource) Connect(ctx context.Context, uri string) error {
 			continue
 		}
 
+		dataDB, err := sql.Open("oracle", oracleutil.WithOption(oracleutil.WithDefaultPrefetch(connStr), "RAW_COLUMNS", "TRUE"))
+		if err != nil {
+			_ = db.Close()
+			return fmt.Errorf("failed to open Oracle data connection: %w", err)
+		}
+		dataDB.SetMaxOpenConns(10)
+		dataDB.SetMaxIdleConns(5)
+		dataDB.SetConnMaxLifetime(5 * time.Minute)
+
 		s.db = db
+		s.dataDB = dataDB
 		s.uri = uri
 		return nil
 	}
@@ -168,6 +183,9 @@ func buildConnStrings(uri string) ([]string, error) {
 }
 
 func (s *OracleSource) Close(ctx context.Context) error {
+	if s.dataDB != nil {
+		_ = s.dataDB.Close()
+	}
 	if s.db != nil {
 		return s.db.Close()
 	}
@@ -440,6 +458,59 @@ func (s *OracleSource) discoverExtractPartitionBounds(ctx context.Context, table
 	return source.ExtractPartitionBoundsFromValues(opts.ExtractPartitionKind, lo, hi, totalCount, nonNullCount)
 }
 
+// readRaw reads the query in the driver's raw column mode. It reports false,
+// without reading rows, when the result set has column types that mode skips.
+func (s *OracleSource) readRaw(ctx context.Context, query string, arrowSchema *arrow.Schema, columns []schema.Column, batchSize int, maxBatchBytes int64, results chan<- source.RecordBatchResult) (bool, error) {
+	conn, err := s.dataDB.Conn(ctx)
+	if err != nil {
+		return true, fmt.Errorf("failed to get connection: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	handled := true
+	err = conn.Raw(func(driverConn any) error {
+		queryer, ok := driverConn.(driver.QueryerContext)
+		if !ok {
+			handled = false
+			return nil
+		}
+		rows, err := queryer.QueryContext(ctx, query, nil)
+		if err != nil {
+			return fmt.Errorf("failed to query: %w", err)
+		}
+		defer func() { _ = rows.Close() }()
+		ds, ok := rows.(*goora.DataSet)
+		if !ok || !ds.RawMode() {
+			handled = false
+			return nil
+		}
+		types := ds.RawColumnTypes()
+		if len(types) != len(columns) {
+			handled = false
+			return nil
+		}
+		defer beginOracleReadGC()()
+		values := make([][]byte, len(columns))
+		pipe := newRawRowPipe(ctx, ds, len(columns))
+		defer pipe.Close()
+		for {
+			record, count, err := rawRowsToArrowRecordBatch(pipe, types, values, arrowSchema, columns, batchSize, maxBatchBytes)
+			if err != nil {
+				return err
+			}
+			if count == 0 {
+				return nil
+			}
+			select {
+			case results <- source.RecordBatchResult{Batch: record}:
+			case <-ctx.Done():
+				record.Release()
+				return ctx.Err()
+			}
+		}
+	})
+	return handled, err
+}
+
 func (s *OracleSource) readQuery(ctx context.Context, table string, columns []schema.Column, arrowSchema *arrow.Schema, batchSize int, startTotal time.Time, opts source.ReadOptions, tzColumns map[string]bool, asOf string) (<-chan source.RecordBatchResult, error) {
 	results := make(chan source.RecordBatchResult, source.RecordBatchBufferSize(opts, 8))
 
@@ -450,6 +521,16 @@ func (s *OracleSource) readQuery(ctx context.Context, table string, columns []sc
 		config.Debug("[SOURCE] Query: %s", query)
 
 		startQuery := time.Now()
+		if handled, err := s.readRaw(ctx, query, arrowSchema, columns, batchSize, opts.MaxBatchBytes, results); handled {
+			if err != nil {
+				select {
+				case results <- source.RecordBatchResult{Err: err}:
+				case <-ctx.Done():
+				}
+			}
+			config.Debug("[SOURCE] Raw read finished in %v", time.Since(startTotal))
+			return
+		}
 		rows, err := s.db.QueryContext(ctx, query)
 		if err != nil {
 			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to query: %w", err)}
