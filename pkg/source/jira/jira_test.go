@@ -58,6 +58,26 @@ func TestParseURI(t *testing.T) {
 			},
 		},
 		{
+			name: "valid URI with base_url for a mock server",
+			uri:  "jira://mock?email=a@b.com&api_token=tok&base_url=http%3A%2F%2F127.0.0.1%3A8089%2F",
+			want: jiraCredentials{
+				domain:   "mock.atlassian.net",
+				email:    "a@b.com",
+				apiToken: "tok",
+				baseURL:  "http://127.0.0.1:8089",
+			},
+		},
+		{
+			name:    "base_url without scheme",
+			uri:     "jira://mock?email=a@b.com&api_token=tok&base_url=127.0.0.1:8089",
+			wantErr: true,
+		},
+		{
+			name:    "base_url with unsupported scheme",
+			uri:     "jira://mock?email=a@b.com&api_token=tok&base_url=ftp%3A%2F%2Fhost",
+			wantErr: true,
+		},
+		{
 			name:    "wrong scheme",
 			uri:     "http://mycompany.atlassian.net?email=user@example.com&api_token=abc123",
 			wantErr: true,
@@ -104,6 +124,9 @@ func TestParseURI(t *testing.T) {
 				if got.cloudID != tt.want.cloudID {
 					t.Errorf("parseURI() cloudID = %v, want %v", got.cloudID, tt.want.cloudID)
 				}
+				if got.baseURL != tt.want.baseURL {
+					t.Errorf("parseURI() baseURL = %v, want %v", got.baseURL, tt.want.baseURL)
+				}
 			}
 		})
 	}
@@ -138,6 +161,7 @@ func TestIsValidTable(t *testing.T) {
 		"projects", "issues", "users", "issue_types",
 		"statuses", "priorities", "resolutions", "events",
 		"project_versions", "project_components", "issue_changelogs",
+		"worklogs", "boards", "sprints",
 	}
 
 	for _, table := range validTables {
@@ -146,7 +170,7 @@ func TestIsValidTable(t *testing.T) {
 		}
 	}
 
-	invalidTables := []string{"", "unknown", "Projects", "ISSUES", "ticket", "boards"}
+	invalidTables := []string{"", "unknown", "Projects", "ISSUES", "ticket", "Worklogs", "sprint_issues"}
 	for _, table := range invalidTables {
 		if isValidTable(table) {
 			t.Errorf("isValidTable(%q) = true, want false", table)
