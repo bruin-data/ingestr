@@ -1,0 +1,73 @@
+From 7d4196fc42f34f29457a4b35956f18ef1e060fa2 Mon Sep 17 00:00:00 2001
+From: bench <bench@local>
+Date: Tue, 1 Dec 2026 14:19:02 +0000
+Subject: [PATCH 2/3] NUMBER_BYTES option: return NUMBER values as raw bytes
+
+---
+ configurations/connect_config.go |  5 +++++
+ number.go                        | 13 +++++++++++++
+ parameter.go                     |  4 ++++
+ 3 files changed, 22 insertions(+)
+
+diff --git a/configurations/connect_config.go b/configurations/connect_config.go
+index 90894b7..3117a74 100644
+--- a/configurations/connect_config.go
++++ b/configurations/connect_config.go
+@@ -41,6 +41,9 @@ type ConnectionConfig struct {
+ 	TraceDir      string
+ 	PrefetchRows  int
+ 	Lob           LobFetch
++	// NumberBytes makes queries return NUMBER values as go_ora.NumberBytes
++	// (the internal NUMBER format) instead of decimal strings.
++	NumberBytes bool
+ }
+ 
+ func (config *ConnectionConfig) ConnectionData() string {
+@@ -280,6 +283,8 @@ func ParseConfig(dsn string) (*ConnectionConfig, error) {
+ 			fallthrough
+ 		case "ENABLE URGENT DATA TRANSPORT":
+ 			config.EnableOOB = true
++		case "NUMBER_BYTES":
++			config.NumberBytes = strings.EqualFold(val[0], "TRUE")
+ 		case "PREFETCH_ROWS":
+ 			config.PrefetchRows, err = strconv.Atoi(val[0])
+ 			if err != nil {
+diff --git a/number.go b/number.go
+index 36615fa..5f5b8a3 100644
+--- a/number.go
++++ b/number.go
+@@ -346,3 +346,16 @@ func NewNumber(n interface{}) (*Number, error) {
+ 		return nil, errors.New("conversion of unsupported type to number")
+ 	}
+ }
++
++// NumberBytes is a NUMBER value in the internal Oracle format, returned
++// instead of a decimal string when the NUMBER_BYTES connection option is TRUE.
++type NumberBytes []byte
++
++// String renders the value like the default decimal string.
++func (n NumberBytes) String() string {
++	s, err := (&Number{data: n}).String()
++	if err != nil {
++		return ""
++	}
++	return s
++}
+diff --git a/parameter.go b/parameter.go
+index a7119b0..3ec9821 100644
+--- a/parameter.go
++++ b/parameter.go
+@@ -551,6 +551,10 @@ func (par *ParameterInfo) decodePrimValue(conn *Connection, temporaryLobs *[][]b
+ 	case RAW, LongRaw:
+ 		par.oPrimValue = par.BValue
+ 	case NUMBER:
++		if conn.connOption.NumberBytes {
++			par.oPrimValue = NumberBytes(par.BValue)
++			break
++		}
+ 		num := Number{data: par.BValue}
+ 		par.oPrimValue, err = num.String()
+ 		if err != nil {
+-- 
+2.43.0
+

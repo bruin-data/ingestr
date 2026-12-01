@@ -1,0 +1,268 @@
+From 85537035026d291e8c06b3988fa64114ddddc656 Mon Sep 17 00:00:00 2001
+From: bench <bench@local>
+Date: Tue, 1 Dec 2026 14:43:57 +0000
+Subject: [PATCH 3/3] RAW_COLUMNS option: keep simple column values as raw
+ bytes (DataSet.NextRaw)
+
+---
+ command.go                       |   6 ++
+ configurations/connect_config.go |   5 ++
+ network/session.go               |  40 +++++++++
+ raw_columns.go                   | 137 +++++++++++++++++++++++++++++++
+ result_set.go                    |   1 +
+ 5 files changed, 189 insertions(+)
+ create mode 100644 raw_columns.go
+
+diff --git a/command.go b/command.go
+index 3195f0d..bdf9ae3 100644
+--- a/command.go
++++ b/command.go
+@@ -58,6 +58,8 @@ type defaultStmt struct {
+ 	autoClose         bool
+ 	temporaryLobs     [][]byte
+ 	multiSet          []RefCursor
++	rawChecked        bool
++	rawColumns        bool
+ }
+ 
+ func (stmt *defaultStmt) CanAutoClose() bool {
+@@ -806,6 +808,10 @@ func (stmt *defaultStmt) read(resultSet *ResultSet) (err error) {
+ 							}
+ 						}
+ 					}
++				} else if stmt.useRawColumns() {
++					if err = resultSet.readRawRow(session, stmt.columns); err != nil {
++						return err
++					}
+ 				} else {
+ 					newRow := make(Row, resultSet.columnCount)
+ 					for index, col := range stmt.columns {
+diff --git a/configurations/connect_config.go b/configurations/connect_config.go
+index 3117a74..76b85fa 100644
+--- a/configurations/connect_config.go
++++ b/configurations/connect_config.go
+@@ -44,6 +44,9 @@ type ConnectionConfig struct {
+ 	// NumberBytes makes queries return NUMBER values as go_ora.NumberBytes
+ 	// (the internal NUMBER format) instead of decimal strings.
+ 	NumberBytes bool
++	// RawColumns keeps fetched values of simple column types as raw bytes,
++	// read through DataSet.NextRaw instead of driver values.
++	RawColumns bool
+ }
+ 
+ func (config *ConnectionConfig) ConnectionData() string {
+@@ -283,6 +286,8 @@ func ParseConfig(dsn string) (*ConnectionConfig, error) {
+ 			fallthrough
+ 		case "ENABLE URGENT DATA TRANSPORT":
+ 			config.EnableOOB = true
++		case "RAW_COLUMNS":
++			config.RawColumns = strings.EqualFold(val[0], "TRUE")
+ 		case "NUMBER_BYTES":
+ 			config.NumberBytes = strings.EqualFold(val[0], "TRUE")
+ 		case "PREFETCH_ROWS":
+diff --git a/network/session.go b/network/session.go
+index ceea09c..26f4724 100644
+--- a/network/session.go
++++ b/network/session.go
+@@ -2067,3 +2067,43 @@ func (session *Session) WriteKeyVal(buffer *bytes.Buffer, key []byte, val []byte
+ // 	}
+ // 	return
+ // }
++
++// AppendClr reads a CLR value like GetClr but appends its bytes to dst instead
++// of allocating. It returns the extended buffer and whether the value is null.
++func (session *Session) AppendClr(dst []byte) ([]byte, bool, error) {
++	nb, err := session.GetByte()
++	if err != nil {
++		return dst, false, err
++	}
++	if nb == 0 || nb == 0xFF || nb == 0xFD {
++		return dst, true, nil
++	}
++	if nb != 0xFE {
++		chunk, err := session.GetBytes(int(nb))
++		if err != nil {
++			return dst, false, err
++		}
++		return append(dst, chunk...), false, nil
++	}
++	for {
++		var chunkSize int
++		if session.UseBigClrChunks {
++			chunkSize, err = session.GetInt(4, true, true)
++		} else {
++			var b byte
++			b, err = session.GetByte()
++			chunkSize = int(b)
++		}
++		if err != nil {
++			return dst, false, err
++		}
++		if chunkSize <= 0 {
++			return dst, false, nil
++		}
++		chunk, err := session.GetBytes(chunkSize)
++		if err != nil {
++			return dst, false, err
++		}
++		dst = append(dst, chunk...)
++	}
++}
+diff --git a/raw_columns.go b/raw_columns.go
+new file mode 100644
+index 0000000..2cd000a
+--- /dev/null
++++ b/raw_columns.go
+@@ -0,0 +1,137 @@
++package go_ora
++
++import (
++	"errors"
++	"io"
++
++	"github.com/sijms/go-ora/v2/network"
++)
++
++// Raw column mode (connection option RAW_COLUMNS=TRUE) keeps the values of a
++// query whose columns all have simple types as their wire bytes, appended to
++// one buffer per fetch, instead of decoding each into a boxed driver.Value.
++// Callers read them with DataSet.NextRaw. Statements with other column types
++// are decoded as usual.
++
++var ErrRawColumnsUnavailable = errors.New("raw columns are not available for this result set")
++
++type rawRows struct {
++	active bool
++	arena  []byte
++	cells  [][]byte
++	last   [][]byte
++	rows   int
++	next   int
++}
++
++func rawColumnSupported(col *ParameterInfo) bool {
++	switch col.DataType {
++	case NCHAR, CHAR:
++		// only database-charset UTF-8 text is passed through
++		return col.CharsetForm != 2 && (col.CharsetID == 871 || col.CharsetID == 873)
++	case NUMBER, IBFloat, IBDouble, RAW, DATE, TIMESTAMP, TIMESTAMPTZ, TimeStampDTY, TimeStampTZ_DTY:
++		return true
++	default:
++		return false
++	}
++}
++
++func (stmt *defaultStmt) useRawColumns() bool {
++	if !stmt.rawChecked {
++		stmt.rawChecked = true
++		stmt.rawColumns = stmt.connection.connOption.RawColumns && stmt.stmtType == SELECT && len(stmt.columns) > 0
++		for i := range stmt.columns {
++			if !rawColumnSupported(&stmt.columns[i]) {
++				stmt.rawColumns = false
++			}
++		}
++	}
++	return stmt.rawColumns
++}
++
++func (resultSet *ResultSet) readRawRow(session *network.Session, columns []ParameterInfo) error {
++	raw := &resultSet.raw
++	raw.active = true
++	if len(raw.last) != len(columns) {
++		raw.last = make([][]byte, len(columns))
++	}
++	for i := range columns {
++		col := &columns[i]
++		if col.getDataFromServer {
++			if (col.DataType == NCHAR || col.DataType == CHAR) && col.MaxCharLen == 0 ||
++				col.DataType == RAW && col.MaxLen == 0 {
++				raw.last[i] = nil
++			} else {
++				start := len(raw.arena)
++				var null bool
++				var err error
++				raw.arena, null, err = session.AppendClr(raw.arena)
++				if err != nil {
++					return err
++				}
++				if null {
++					raw.last[i] = nil
++				} else {
++					raw.last[i] = raw.arena[start:len(raw.arena):len(raw.arena)]
++				}
++			}
++		}
++		raw.cells = append(raw.cells, raw.last[i])
++	}
++	raw.rows++
++	return nil
++}
++
++// RawMode reports whether this result set holds raw column values.
++func (dataSet *DataSet) RawMode() bool {
++	rs := dataSet.currentResultSet()
++	if rs.raw.active {
++		return true
++	}
++	if stmt, ok := rs.parent.(*defaultStmt); ok {
++		return stmt.useRawColumns()
++	}
++	return false
++}
++
++// RawColumnTypes returns the wire type of each column.
++func (dataSet *DataSet) RawColumnTypes() []TNSType {
++	rs := dataSet.currentResultSet()
++	if rs.cols == nil {
++		return nil
++	}
++	types := make([]TNSType, len(*rs.cols))
++	for i, col := range *rs.cols {
++		types[i] = col.DataType
++	}
++	return types
++}
++
++// NextRaw fills dest with the next row's raw values (nil for NULL). Values
++// stay valid until the following call that fetches more rows.
++func (dataSet *DataSet) NextRaw(dest [][]byte) error {
++	rs := dataSet.currentResultSet()
++	if !dataSet.RawMode() {
++		return ErrRawColumnsUnavailable
++	}
++	raw := &rs.raw
++	if raw.next >= raw.rows {
++		if !rs.parent.hasMoreRows() {
++			return io.EOF
++		}
++		capacity := len(raw.arena)
++		raw.arena = make([]byte, 0, capacity)
++		raw.cells = raw.cells[:0:0]
++		raw.rows, raw.next = 0, 0
++		if err := rs.parent.fetch(rs); err != nil {
++			return err
++		}
++		if raw.rows == 0 {
++			return io.EOF
++		}
++	}
++	cols := len(raw.last)
++	copy(dest, raw.cells[raw.next*cols:(raw.next+1)*cols])
++	raw.next++
++	return nil
++}
+diff --git a/result_set.go b/result_set.go
+index bcfa24d..7f1eed7 100644
+--- a/result_set.go
++++ b/result_set.go
+@@ -23,6 +23,7 @@ type ResultSet struct {
+ 	index           int
+ 	parent          StmtInterface
+ 	lastErr         error
++	raw             rawRows
+ }
+ 
+ func (resultSet *ResultSet) load(session *network.Session) error {
+-- 
+2.43.0
+
