@@ -393,7 +393,9 @@ type mockBoard struct {
 	ID      int
 	Type    string
 	Sprints []map[string]any
-	Status  int
+	// Status fails the first sprint page; LaterPageStatus fails every page after it.
+	Status          int
+	LaterPageStatus int
 }
 
 // newMockAgileServer serves /board and /board/{id}/sprint like the Jira Software Agile API: startAt/maxResults
@@ -464,6 +466,10 @@ func newMockAgileServer(t *testing.T, boards []mockBoard, boardStartAts *[]int) 
 			}
 			if b.Status != 0 {
 				http.Error(w, `{"errorMessages":["The board does not support sprints"]}`, b.Status)
+				return
+			}
+			if b.LaterPageStatus != 0 && r.URL.Query().Get("startAt") != "0" {
+				http.Error(w, `{"errorMessages":["startAt is invalid"]}`, b.LaterPageStatus)
 				return
 			}
 			page(w, r, b.Sprints)
@@ -547,6 +553,59 @@ func TestJiraSprintsAcrossBoards(t *testing.T) {
 	for _, r := range got.rows {
 		if r["id"] == "1" && (r["startDate"] != "2015-04-11T05:22:00Z" || r["originBoardId"] != "1") {
 			t.Fatalf("unexpected sprint row %v (startDate must be normalized to UTC)", r)
+		}
+	}
+}
+
+func TestJiraSprintsSkipOnlyMissingBoards(t *testing.T) {
+	withNilID := append(mockSprints(1, 2, 2), map[string]any{"name": "no id", "state": "future"}, map[string]any{"name": "no id either", "state": "future"})
+	boards := []mockBoard{
+		{ID: 1, Type: "scrum", Status: http.StatusNotFound},
+		{ID: 2, Type: "scrum", Sprints: withNilID},
+	}
+	got, err := readTable(t, newMockJiraSource(newMockAgileServer(t, boards, nil)), "sprints", source.ReadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.rows) != 2 {
+		t.Fatalf("rows=%d want 2: the 404 board is skipped and sprints without an id are dropped: %v", len(got.rows), got.rows)
+	}
+
+	boards = []mockBoard{{ID: 3, Type: "scrum", Sprints: mockSprints(1, 120, 3), LaterPageStatus: http.StatusBadRequest}}
+	_, err = readTable(t, newMockJiraSource(newMockAgileServer(t, boards, nil)), "sprints", source.ReadOptions{})
+	if err == nil || !strings.Contains(err.Error(), "sprints for board 3 returned status 400") {
+		t.Fatalf("a 400 after the first page must fail the run instead of dropping the board's remaining sprints, got %v", err)
+	}
+}
+
+func TestJiraAgileStopsWithErrorAtPageCap(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&hits, 1)
+		writeJSON(w, map[string]any{"isLast": false, "values": []map[string]any{{"id": n, "type": "scrum"}}})
+	}))
+	defer srv.Close()
+
+	_, err := readTable(t, newMockJiraSource(srv), "boards", source.ReadOptions{})
+	if err == nil || !strings.Contains(err.Error(), "exceeded 1000 pages") {
+		t.Fatalf("expected a page-cap error instead of a silently partial table, got %v", err)
+	}
+	if hits != agileMaxPages {
+		t.Fatalf("hits=%d want %d", hits, agileMaxPages)
+	}
+}
+
+func TestInsecureRemoteURL(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"https://proxy.example.com": false,
+		"http://127.0.0.1:8089":     false,
+		"http://localhost:8089":     false,
+		"http://[::1]:8089":         false,
+		"http://proxy.example.com":  true,
+		"http://10.0.0.5:8080":      true,
+	} {
+		if got := insecureRemoteURL(raw); got != want {
+			t.Errorf("insecureRemoteURL(%q)=%v want %v", raw, got, want)
 		}
 	}
 }
@@ -746,7 +805,7 @@ func TestJiraNewTablesStrategy(t *testing.T) {
 }
 
 func TestAddAgileFields(t *testing.T) {
-	ids := agileFieldIDs{sprint: "customfield_10020", epicLink: "customfield_10014"}
+	ids := agileFieldIDs{resolved: true, sprint: "customfield_10020", epicLink: "customfield_10014"}
 	sprints := []any{map[string]any{"id": json.Number("7"), "name": "Sprint 7", "state": "closed", "boardId": json.Number("1")}}
 	epicParent := map[string]any{"key": "ENG-1", "fields": map[string]any{"issuetype": map[string]any{"hierarchyLevel": json.Number("1")}}}
 	storyParent := map[string]any{"key": "ENG-2", "fields": map[string]any{"issuetype": map[string]any{"hierarchyLevel": json.Number("0")}}}
@@ -757,15 +816,20 @@ func TestAddAgileFields(t *testing.T) {
 		flat        map[string]any
 		wantEpic    any
 		wantSprints bool
+		wantNoEpic  bool
 	}{
-		{"epic link field wins", ids, map[string]any{"fields_customfield_10014": "ENG-9", "fields_parent": epicParent, "fields_customfield_10020": sprints}, "ENG-9", true},
-		{"parent epic fallback", ids, map[string]any{"fields_parent": epicParent}, "ENG-1", true},
-		{"parent is not an epic", ids, map[string]any{"fields_parent": storyParent}, nil, true},
-		{"no agile fields on the site", agileFieldIDs{}, map[string]any{"fields_parent": epicParent}, "ENG-1", false},
+		{"epic link field wins", ids, map[string]any{"fields_customfield_10014": "ENG-9", "fields_parent": epicParent, "fields_customfield_10020": sprints}, "ENG-9", true, false},
+		{"parent epic fallback", ids, map[string]any{"fields_parent": epicParent}, "ENG-1", true, false},
+		{"parent is not an epic", ids, map[string]any{"fields_parent": storyParent}, nil, true, false},
+		{"no agile fields on the site", agileFieldIDs{resolved: true}, map[string]any{"fields_parent": epicParent}, "ENG-1", false, false},
+		{"field lookup failed", agileFieldIDs{}, map[string]any{"fields_parent": epicParent, "fields_customfield_10014": "ENG-9"}, nil, false, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			addAgileFields(tt.flat, tt.ids)
+			if _, ok := tt.flat["epic_key"]; ok == tt.wantNoEpic {
+				t.Fatalf("epic_key present=%v want %v", ok, !tt.wantNoEpic)
+			}
 			if tt.flat["epic_key"] != tt.wantEpic {
 				t.Fatalf("epic_key=%v want %v", tt.flat["epic_key"], tt.wantEpic)
 			}
@@ -821,5 +885,8 @@ func TestJiraIssuesIncludeSprintsAndEpicKey(t *testing.T) {
 	}
 	if _, ok := got.rows[0]["sprints"]; ok {
 		t.Fatalf("sprints must be absent when the sprint field is unknown: %v", got.rows[0])
+	}
+	if _, ok := got.rows[0]["epic_key"]; ok {
+		t.Fatalf("epic_key must be absent when /field fails, so a merge keeps the earlier value: %v", got.rows[0])
 	}
 }

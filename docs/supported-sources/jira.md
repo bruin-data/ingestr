@@ -16,7 +16,7 @@ URI parameters:
 - `email`: the email address used for authentication with the Jira API
 - `api_token`: the API token for authentication (required for Jira Cloud)
 - `cloud_id` (optional): your Atlassian site's cloud ID. Only needed for service accounts, and ingestr detects it automatically when it's not set
-- `base_url` (optional): a URL that replaces `https://<domain>`, e.g. to reach Jira through a proxy or to point ingestr at a mock server for testing
+- `base_url` (optional): a URL that replaces `https://<domain>`, e.g. to reach Jira through a proxy or to point ingestr at a mock server for testing. Use `https` for anything other than a local test server: over plain `http` your email and API token are sent unencrypted
 
 ## Example usage
 

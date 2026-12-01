@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -91,6 +92,9 @@ func (s *JiraSource) Connect(ctx context.Context, uri string) error {
 	siteURL := "https://" + creds.domain
 	if creds.baseURL != "" {
 		siteURL = creds.baseURL
+		if insecureRemoteURL(creds.baseURL) {
+			output.Warnf("Warning: jira base_url %s uses plain http, so the email and api_token are sent unencrypted\n", creds.baseURL)
+		}
 	}
 	if err := s.connect(ctx, siteURL, creds); err != nil {
 		return err
@@ -122,6 +126,19 @@ func (s *JiraSource) connect(ctx context.Context, siteURL string, creds jiraCred
 	_ = s.Close(ctx)
 	s.setClients(gatewayURL(cloudID), creds)
 	return s.verifyCredentials(ctx)
+}
+
+// insecureRemoteURL reports a plain-http URL that isn't loopback, e.g. a proxy, where Basic auth would travel in cleartext.
+func insecureRemoteURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" {
+		return false
+	}
+	if u.Hostname() == "localhost" {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	return ip == nil || !ip.IsLoopback()
 }
 
 var atlassianGatewayURL = "https://api.atlassian.com/ex/jira"

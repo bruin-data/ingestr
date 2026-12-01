@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/internal/output"
 	"github.com/bruin-data/ingestr/pkg/source"
 )
 
@@ -22,6 +24,8 @@ const (
 var sprintTimestampFields = []string{"startDate", "endDate", "completeDate", "createdDate"}
 
 type agileFieldIDs struct {
+	// resolved is false when /field couldn't be read, so the Epic Link field's ID is unknown.
+	resolved bool
 	sprint   string
 	epicLink string
 }
@@ -33,7 +37,7 @@ func (s *JiraSource) getAgileFieldIDs(ctx context.Context) (agileFieldIDs, error
 		return agileFieldIDs{}, err
 	}
 
-	var ids agileFieldIDs
+	ids := agileFieldIDs{resolved: true}
 	for _, f := range fields {
 		id, _ := f["id"].(string)
 		fieldSchema, _ := f["schema"].(map[string]any)
@@ -50,7 +54,11 @@ func (s *JiraSource) getAgileFieldIDs(ctx context.Context) (agileFieldIDs, error
 
 // addAgileFields copies the sprint field to a stable "sprints" column and sets "epic_key" from the legacy
 // Epic Link field, falling back to the parent issue when the parent is an epic.
+// Without a resolved field list neither column is set, so a merge doesn't overwrite earlier values with NULL.
 func addAgileFields(flat map[string]any, ids agileFieldIDs) {
+	if !ids.resolved {
+		return
+	}
 	if ids.sprint != "" {
 		flat["sprints"] = flat["fields_"+ids.sprint]
 	}
@@ -83,7 +91,8 @@ func parentEpicKey(parent any) (string, bool) {
 	return key, ok && key != ""
 }
 
-// paginateAgile walks an Agile API endpoint that pages with startAt and isLast.
+// paginateAgile walks an Agile API endpoint that pages with startAt and isLast. skipStatuses only apply to the
+// first page: a failure after some rows were read is an error, not an empty result.
 func (s *JiraSource) paginateAgile(ctx context.Context, endpoint, label string, params map[string]string, onPage func([]map[string]any) error, skipStatuses ...int) error {
 	startAt := 0
 
@@ -102,11 +111,13 @@ func (s *JiraSource) paginateAgile(ctx context.Context, endpoint, label string, 
 		if err != nil {
 			return fmt.Errorf("failed to fetch %s: %w", label, err)
 		}
-		for _, code := range skipStatuses {
-			if resp.StatusCode() == code {
-				config.Debug("[JIRA] skipping %s: status %d: %s", label, code, resp.String())
-				return nil
+		if startAt == 0 && slices.Contains(skipStatuses, resp.StatusCode()) {
+			if resp.StatusCode() == http.StatusBadRequest && strings.Contains(resp.String(), "does not support sprints") {
+				config.Debug("[JIRA] skipping %s: the board does not support sprints", label)
+			} else {
+				output.Warnf("Warning: skipping jira %s: status %d: %s\n", label, resp.StatusCode(), resp.String())
 			}
+			return nil
 		}
 		if !resp.IsSuccess() {
 			return fmt.Errorf("jira %s returned status %d: %s", label, resp.StatusCode(), resp.String())
@@ -131,8 +142,7 @@ func (s *JiraSource) paginateAgile(ctx context.Context, endpoint, label string, 
 		startAt += len(result.Values)
 	}
 
-	config.Debug("[JIRA] %s stopped after %d pages (agileMaxPages)", label, agileMaxPages)
-	return nil
+	return fmt.Errorf("jira %s exceeded %d pages; stopping instead of loading a partial result", label, agileMaxPages)
 }
 
 func (s *JiraSource) readBoards(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
@@ -194,6 +204,9 @@ func (s *JiraSource) readSprints(ctx context.Context, opts source.ReadOptions, r
 			fresh := make([]map[string]any, 0, len(rows))
 			mu.Lock()
 			for _, row := range rows {
+				if row["id"] == nil {
+					continue
+				}
 				id := fmt.Sprint(row["id"])
 				if _, dup := seen[id]; dup {
 					continue

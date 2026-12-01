@@ -149,8 +149,7 @@ func (s *JiraSource) scanWorklogChanges(ctx context.Context, endpoint, label str
 		since = next
 	}
 
-	config.Debug("[JIRA] %s stopped after %d pages (worklogMaxPages)", label, worklogMaxPages)
-	return nil
+	return fmt.Errorf("jira %s exceeded %d pages; stopping instead of loading a partial result", label, worklogMaxPages)
 }
 
 // nextWorklogSince reads since from nextPage instead of following the URL: nextPage points at the site URL,
