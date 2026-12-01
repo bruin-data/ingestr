@@ -627,13 +627,13 @@ func (s *SageIntacctSource) readAccountActivity(ctx context.Context, dims []stri
 }
 
 type queryRequest struct {
-	Object           string                       `json:"object"`
-	Fields           []string                     `json:"fields"`
-	Filters          []map[string]map[string]any  `json:"filters,omitempty"`
-	FilterParameters map[string]any               `json:"filterParameters,omitempty"`
-	OrderBy          []map[string]string          `json:"orderBy,omitempty"`
-	Start            int                          `json:"start"`
-	Size             int                          `json:"size"`
+	Object           string                      `json:"object"`
+	Fields           []string                    `json:"fields"`
+	Filters          []map[string]map[string]any `json:"filters,omitempty"`
+	FilterParameters map[string]any              `json:"filterParameters,omitempty"`
+	OrderBy          []map[string]string         `json:"orderBy,omitempty"`
+	Start            int                         `json:"start"`
+	Size             int                         `json:"size"`
 }
 
 type queryResponse struct {
