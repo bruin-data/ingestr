@@ -278,3 +278,17 @@ func TestBuildSelectQueryNumericExtractPartition(t *testing.T) {
 		t.Fatalf("query = %s, want %s", query, want)
 	}
 }
+
+func TestBuildSelectQueryAsOfSnapshot(t *testing.T) {
+	start, end := int64(1), int64(5)
+	columns := []schema.Column{{Name: "ID", DataType: schema.TypeInt64}}
+	query := buildSelectQueryAsOf("bench.t", columns, source.ReadOptions{
+		ExtractPartitionBy:           "ID",
+		ExtractPartitionKind:         source.ExtractPartitionKindNumeric,
+		ExtractPartitionNumericStart: &start,
+		ExtractPartitionNumericEnd:   &end,
+	}, nil, "2878223")
+	if want := `SELECT "ID" FROM "BENCH"."T" AS OF SCN 2878223 WHERE "ID" >= 1 AND "ID" < 5`; query != want {
+		t.Fatalf("query = %s, want %s", query, want)
+	}
+}

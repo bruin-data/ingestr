@@ -363,11 +363,19 @@ func (s *OracleSource) read(ctx context.Context, table string, tableSchema *sche
 		batchSize = 100000
 	}
 
+	asOf := ""
+	if column, scn, ok := s.snapshotPartitionColumn(ctx, table, tableSchema, opts); ok {
+		config.Debug("[SOURCE] Reading %s in parallel by %s as of SCN %s", table, column, scn)
+		opts.ExtractPartitionBy = column
+		opts.ExtractPartitionAuto = true
+		asOf = scn
+	}
+
 	read := func(ctx context.Context, readOpts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
-		return s.readQuery(ctx, table, columns, arrowSchema, batchSize, startTotal, readOpts, tzColumns)
+		return s.readQuery(ctx, table, columns, arrowSchema, batchSize, startTotal, readOpts, tzColumns, asOf)
 	}
 	discover := func(ctx context.Context, readOpts source.ReadOptions) (source.ExtractPartitionBounds, error) {
-		return s.discoverExtractPartitionBounds(ctx, table, readOpts)
+		return s.discoverExtractPartitionBounds(ctx, table, readOpts, asOf)
 	}
 	if opts.ExtractPartitioningEnabled() {
 		if col, err := source.ValidateExtractPartitionColumn(tableSchema, opts.ExtractPartitionBy); err == nil {
@@ -381,6 +389,49 @@ func (s *OracleSource) read(ctx context.Context, table string, tableSchema *sche
 	return source.ReadExtractPartitions(ctx, opts, tableSchema, read, discover)
 }
 
+// snapshotPartitionColumn picks a full-table read that can be split across
+// sessions without losing read consistency: every session reads AS OF the same
+// SCN, partitioned on a single-column integer primary key. It needs the current
+// SCN (V$DATABASE or DBMS_FLASHBACK) and flashback query on the table; without
+// them the read stays one cursor.
+func (s *OracleSource) snapshotPartitionColumn(ctx context.Context, table string, tableSchema *schema.TableSchema, opts source.ReadOptions) (string, string, bool) {
+	if opts.ExtractPartitioningEnabled() || opts.IncrementalKey != "" || opts.Limit > 0 || opts.Parallelism <= 1 ||
+		len(tableSchema.PrimaryKeys) != 1 {
+		return "", "", false
+	}
+	var column string
+	for _, col := range tableSchema.Columns {
+		if col.Name == tableSchema.PrimaryKeys[0] && oracleNumericPartitionColumn(col) {
+			column = col.Name
+		}
+	}
+	if column == "" {
+		return "", "", false
+	}
+
+	var scn string
+	for _, query := range []string{
+		"SELECT TO_CHAR(CURRENT_SCN) FROM V$DATABASE",
+		"SELECT TO_CHAR(DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER) FROM DUAL",
+	} {
+		if err := s.db.QueryRowContext(ctx, query).Scan(&scn); err == nil {
+			break
+		}
+		scn = ""
+	}
+	if scn == "" {
+		config.Debug("[SOURCE] Reading %s with one cursor: the current SCN is not readable (grant SELECT on V_$DATABASE or EXECUTE on DBMS_FLASHBACK for parallel reads)", table)
+		return "", "", false
+	}
+	var probe int
+	err := s.db.QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s AS OF SCN %s WHERE ROWNUM = 1", quoteTable(table), scn)).Scan(&probe)
+	if err != nil {
+		config.Debug("[SOURCE] Reading %s with one cursor: flashback query failed: %v", table, err)
+		return "", "", false
+	}
+	return column, scn, true
+}
+
 func oracleNumericPartitionColumn(col schema.Column) bool {
 	switch col.DataType {
 	case schema.TypeInt8, schema.TypeInt16, schema.TypeInt32, schema.TypeInt64:
@@ -391,9 +442,9 @@ func oracleNumericPartitionColumn(col schema.Column) bool {
 	return false
 }
 
-func (s *OracleSource) discoverExtractPartitionBounds(ctx context.Context, table string, opts source.ReadOptions) (source.ExtractPartitionBounds, error) {
+func (s *OracleSource) discoverExtractPartitionBounds(ctx context.Context, table string, opts source.ReadOptions, asOf string) (source.ExtractPartitionBounds, error) {
 	partition := quoteIdentifier(opts.ExtractPartitionBy)
-	query := fmt.Sprintf("SELECT MIN(%s), MAX(%s), COUNT(*), COUNT(%s) FROM %s", partition, partition, partition, quoteTable(table))
+	query := fmt.Sprintf("SELECT MIN(%s), MAX(%s), COUNT(*), COUNT(%s) FROM %s%s", partition, partition, partition, quoteTable(table), asOfClause(asOf))
 	var minValue, maxValue sql.NullInt64
 	var totalCount, nonNullCount int64
 	if err := s.db.QueryRowContext(ctx, query).Scan(&minValue, &maxValue, &totalCount, &nonNullCount); err != nil {
@@ -406,13 +457,13 @@ func (s *OracleSource) discoverExtractPartitionBounds(ctx context.Context, table
 	return source.ExtractPartitionBoundsFromValues(opts.ExtractPartitionKind, lo, hi, totalCount, nonNullCount)
 }
 
-func (s *OracleSource) readQuery(ctx context.Context, table string, columns []schema.Column, arrowSchema *arrow.Schema, batchSize int, startTotal time.Time, opts source.ReadOptions, tzColumns map[string]bool) (<-chan source.RecordBatchResult, error) {
+func (s *OracleSource) readQuery(ctx context.Context, table string, columns []schema.Column, arrowSchema *arrow.Schema, batchSize int, startTotal time.Time, opts source.ReadOptions, tzColumns map[string]bool, asOf string) (<-chan source.RecordBatchResult, error) {
 	results := make(chan source.RecordBatchResult, source.RecordBatchBufferSize(opts, 8))
 
 	go func() {
 		defer close(results)
 
-		query := buildSelectQuery(table, columns, opts, tzColumns)
+		query := buildSelectQueryAsOf(table, columns, opts, tzColumns, asOf)
 		config.Debug("[SOURCE] Query: %s", query)
 
 		startQuery := time.Now()
@@ -556,7 +607,18 @@ func buildArrowSchema(columns []schema.Column) *arrow.Schema {
 	return arrow.NewSchema(fields, nil)
 }
 
+func asOfClause(scn string) string {
+	if scn == "" {
+		return ""
+	}
+	return " AS OF SCN " + scn
+}
+
 func buildSelectQuery(table string, columns []schema.Column, opts source.ReadOptions, tzColumns map[string]bool) string {
+	return buildSelectQueryAsOf(table, columns, opts, tzColumns, "")
+}
+
+func buildSelectQueryAsOf(table string, columns []schema.Column, opts source.ReadOptions, tzColumns map[string]bool, asOf string) string {
 	colNames := make([]string, len(columns))
 	for i, col := range columns {
 		if tzColumns[col.Name] {
@@ -569,7 +631,7 @@ func buildSelectQuery(table string, columns []schema.Column, opts source.ReadOpt
 		}
 	}
 
-	query := fmt.Sprintf("SELECT %s FROM %s", strings.Join(colNames, ", "), quoteTable(table))
+	query := fmt.Sprintf("SELECT %s FROM %s%s", strings.Join(colNames, ", "), quoteTable(table), asOfClause(asOf))
 
 	var conditions []string
 	if opts.IncrementalKey != "" {
