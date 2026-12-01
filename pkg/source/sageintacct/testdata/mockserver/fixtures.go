@@ -79,8 +79,8 @@ func fixtures() (map[string]*object, map[string]bool) {
 			jeLine("5012", "501", "2", "credit", "4000", "400", "1500.00", "2025-01-15", "posted", "1", "1", "USD"),
 			jeLine("5013", "501", "3", "debit", "1200", "120", "250.50", "2025-01-15", "posted", "1", "1", "USD"),
 			jeLine("5014", "501", "4", "credit", "4000", "400", "250.50", "2025-01-15", "posted", "1", "1", "USD"),
-			jeLine("5021", "502", "1", "debit", "6100", "610", "99.99", "2025-02-03", "posted", "1", "2", "USD"),
-			jeLine("5022", "502", "2", "credit", "2000", "200", "99.99", "2025-02-03", "posted", "1", "2", "USD"),
+			withProject(jeLine("5021", "502", "1", "debit", "6100", "610", "99.99", "2025-02-03", "posted", "1", "2", "USD"), "11"),
+			withProject(jeLine("5022", "502", "2", "credit", "2000", "200", "99.99", "2025-02-03", "posted", "1", "2", "USD"), "11"),
 			jeLine("5031", "503", "1", "debit", "6100", "610", "10.00", "2025-02-03", "draft", "2", "2", "GBP"),
 			jeLine("5032", "503", "2", "credit", "2000", "200", "10.00", "2025-02-03", "draft", "2", "2", "GBP"),
 		}},
@@ -166,6 +166,11 @@ func jeLine(key, entry, lineNo, txnType, accountID, accountKey, amount, entryDat
 		"audit":            audit(entryDate+"T09:00:00Z", entryDate+"T09:00:00Z"),
 		"_entity":          map[string]string{"USD": "US-100", "GBP": "UK-200"}[currency],
 	}
+}
+
+func withProject(line obj, project string) obj {
+	line["dimensions"].(obj)["project"] = ref(project, "P-"+project, "projects/project")
+	return line
 }
 
 // modelFor builds the model service response from the records' shape: maps with a key or id are
