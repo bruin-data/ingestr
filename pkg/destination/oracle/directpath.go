@@ -646,9 +646,11 @@ func (d *OracleDestination) loadDirectPath(ctx context.Context, batches <-chan d
 			if bulk == nil {
 				return nil
 			}
+			start := time.Now()
 			err := bulk.Commit()
 			bulk = nil
 			streamed = true
+			config.Debug("[ORACLE] Direct-path load committed in %v", time.Since(start))
 			return err
 		}
 		load := func(batch directPathBatch) (string, error) {
