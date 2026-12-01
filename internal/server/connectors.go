@@ -448,6 +448,7 @@ func GetConnectors() []ConnectorType {
 		genericURIConnector("twocheckout", "2Checkout", []string{"twocheckout"}, true, false),
 		genericURIConnector("typeform", "Typeform", []string{"typeform"}, true, false),
 		genericURIConnector("vertica", "Vertica", []string{"vertica"}, true, true),
+		genericURIConnector("vitally", "Vitally", []string{"vitally"}, true, false),
 		genericURIConnector("wise", "Wise", []string{"wise"}, true, false),
 		genericURIConnector("wistia", "Wistia", []string{"wistia"}, true, false),
 		genericURIConnector("yfinance", "Yahoo Finance", []string{"yfinance"}, true, false),
