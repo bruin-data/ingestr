@@ -194,7 +194,7 @@ func IngestCommand() *cli.Command {
 			&cli.IntFlag{
 				Name:    "page-size",
 				Usage:   "The page size to be used when fetching data from SQL sources",
-				Value:   25000,
+				Value:   config.DefaultPageSize,
 				Sources: cli.EnvVars("PAGE_SIZE", "INGESTR_PAGE_SIZE"),
 			},
 			&cli.IntFlag{

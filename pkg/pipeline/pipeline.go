@@ -94,6 +94,7 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 	}
 	ctx = annotation.WithPayload(ctx, annotations)
 	cleanupBaseCtx := context.WithoutCancel(ctx)
+	p.config.PageSize = p.config.EffectivePageSize()
 
 	if err := validateManagedChangeConfig(p.config); err != nil {
 		return err

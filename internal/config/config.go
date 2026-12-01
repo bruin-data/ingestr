@@ -203,6 +203,33 @@ const (
 
 const defaultPostgresWriteParallelism = 8
 
+// DefaultPageSize is the default of the --page-size CLI flag.
+// EffectivePageSize compares against it to apply destination defaults.
+const DefaultPageSize = 25000
+
+// defaultOraclePageSize keeps Oracle direct-path loads, which stream through
+// one session, fed in small steps: the load starts sooner and never queues
+// a backlog of large batches.
+const defaultOraclePageSize = 5000
+
+// EffectivePageSize returns the page size, replacing the default with a
+// destination-specific one where that is faster.
+func (c *IngestConfig) EffectivePageSize() int {
+	if c.PageSize == DefaultPageSize && isOracleURI(c.DestURI) {
+		return defaultOraclePageSize
+	}
+	return c.PageSize
+}
+
+func isOracleURI(uri string) bool {
+	scheme, _, _ := strings.Cut(strings.ToLower(uri), "://")
+	switch scheme {
+	case "oracle", "oracle+cx_oracle", "exadata", "oracle+exadata", "oracle_exadata":
+		return true
+	}
+	return false
+}
+
 func (c *IngestConfig) EffectiveDestinationParallelism() int {
 	if c.DestinationParallelism > 0 {
 		return c.DestinationParallelism
@@ -235,7 +262,7 @@ func DefaultConfig() *IngestConfig {
 		CDCWALStaging:           "inmemory",
 		CDCWALBufferBytes:       DefaultCDCWALBufferBytes,
 		Progress:                ProgressInteractive,
-		PageSize:                25000,
+		PageSize:                DefaultPageSize,
 		MaxBatchBytes:           512 << 20, // 512 MiB
 		LoaderFileSize:          25000,
 		ExtractParallelism:      5,
