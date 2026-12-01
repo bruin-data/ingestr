@@ -20,6 +20,7 @@ import (
 	httpclient "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
+	"github.com/bruin-data/ingestr/pkg/source/atlassian"
 )
 
 const (
@@ -107,7 +108,7 @@ func (s *JiraSource) Connect(ctx context.Context, uri string) error {
 // Scoped tokens (e.g. service accounts) are rejected on the site URL (401, or 403 on some sites) and only work through the gateway.
 func (s *JiraSource) connect(ctx context.Context, siteURL string, creds jiraCredentials) error {
 	if creds.cloudID != "" {
-		s.setClients(gatewayURL(creds.cloudID), creds)
+		s.setClients(atlassian.GatewayBaseURL("jira", creds.cloudID), creds)
 		return s.verifyCredentials(ctx)
 	}
 
@@ -117,14 +118,14 @@ func (s *JiraSource) connect(ctx context.Context, siteURL string, creds jiraCred
 		return err
 	}
 
-	cloudID, lookupErr := lookupCloudID(ctx, siteURL)
+	cloudID, lookupErr := atlassian.LookupCloudID(ctx, siteURL)
 	if lookupErr != nil {
 		return fmt.Errorf("%w (cloud ID lookup failed: %v; for service accounts, set cloud_id in the URI)", err, lookupErr)
 	}
 
 	config.Debug("[JIRA] Site URL rejected the credentials, retrying through the API gateway with cloud ID %s", cloudID)
 	_ = s.Close(ctx)
-	s.setClients(gatewayURL(cloudID), creds)
+	s.setClients(atlassian.GatewayBaseURL("jira", cloudID), creds)
 	return s.verifyCredentials(ctx)
 }
 
@@ -141,12 +142,6 @@ func insecureRemoteURL(raw string) bool {
 	return ip == nil || !ip.IsLoopback()
 }
 
-var atlassianGatewayURL = "https://api.atlassian.com/ex/jira"
-
-func gatewayURL(cloudID string) string {
-	return fmt.Sprintf("%s/%s", atlassianGatewayURL, url.PathEscape(cloudID))
-}
-
 // The platform and Agile APIs share one limiter because Jira rate-limits the site as a whole.
 func (s *JiraSource) setClients(rootURL string, creds jiraCredentials) {
 	limiter := httpclient.NewRateLimiter(rateLimit, rateLimitBurst)
@@ -155,36 +150,7 @@ func (s *JiraSource) setClients(rootURL string, creds jiraCredentials) {
 }
 
 func newJiraClient(baseURL string, creds jiraCredentials, limiter *httpclient.RateLimiter) *httpclient.Client {
-	return httpclient.New(
-		httpclient.WithBaseURL(baseURL),
-		httpclient.WithTimeout(60*time.Second),
-		httpclient.WithRateLimiterInstance(limiter),
-		httpclient.WithDebug(config.DebugMode),
-		httpclient.WithAuth(httpclient.NewBasicAuth(creds.email, creds.apiToken)),
-	)
-}
-
-func lookupCloudID(ctx context.Context, siteURL string) (string, error) {
-	client := httpclient.New(httpclient.WithTimeout(30*time.Second), httpclient.WithDebug(config.DebugMode))
-	defer func() { _ = client.Close() }()
-
-	var info struct {
-		CloudID string `json:"cloudId"`
-	}
-	resp, err := client.R(ctx).Get(siteURL + "/_edge/tenant_info")
-	if err != nil {
-		return "", err
-	}
-	if !resp.IsSuccess() {
-		return "", fmt.Errorf("status %d: %s", resp.StatusCode(), resp.String())
-	}
-	if err := resp.JSON(&info); err != nil {
-		return "", err
-	}
-	if info.CloudID == "" {
-		return "", errors.New("tenant_info returned no cloudId")
-	}
-	return info.CloudID, nil
+	return atlassian.NewClient(baseURL, creds.email, creds.apiToken, httpclient.WithRateLimiterInstance(limiter))
 }
 
 var (
@@ -379,9 +345,7 @@ func parseURI(uri string) (jiraCredentials, error) {
 		return jiraCredentials{}, fmt.Errorf("domain is required in jira URI: jira://<domain>?email=<email>&api_token=<api_token>")
 	}
 
-	if !strings.Contains(domain, ".") {
-		domain = domain + ".atlassian.net"
-	}
+	domain = atlassian.SiteDomain(domain)
 
 	email := parsed.Query().Get("email")
 	if email == "" {

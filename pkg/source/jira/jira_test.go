@@ -11,6 +11,7 @@ import (
 
 	httpclient "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/source"
+	"github.com/bruin-data/ingestr/pkg/source/atlassian"
 )
 
 func TestParseURI(t *testing.T) {
@@ -369,15 +370,15 @@ func TestJiraConnectFallsBackToGateway(t *testing.T) {
 	}))
 	defer site.Close()
 
-	orig := atlassianGatewayURL
-	atlassianGatewayURL = gateway.URL
-	defer func() { atlassianGatewayURL = orig }()
+	orig := atlassian.GatewayURL
+	atlassian.GatewayURL = gateway.URL
+	defer func() { atlassian.GatewayURL = orig }()
 
 	s := &JiraSource{}
 	if err := s.connect(context.Background(), site.URL, creds); err != nil {
 		t.Fatalf("expected gateway fallback to succeed, got %v", err)
 	}
-	if len(gatewayPaths) != 1 || gatewayPaths[0] != "/abc-123/rest/api/3/myself" {
+	if len(gatewayPaths) != 1 || gatewayPaths[0] != "/jira/abc-123/rest/api/3/myself" {
 		t.Fatalf("unexpected gateway calls %v", gatewayPaths)
 	}
 
@@ -386,7 +387,7 @@ func TestJiraConnectFallsBackToGateway(t *testing.T) {
 	if err := s.connect(context.Background(), site.URL, creds); err != nil {
 		t.Fatalf("expected gateway fallback on 403 to succeed, got %v", err)
 	}
-	if len(gatewayPaths) != 1 || gatewayPaths[0] != "/abc-123/rest/api/3/myself" {
+	if len(gatewayPaths) != 1 || gatewayPaths[0] != "/jira/abc-123/rest/api/3/myself" {
 		t.Fatalf("unexpected gateway calls %v", gatewayPaths)
 	}
 
@@ -403,7 +404,7 @@ func TestJiraConnectFallsBackToGateway(t *testing.T) {
 	if err := s.connect(context.Background(), site.URL, creds); err != nil {
 		t.Fatalf("expected explicit cloud_id to succeed, got %v", err)
 	}
-	if len(gatewayPaths) != 1 || gatewayPaths[0] != "/explicit-id/rest/api/3/myself" {
+	if len(gatewayPaths) != 1 || gatewayPaths[0] != "/jira/explicit-id/rest/api/3/myself" {
 		t.Fatalf("unexpected gateway calls %v", gatewayPaths)
 	}
 }

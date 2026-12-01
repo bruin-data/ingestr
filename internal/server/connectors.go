@@ -290,6 +290,7 @@ func GetConnectors() []ConnectorType {
 
 	connectors = append(
 		connectors,
+		genericURIConnector("11x", "11x", []string{"11x"}, true, false),
 		genericURIConnector("abra", "ABRA Flexi", []string{"abra", "flexibee"}, true, false),
 		genericURIConnector("adjust", "Adjust", []string{"adjust"}, true, false),
 		genericURIConnector("adapty", "Adapty", []string{"adapty"}, true, false),
@@ -309,6 +310,7 @@ func GetConnectors() []ConnectorType {
 		genericURIConnector("athena", "Amazon Athena", []string{"athena"}, true, true),
 		genericURIConnector("iceberg", "Apache Iceberg", []string{"iceberg", "iceberg+rest", "iceberg+r2", "iceberg+glue", "iceberg+hive", "iceberg+hadoop", "iceberg+sql", "iceberg+sqlite", "iceberg+postgres"}, false, true),
 		genericURIConnector("attio", "Attio", []string{"attio"}, true, true),
+		genericURIConnector("avalara", "Avalara AvaTax", []string{"avalara"}, true, false),
 		genericURIConnector("avro", "Avro File", []string{"avro"}, true, false),
 		genericURIConnector("balldontlie", "balldontlie", []string{"balldontlie"}, true, false),
 		genericURIConnector("bamboohr", "BambooHR", []string{"bamboohr"}, true, false),
@@ -323,6 +325,7 @@ func GetConnectors() []ConnectorType {
 		genericURIConnector("clickhouse", "ClickHouse", []string{"clickhouse"}, true, true),
 		genericURIConnector("clickup", "ClickUp", []string{"clickup"}, true, false),
 		genericURIConnector("cloudflareradar", "Cloudflare Radar", []string{"cloudflare-radar", "cloudflareradar"}, true, false),
+		genericURIConnector("confluence", "Confluence", []string{"confluence"}, true, false),
 		genericURIConnector("couchbase", "Couchbase", []string{"couchbase"}, true, false),
 		genericURIConnector("cratedb", "CrateDB", []string{"cratedb"}, true, true),
 		genericURIConnector("cursor", "Cursor", []string{"cursor"}, true, false),
@@ -398,6 +401,7 @@ func GetConnectors() []ConnectorType {
 		genericURIConnector("phantombuster", "PhantomBuster", []string{"phantombuster"}, true, false),
 		genericURIConnector("pinterest", "Pinterest", []string{"pinterest"}, true, false),
 		genericURIConnector("pipedrive", "Pipedrive", []string{"pipedrive"}, true, false),
+		genericURIConnector("pitchapi", "PitchAPI", []string{"pitchapi"}, true, false),
 		genericURIConnector("plusvibeai", "PlusVibe AI", []string{"plusvibeai"}, true, false),
 		genericURIConnector("polymarket", "Polymarket", []string{"polymarket"}, true, false),
 		genericURIConnector("posthog", "PostHog", []string{"posthog"}, true, false),
