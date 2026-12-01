@@ -4,27 +4,31 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 ADDR="${ADDR:-127.0.0.1:8089}"
-DB="${DB:-/tmp/ingestr_jira_mock.duckdb}"
-INGESTR="${INGESTR:-$ROOT/bin/ingestr}"
 THROTTLE_EVERY="${THROTTLE_EVERY:-0}"
 SOURCE_URI="jira://mock?email=bot%40example.com&api_token=mock-token&base_url=http%3A%2F%2F${ADDR/:/%3A}"
+# Private work dir for the mock binary, its log and the database, so nothing goes through shared /tmp paths.
+WORK="$(mktemp -d)"
+DB="$WORK/jira.duckdb"
+MOCK_LOG="$WORK/jiramock.log"
 
 cd "$ROOT"
-[ -x "$INGESTR" ] || make build
-rm -f "$DB"
+# Rebuild so the checks run against the current source, unless INGESTR names a binary explicitly.
+if [ -z "${INGESTR:-}" ]; then
+  make build
+  INGESTR="$ROOT/bin/ingestr"
+fi
 
-go build -o /tmp/jiramock ./tests/jiramock
+go build -o "$WORK/jiramock" ./tests/jiramock
 MOCK_PID=""
 start_mock() {
   [ -n "$MOCK_PID" ] && kill "$MOCK_PID" && wait "$MOCK_PID" 2>/dev/null || true
-  /tmp/jiramock -addr "$ADDR" -throttle-every "$THROTTLE_EVERY" "$@" >>/tmp/jiramock.log 2>&1 &
+  "$WORK/jiramock" -addr "$ADDR" -throttle-every "$THROTTLE_EVERY" "$@" >>"$MOCK_LOG" 2>&1 &
   MOCK_PID=$!
   sleep 0.5
-  kill -0 "$MOCK_PID" 2>/dev/null || { echo "mock server failed to start, see /tmp/jiramock.log" >&2; exit 1; }
+  kill -0 "$MOCK_PID" 2>/dev/null || { echo "mock server failed to start, see $MOCK_LOG" >&2; exit 1; }
   until curl -s -o /dev/null "http://$ADDR/"; do sleep 0.2; done
 }
 trap '[ -n "$MOCK_PID" ] && kill $MOCK_PID 2>/dev/null || true' EXIT
-: >/tmp/jiramock.log
 
 ingest() {
   "$INGESTR" ingest --source-uri "$SOURCE_URI" --dest-uri "duckdb:///$DB" --yes --progress log "$@"
@@ -75,5 +79,5 @@ check "issues: epic_key and sprints links" \
   "select string_agg(key || '=' || coalesce(epic_key, '-') || '/' || coalesce(sprints->>'\$[0].name', '-'), ' ' order by key) from main.issues" \
   "ENG-1=-/- ENG-2=ENG-1/ENG Sprint 60 ENG-3=ENG-1/ENG Sprint 60 ENG-4=ENG-1/ENG Sprint 60"
 
-[ "$FAILED" = 0 ] || { echo "assertions failed; database left at $DB" >&2; exit 1; }
-echo "All assertions passed; database at $DB"
+[ "$FAILED" = 0 ] || { echo "assertions failed; database and mock log left in $WORK" >&2; exit 1; }
+echo "All assertions passed; database and mock log in $WORK"

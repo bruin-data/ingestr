@@ -14,10 +14,11 @@ ingestr ingest \
   --source-table worklogs --dest-uri duckdb:///jira.duckdb --dest-table main.worklogs
 ```
 
-`run_e2e.sh` builds ingestr, loads every table into `/tmp/ingestr_jira_mock.duckdb` (including an incremental
+`run_e2e.sh` rebuilds ingestr (or uses `INGESTR=/path/to/ingestr`), loads every table into a DuckDB file in a fresh
+`mktemp -d` directory (including an incremental
 run that picks up deleted worklogs and a re-run of an earlier window), then asserts row counts, distinct IDs,
 tombstones, column types and the issue sprint/epic links. It needs the `duckdb` CLI (or `DUCKDB_BIN=/path/to/duckdb`)
-and leaves the database for inspection.
+and leaves the database and mock log in that directory for inspection.
 
 Dataset:
 
