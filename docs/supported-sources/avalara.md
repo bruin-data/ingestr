@@ -27,7 +27,7 @@ Here's a sample command that copies AvaTax transactions into a DuckDB database:
 
 ```sh
 ingestr ingest \
-  --source-uri 'avalara://?account_id=1100012345&license_key=ABCDEF0123456789' \
+  --source-uri 'avalara://?account_id=1100012345&license_key=your-license-key' \
   --source-table 'transactions' \
   --dest-uri duckdb:///avalara.duckdb \
   --dest-table 'avalara.transactions'
@@ -53,7 +53,7 @@ For example, to load the transactions changed in January 2024:
 
 ```sh
 ingestr ingest \
-  --source-uri 'avalara://?account_id=1100012345&license_key=ABCDEF0123456789&history_start=2020-01-01' \
+  --source-uri 'avalara://?account_id=1100012345&license_key=your-license-key&history_start=2020-01-01' \
   --source-table 'transactions' \
   --dest-uri duckdb:///avalara.duckdb \
   --dest-table 'avalara.transactions' \

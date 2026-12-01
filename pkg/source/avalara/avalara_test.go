@@ -20,7 +20,7 @@ import (
 
 const (
 	testAccountID  = "1100012345"
-	testLicenseKey = "ABCDEF0123456789"
+	testLicenseKey = "test-license-key"
 )
 
 func TestParseURI(t *testing.T) {
