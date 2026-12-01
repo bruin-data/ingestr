@@ -395,6 +395,7 @@ func GetConnectors() []ConnectorType {
 		genericURIConnector("onelake", "OneLake", []string{"onelake"}, false, true),
 		genericURIConnector("openai", "OpenAI", []string{"openai"}, true, false),
 		genericURIConnector("oracle", "Oracle", []string{"oracle", "oracle+cx_oracle"}, true, true),
+		genericURIConnector("outreach", "Outreach", []string{"outreach"}, true, false),
 		genericURIConnector("paddle", "Paddle", []string{"paddle"}, true, false),
 		genericURIConnector("payrails", "Payrails", []string{"payrails"}, true, false),
 		genericURIConnector("peeringdb", "PeeringDB", []string{"peeringdb"}, true, false),

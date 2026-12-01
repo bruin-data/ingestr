@@ -46,6 +46,7 @@ Use this page to browse platforms by category. The sidebar keeps the full alphab
 - [Gorgias](/supported-sources/gorgias.md)
 - [HubSpot](/supported-sources/hubspot.md)
 - [Intercom](/supported-sources/intercom.md)
+- [Outreach](/supported-sources/outreach.md)
 - [Pipedrive](/supported-sources/pipedrive.md)
 - [Plus Vibe AI](/supported-sources/plusvibeai.md)
 - [Salesforce](/supported-sources/salesforce.md)
