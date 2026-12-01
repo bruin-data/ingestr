@@ -286,6 +286,7 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
               { text: "PhantomBuster", link: "/supported-sources/phantombuster.md" },
               { text: "Pinterest", link: "/supported-sources/pinterest.md" },
               { text: "Pipedrive", link: "/supported-sources/pipedrive.md" },
+              { text: "PitchAPI", link: "/supported-sources/pitchapi.md" },
               { text: "Polymarket", link: "/supported-sources/polymarket.md" },
               { text: "PostHog", link: "/supported-sources/posthog.md" },
               { text: "Primer", link: "/supported-sources/primer.md" },

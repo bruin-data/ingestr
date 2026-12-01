@@ -398,6 +398,7 @@ func GetConnectors() []ConnectorType {
 		genericURIConnector("phantombuster", "PhantomBuster", []string{"phantombuster"}, true, false),
 		genericURIConnector("pinterest", "Pinterest", []string{"pinterest"}, true, false),
 		genericURIConnector("pipedrive", "Pipedrive", []string{"pipedrive"}, true, false),
+		genericURIConnector("pitchapi", "PitchAPI", []string{"pitchapi"}, true, false),
 		genericURIConnector("plusvibeai", "PlusVibe AI", []string{"plusvibeai"}, true, false),
 		genericURIConnector("polymarket", "Polymarket", []string{"polymarket"}, true, false),
 		genericURIConnector("posthog", "PostHog", []string{"posthog"}, true, false),
