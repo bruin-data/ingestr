@@ -204,7 +204,10 @@ func (s *PitchAPISource) GetTable(ctx context.Context, req source.TableRequest) 
 		TablePrimaryKeys:    cfg.primaryKeys,
 		TableIncrementalKey: cfg.incrementalKey,
 		TableStrategy:       cfg.strategy,
-		KnownSchema:         false,
+		// A league-season read always covers the whole season, so delete+insert
+		// takes its bounds from the rows read rather than from the CLI interval.
+		TableIgnoresInterval: cfg.dataset == "" && s.league != "",
+		KnownSchema:          false,
 		SchemaFn: func(context.Context) (*schema.TableSchema, error) {
 			return nil, fmt.Errorf("pitchapi source relies on schema inference")
 		},
@@ -234,22 +237,24 @@ var tables = map[string]tableConfig{
 		primaryKeys: []string{"id"},
 		strategy:    config.StrategyMerge,
 	},
-	// merge, not delete+insert: the API has no per-row timestamp to use as an
-	// incremental key, and a primary-key upsert is idempotent for a match that
-	// is read again. --full-refresh is the escape hatch when a correction has
-	// to remove a row.
+	// matches keeps merge: a rescheduled match changes its date, so a delete
+	// over the window would leave the old row behind.
 	"matches": {
 		primaryKeys:    []string{"id"},
 		incrementalKey: "date",
 		strategy:       config.StrategyMerge,
 	},
+	// shots, events and match_stats are replaced day by day, so a row the
+	// provider corrects or removes does not linger as merge would leave it.
 	"shots": {
-		primaryKeys: []string{"match_id", "id"},
-		strategy:    config.StrategyMerge,
+		primaryKeys:    []string{"match_id", "id"},
+		incrementalKey: "date",
+		strategy:       config.StrategyDeleteInsert,
 	},
 	"events": {
-		primaryKeys: []string{"match_id", "event_type", "minute", "minute_added", "team_id", "player_id"},
-		strategy:    config.StrategyMerge,
+		primaryKeys:    []string{"match_id", "event_type", "minute", "minute_added", "team_id", "player_id"},
+		incrementalKey: "date",
+		strategy:       config.StrategyDeleteInsert,
 	},
 	"lineups": {
 		primaryKeys: []string{"match_id", "team_id"},
@@ -259,9 +264,11 @@ var tables = map[string]tableConfig{
 		primaryKeys: []string{"match_id", "player_id"},
 		strategy:    config.StrategyMerge,
 	},
+	// "Top stats" repeats keys from the other groups, so group_name is part of the key.
 	"match_stats": {
-		primaryKeys: []string{"match_id", "period", "key"},
-		strategy:    config.StrategyMerge,
+		primaryKeys:    []string{"match_id", "period", "group_name", "key"},
+		incrementalKey: "date",
+		strategy:       config.StrategyDeleteInsert,
 	},
 
 	// Bulk tables: one export job per read, so every one of them replaces the

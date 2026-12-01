@@ -123,11 +123,12 @@ duckdb pitch.duckdb -c "CREATE TABLE shots AS SELECT * FROM read_parquet('signed
 
 ## Implementation Notes
 
-- Strategies: `replace` for the whole-table reads (`leagues`, `teams`, the `_bulk` tables),
-  `merge` for everything keyed per row. Delete+insert was considered and dropped: the API
-  serves no per-row timestamp to use as an incremental key, and a primary-key upsert already
-  makes re-reading a match idempotent. `--full-refresh` covers a correction that has to remove
-  a row.
+- Strategies: `replace` for the whole-table reads (`leagues`, `teams`, the `_bulk` tables);
+  `delete+insert` on `date` for `shots`, `events` and `match_stats`, so a corrected or removed
+  row does not linger; `merge` for `matches`, `players`, `lineups` and `player_stats`. Use one
+  destination table per `league`/`season`.
+- `match_stats` keys on `group_name` as well: the "Top stats" group repeats keys from the
+  other groups.
 - `players` is `merge` rather than `replace` because its rows are derived from the matches in
   the window: replacing would keep only those players and drop the rest of the catalogue.
 - The rate limiter paces at 8 requests a second (Free allows 600/min, about 10/s), and a `429`

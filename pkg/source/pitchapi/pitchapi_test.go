@@ -117,8 +117,10 @@ func TestGetTableStrategies(t *testing.T) {
 	}{
 		{"leagues", "id", "", "replace"},
 		{"matches", "id", "date", "merge"},
-		{"shots", "match_id", "", "merge"},
+		{"shots", "match_id", "date", "delete+insert"},
+		{"match_stats", "group_name", "date", "delete+insert"},
 		{"shots_bulk", "match_id", "", "replace"},
+		{"teams_bulk", "id", "", "replace"},
 	}
 
 	for _, tc := range cases {
