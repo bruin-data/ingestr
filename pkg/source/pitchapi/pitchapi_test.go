@@ -192,14 +192,14 @@ func TestDailyQuotaStops(t *testing.T) {
 
 func TestTeamsSkipsALeagueWithNoMatches(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/leagues":
+		switch r.URL.Path {
+		case "/leagues":
 			_, _ = fmt.Fprint(w, `{"data":{"leagues":[{"id":"l_T4nV8s"},{"id":"l_EMPTY1"}]}}`)
-		case r.URL.Path == "/leagues/l_T4nV8s/matches":
+		case "/leagues/l_T4nV8s/matches":
 			_, _ = fmt.Fprint(w, `{"data":{"league":{"id":"l_T4nV8s"},"matches":[
 				{"id":"m_B8x2K9","home_team":{"id":"t_A1b2C3","name":"Arsenal","image_url":"https://cdn.test/a.png"},
 				 "away_team":{"id":"t_D4e5F6","name":"Chelsea"}}]}}`)
-		case r.URL.Path == "/leagues/l_EMPTY1/matches":
+		case "/leagues/l_EMPTY1/matches":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = fmt.Fprint(w, `{"error":{"code":"INVALID_PARAMETER","message":"no match data for this league"}}`)
 		default:
