@@ -236,7 +236,19 @@ func TestBuildSelectQuery(t *testing.T) {
 	t.Run("with tz columns", func(t *testing.T) {
 		tzCols := map[string]bool{"CREATED_AT": true}
 		query := buildSelectQuery("EMPLOYEES", columns, source.ReadOptions{}, tzCols)
-		expected := `SELECT "ID", "NAME", SYS_EXTRACT_UTC("CREATED_AT") AS "CREATED_AT" FROM "EMPLOYEES"`
+		expected := `SELECT "ID", "NAME", FROM_TZ(SYS_EXTRACT_UTC("CREATED_AT"), '+00:00') AS "CREATED_AT" FROM "EMPLOYEES"`
+		if query != expected {
+			t.Errorf("got %q, want %q", query, expected)
+		}
+	})
+
+	t.Run("dates and timestamps", func(t *testing.T) {
+		temporal := []schema.Column{
+			{Name: "D", DataType: schema.TypeTimestampTZ},
+			{Name: "TS", DataType: schema.TypeTimestamp},
+		}
+		query := buildSelectQuery("EMPLOYEES", temporal, source.ReadOptions{}, nil)
+		expected := `SELECT FROM_TZ(CAST("D" AS TIMESTAMP(0)), '+00:00') AS "D", FROM_TZ("TS", '+00:00') AS "TS" FROM "EMPLOYEES"`
 		if query != expected {
 			t.Errorf("got %q, want %q", query, expected)
 		}

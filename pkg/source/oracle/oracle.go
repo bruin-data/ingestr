@@ -610,13 +610,20 @@ func buildSelectQuery(table string, columns []schema.Column, opts source.ReadOpt
 func buildSelectQueryAsOf(table string, columns []schema.Column, opts source.ReadOptions, tzColumns map[string]bool, asOf string) string {
 	colNames := make([]string, len(columns))
 	for i, col := range columns {
-		if tzColumns[col.Name] {
-			// go-ora drops TZ offset from TIMESTAMP WITH TIME ZONE columns.
-			// SYS_EXTRACT_UTC converts to UTC at the Oracle level so the
-			// absolute instant is preserved when go-ora reads it as a plain timestamp.
-			colNames[i] = fmt.Sprintf("SYS_EXTRACT_UTC(%s) AS %s", quoteIdentifier(col.Name), quoteIdentifier(col.Name))
-		} else {
-			colNames[i] = quoteIdentifier(col.Name)
+		name := quoteIdentifier(col.Name)
+		// Date and time values arrive as TIMESTAMP WITH TIME ZONE at +00:00: go-ora
+		// decodes those straight to UTC, while plain DATE/TIMESTAMP values cost
+		// a zone comparison (and a time.Now call) each. SYS_EXTRACT_UTC keeps the
+		// absolute instant of zoned columns, whose offset go-ora would drop.
+		switch {
+		case tzColumns[col.Name]:
+			colNames[i] = fmt.Sprintf("FROM_TZ(SYS_EXTRACT_UTC(%s), '+00:00') AS %s", name, name)
+		case col.DataType == schema.TypeTimestamp:
+			colNames[i] = fmt.Sprintf("FROM_TZ(%s, '+00:00') AS %s", name, name)
+		case col.DataType == schema.TypeTimestampTZ:
+			colNames[i] = fmt.Sprintf("FROM_TZ(CAST(%s AS TIMESTAMP(0)), '+00:00') AS %s", name, name)
+		default:
+			colNames[i] = name
 		}
 	}
 
