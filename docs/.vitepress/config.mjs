@@ -279,6 +279,7 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
               { text: "Notion", link: "/supported-sources/notion.md" },
               { text: "Odoo", link: "/supported-sources/odoo.md" },
               { text: "Okta", link: "/supported-sources/okta.md" },
+              { text: "Outreach", link: "/supported-sources/outreach.md" },
               { text: "Paddle", link: "/supported-sources/paddle.md" },
               { text: "Payrails", link: "/supported-sources/payrails.md" },
               { text: "PeeringDB", link: "/supported-sources/peeringdb.md" },
