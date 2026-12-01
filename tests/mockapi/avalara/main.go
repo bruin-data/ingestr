@@ -48,9 +48,13 @@ func main() {
 	licenseKey := flag.String("license-key", "mock", "accepted Basic auth password (license key)")
 	maxTop := flag.Int("max-top", defaultMaxTop, "largest $top the mock honors; lower it to force multiple pages")
 	throttle := flag.Int("throttle", 0, "answer the first N requests to each path with 429 RateLimitExceededError (1723)")
+	empty := flag.Bool("empty-reference", false, "serve nexus, tax codes and items as empty sets, e.g. after everything was deleted")
 	flag.Parse()
 
 	s := newServer(*accountID, *licenseKey, *maxTop, *throttle, time.Now().UTC())
+	if *empty {
+		s.nexus, s.taxCodes, s.items = nil, nil, nil
+	}
 	log.Printf("AvaTax mock listening on http://%s/api/v2", *addr)
 	srv := &http.Server{Addr: *addr, Handler: s, ReadHeaderTimeout: 10 * time.Second}
 	log.Fatal(srv.ListenAndServe())

@@ -130,6 +130,20 @@ func TestGetTable(t *testing.T) {
 		t.Errorf("transactions = %s on %q, want merge on modifiedDate", tx.Strategy(), tx.IncrementalKey())
 	}
 
+	for name, tc := range tables {
+		table, _ := s.GetTable(context.Background(), source.TableRequest{Name: name})
+		sch, err := table.GetSchema(context.Background())
+		if tc.strategy != config.StrategyReplace {
+			if err == nil {
+				t.Errorf("%s: expected no fallback schema for %s", name, tc.strategy)
+			}
+			continue
+		}
+		if err != nil || len(sch.Columns) != 1 || sch.Columns[0].Name != "id" {
+			t.Errorf("%s: empty-extract fallback schema = %+v, %v; want just id", name, sch, err)
+		}
+	}
+
 	if _, err := s.GetTable(context.Background(), source.TableRequest{Name: "lines"}); err == nil {
 		t.Error("expected error for unsupported table")
 	}
@@ -161,6 +175,12 @@ func TestTransactionsFilter(t *testing.T) {
 			want:  "date ge 2018-01-01 and modifiedDate ge 2024-03-01T10:30:00Z and modifiedDate le 2024-03-02T05:00:00Z",
 		},
 		{
+			name:  "fractional bounds widen to whole seconds",
+			start: ptrTime(time.Date(2024, 3, 1, 12, 0, 0, 500_000_000, time.UTC)),
+			end:   ptrTime(time.Date(2024, 3, 1, 12, 0, 0, 500_000_000, time.UTC)),
+			want:  "date ge 2018-01-01 and modifiedDate ge 2024-03-01T12:00:00Z and modifiedDate le 2024-03-01T12:00:01Z",
+		},
+		{
 			name:  "zero times treated as unset",
 			start: &time.Time{},
 			end:   &time.Time{},
@@ -175,6 +195,8 @@ func TestTransactionsFilter(t *testing.T) {
 		})
 	}
 }
+
+func ptrTime(t time.Time) *time.Time { return &t }
 
 func TestEscapeCode(t *testing.T) {
 	tests := map[string]string{

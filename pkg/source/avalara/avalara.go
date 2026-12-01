@@ -227,11 +227,23 @@ func (s *AvalaraSource) GetTable(ctx context.Context, req source.TableRequest) (
 		TableIgnoresInterval: tc.strategy == config.StrategyReplace,
 		KnownSchema:          false,
 		SchemaFn: func(ctx context.Context) (*schema.TableSchema, error) {
-			return nil, fmt.Errorf("avalara source does not have a predefined schema; schema inference is required")
+			return emptyExtractSchema(req.Name, tc)
 		},
 		ReadFn: func(ctx context.Context, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
 			return s.read(ctx, req.Name, opts)
 		},
+	}, nil
+}
+
+// emptyExtractSchema lets an empty replace load still run, so rows deleted upstream are cleared.
+func emptyExtractSchema(name string, tc tableConfig) (*schema.TableSchema, error) {
+	if tc.strategy != config.StrategyReplace {
+		return nil, fmt.Errorf("avalara source does not have a predefined schema; schema inference is required")
+	}
+	return &schema.TableSchema{
+		Name:        name,
+		Columns:     []schema.Column{{Name: "id", DataType: schema.TypeInt64, IsPrimaryKey: true}},
+		PrimaryKeys: []string{"id"},
 	}, nil
 }
 
@@ -306,7 +318,12 @@ func transactionsFilter(historyStart time.Time, start, end *time.Time) string {
 		"modifiedDate ge " + modifiedFrom.UTC().Format(filterTimeLayout),
 	}
 	if end != nil && !end.IsZero() {
-		clauses = append(clauses, "modifiedDate le "+end.UTC().Format(filterTimeLayout))
+		// Filter literals are whole seconds: the start rounds down, so round the end up to keep the window inclusive.
+		until := end.UTC()
+		if t := until.Truncate(time.Second); !t.Equal(until) {
+			until = t.Add(time.Second)
+		}
+		clauses = append(clauses, "modifiedDate le "+until.Format(filterTimeLayout))
 	}
 	return strings.Join(clauses, " and ")
 }
