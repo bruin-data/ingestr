@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/internal/output"
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
 	httpclient "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/schema"
@@ -35,7 +37,16 @@ const (
 	changelogBatchSize = 1000
 	// Number of parallel workers for per-project and changelog fetches.
 	parallelism = 4
+	// POST /worklog/list accepts at most 1000 IDs; /worklog/updated and /worklog/deleted return 1000 per page.
+	worklogBatchSize = 1000
+	worklogMaxPages  = 10000
+	// Agile API defaults to 50 per page and may cap maxResults lower than requested.
+	agilePageSize = 50
+	agileMaxPages = 1000
 )
+
+// Upper bound for issues search pages (10M issues); hitting it fails the run instead of truncating. A var so tests can lower it.
+var issueSearchMaxPages = 100000
 
 var supportedTables = []string{
 	"projects",
@@ -52,11 +63,17 @@ var supportedTables = []string{
 	"issue_fields",
 	"issue_custom_field_contexts",
 	"issue_custom_field_options",
+	"worklogs",
+	"boards",
+	"sprints",
 }
 
 type JiraSource struct {
-	client *httpclient.Client
-	domain string
+	client      *httpclient.Client
+	agileClient *httpclient.Client
+	domain      string
+	// timeZone is the account's profile time zone from /myself; JQL reads dates in it.
+	timeZone string
 }
 
 func NewJiraSource() *JiraSource {
@@ -78,7 +95,14 @@ func (s *JiraSource) Connect(ctx context.Context, uri string) error {
 	}
 
 	s.domain = creds.domain
-	if err := s.connect(ctx, "https://"+creds.domain, creds); err != nil {
+	siteURL := "https://" + creds.domain
+	if creds.baseURL != "" {
+		siteURL = creds.baseURL
+		if insecureRemoteURL(creds.baseURL) {
+			output.Warnf("Warning: jira base_url %s uses plain http, so the email and api_token are sent unencrypted\n", creds.baseURL)
+		}
+	}
+	if err := s.connect(ctx, siteURL, creds); err != nil {
 		return err
 	}
 
@@ -89,11 +113,11 @@ func (s *JiraSource) Connect(ctx context.Context, uri string) error {
 // Scoped tokens (e.g. service accounts) are rejected on the site URL (401, or 403 on some sites) and only work through the gateway.
 func (s *JiraSource) connect(ctx context.Context, siteURL string, creds jiraCredentials) error {
 	if creds.cloudID != "" {
-		s.client = newJiraClient(gatewayAPIURL(creds.cloudID), creds)
+		s.setClients(atlassian.GatewayBaseURL("jira", creds.cloudID), creds)
 		return s.verifyCredentials(ctx)
 	}
 
-	s.client = newJiraClient(siteURL+"/rest/api/3", creds)
+	s.setClients(siteURL, creds)
 	err := s.verifyCredentials(ctx)
 	if !errors.Is(err, errJiraUnauthorized) && !errors.Is(err, errJiraForbidden) {
 		return err
@@ -105,17 +129,33 @@ func (s *JiraSource) connect(ctx context.Context, siteURL string, creds jiraCred
 	}
 
 	config.Debug("[JIRA] Site URL rejected the credentials, retrying through the API gateway with cloud ID %s", cloudID)
-	_ = s.client.Close()
-	s.client = newJiraClient(gatewayAPIURL(cloudID), creds)
+	_ = s.Close(ctx)
+	s.setClients(atlassian.GatewayBaseURL("jira", cloudID), creds)
 	return s.verifyCredentials(ctx)
 }
 
-func gatewayAPIURL(cloudID string) string {
-	return atlassian.GatewayBaseURL("jira", cloudID) + "/rest/api/3"
+// insecureRemoteURL reports a plain-http URL that isn't loopback, e.g. a proxy, where Basic auth would travel in cleartext.
+func insecureRemoteURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" {
+		return false
+	}
+	if u.Hostname() == "localhost" {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	return ip == nil || !ip.IsLoopback()
 }
 
-func newJiraClient(baseURL string, creds jiraCredentials) *httpclient.Client {
-	return atlassian.NewClient(baseURL, creds.email, creds.apiToken, httpclient.WithRateLimiter(rateLimit, rateLimitBurst))
+// The platform and Agile APIs share one limiter. Jira's burst limits are per endpoint, so this is conservative.
+func (s *JiraSource) setClients(rootURL string, creds jiraCredentials) {
+	limiter := httpclient.NewRateLimiter(rateLimit, rateLimitBurst)
+	s.client = newJiraClient(rootURL+"/rest/api/3", creds, limiter)
+	s.agileClient = newJiraClient(rootURL+"/rest/agile/1.0", creds, limiter)
+}
+
+func newJiraClient(baseURL string, creds jiraCredentials, limiter *httpclient.RateLimiter) *httpclient.Client {
+	return atlassian.NewClient(baseURL, creds.email, creds.apiToken, httpclient.WithRateLimiterInstance(limiter))
 }
 
 var (
@@ -138,14 +178,24 @@ func (s *JiraSource) verifyCredentials(ctx context.Context) error {
 	if !resp.IsSuccess() {
 		return fmt.Errorf("failed to verify jira credentials: status %d: %s", resp.StatusCode(), resp.String())
 	}
+	var me struct {
+		TimeZone string `json:"timeZone"`
+	}
+	if err := resp.JSON(&me); err == nil {
+		s.timeZone = me.TimeZone
+	}
 	return nil
 }
 
 func (s *JiraSource) Close(ctx context.Context) error {
+	var errs []error
 	if s.client != nil {
-		return s.client.Close()
+		errs = append(errs, s.client.Close())
 	}
-	return nil
+	if s.agileClient != nil {
+		errs = append(errs, s.agileClient.Close())
+	}
+	return errors.Join(errs...)
 }
 
 var skipArchivedTables = map[string]bool{
@@ -177,6 +227,7 @@ func (s *JiraSource) GetTable(ctx context.Context, req source.TableRequest) (sou
 	primaryKeys := []string{"id"}
 	incrementalKey := ""
 	strategy := config.StrategyReplace
+	ignoresInterval := false
 
 	switch tableName {
 	case "issues":
@@ -186,14 +237,22 @@ func (s *JiraSource) GetTable(ctx context.Context, req source.TableRequest) (sou
 		primaryKeys = []string{"accountId"}
 	case "issue_changelogs":
 		primaryKeys = nil
+	case "worklogs":
+		incrementalKey = "updated"
+		strategy = config.StrategyMerge
+	case "boards":
+		ignoresInterval = true
+	case "sprints":
+		ignoresInterval = true
 	}
 
 	return &source.DynamicSourceTable{
-		TableName:           tableName,
-		TablePrimaryKeys:    primaryKeys,
-		TableIncrementalKey: incrementalKey,
-		TableStrategy:       strategy,
-		KnownSchema:         false,
+		TableName:            tableName,
+		TablePrimaryKeys:     primaryKeys,
+		TableIncrementalKey:  incrementalKey,
+		TableStrategy:        strategy,
+		TableIgnoresInterval: ignoresInterval,
+		KnownSchema:          false,
 		SchemaFn: func(ctx context.Context) (*schema.TableSchema, error) {
 			return nil, fmt.Errorf("jira source does not have a predefined schema; schema inference is required")
 		},
@@ -243,6 +302,12 @@ func (s *JiraSource) read(ctx context.Context, table string, opts source.ReadOpt
 			err = s.readCustomFieldContexts(ctx, opts, results)
 		case "issue_custom_field_options":
 			err = s.readCustomFieldOptions(ctx, opts, results)
+		case "worklogs":
+			err = s.readWorklogs(ctx, opts, results)
+		case "boards":
+			err = s.readBoards(ctx, opts, results)
+		case "sprints":
+			err = s.readSprints(ctx, opts, results)
 		default:
 			err = fmt.Errorf("unsupported table: %s", table)
 		}
@@ -269,10 +334,12 @@ type jiraCredentials struct {
 	email    string
 	apiToken string
 	cloudID  string
+	baseURL  string
 }
 
-// parseURI parses a Jira URI: jira://<domain>?email=<email>&api_token=<api_token>[&cloud_id=<cloud_id>]
+// parseURI parses a Jira URI: jira://<domain>?email=<email>&api_token=<api_token>[&cloud_id=<cloud_id>][&base_url=<url>]
 // cloud_id is optional: it is looked up automatically when the site URL rejects a scoped token.
+// base_url replaces https://<domain> as the site URL, e.g. to point at a mock server.
 func parseURI(uri string) (jiraCredentials, error) {
 	parsed, err := url.Parse(uri)
 	if err != nil {
@@ -300,11 +367,20 @@ func parseURI(uri string) (jiraCredentials, error) {
 		return jiraCredentials{}, fmt.Errorf("api_token query parameter is required in jira URI: jira://<domain>?email=<email>&api_token=<api_token>")
 	}
 
+	baseURL := strings.TrimRight(parsed.Query().Get("base_url"), "/")
+	if baseURL != "" {
+		u, err := url.Parse(baseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return jiraCredentials{}, fmt.Errorf("invalid base_url in jira URI: must be an http(s) URL such as https://company.atlassian.net")
+		}
+	}
+
 	return jiraCredentials{
 		domain:   domain,
 		email:    email,
 		apiToken: apiToken,
 		cloudID:  parsed.Query().Get("cloud_id"),
+		baseURL:  baseURL,
 	}, nil
 }
 
@@ -634,6 +710,16 @@ func (s *JiraSource) paginateProjectSearch(ctx context.Context, statuses []strin
 	return all, nil
 }
 
+// jqlDateTime formats t for JQL, which has no zone suffix and reads dates in the account's profile time zone.
+// If that zone is unknown, it starts 12h early (the furthest zone west is UTC-12); merge drops the overlap.
+func jqlDateTime(t time.Time, timeZone string) string {
+	loc, err := time.LoadLocation(timeZone)
+	if timeZone == "" || err != nil {
+		t, loc = t.Add(-12*time.Hour), time.UTC
+	}
+	return t.In(loc).Format("2006-01-02 15:04")
+}
+
 // readIssues fetches issues via the search/jql endpoint with nextPageToken pagination.
 // Server-side incremental filtering via JQL: updated >= 'date'.
 func (s *JiraSource) readIssues(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
@@ -642,14 +728,21 @@ func (s *JiraSource) readIssues(ctx context.Context, opts source.ReadOptions, re
 	// Jira search/jql requires bounded queries. Default to 2010-01-01 like ingestr.
 	dateStr := "2010-01-01 00:00"
 	if opts.IntervalStart != nil {
-		dateStr = opts.IntervalStart.Format("2006-01-02 15:04")
+		dateStr = jqlDateTime(*opts.IntervalStart, s.timeZone)
 	}
 	jql := fmt.Sprintf("updated >= '%s' ORDER BY updated ASC", dateStr)
+
+	// Loading issues without these columns would merge NULLs over their earlier values, so a failed lookup fails the run.
+	agileFields, err := s.getAgileFieldIDs(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to look up the sprint and epic link fields for issues: %w", err)
+	}
 
 	nextPageToken := ""
 	totalProcessed := 0
 
-	for page := 0; page < maxPages; page++ {
+	complete := false
+	for page := 0; page < issueSearchMaxPages && !complete; page++ {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -680,6 +773,7 @@ func (s *JiraSource) readIssues(ctx context.Context, opts source.ReadOptions, re
 
 		rawIssues, ok := result["issues"].([]any)
 		if !ok || len(rawIssues) == 0 {
+			complete = true
 			break
 		}
 
@@ -692,6 +786,7 @@ func (s *JiraSource) readIssues(ctx context.Context, opts source.ReadOptions, re
 			}
 
 			flat := flattenIssue(issue)
+			addAgileFields(flat, agileFields)
 
 			if opts.IntervalEnd != nil {
 				if ts, ok := flat["fields_updated"].(string); ok {
@@ -712,15 +807,15 @@ func (s *JiraSource) readIssues(ctx context.Context, opts source.ReadOptions, re
 		}
 		totalProcessed += len(rows)
 
-		if done {
-			break
-		}
-
 		npt, _ := result["nextPageToken"].(string)
-		if npt == "" {
+		if done || npt == "" {
+			complete = true
 			break
 		}
 		nextPageToken = npt
+	}
+	if !complete {
+		return fmt.Errorf("jira issues exceeded %d pages; stopping instead of loading a partial result", issueSearchMaxPages)
 	}
 
 	config.Debug("[JIRA] finished reading issues: %d total records", totalProcessed)
@@ -1054,8 +1149,7 @@ func (s *JiraSource) fetchChangelogBulk(ctx context.Context, issueKeys []string,
 	return totalProcessed, nil
 }
 
-// getCustomFieldIDs fetches all custom field IDs from /field.
-func (s *JiraSource) getCustomFieldIDs(ctx context.Context) ([]string, error) {
+func (s *JiraSource) getFields(ctx context.Context) ([]map[string]any, error) {
 	resp, err := s.client.R(ctx).Get("/field")
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch fields: %w", err)
@@ -1067,6 +1161,15 @@ func (s *JiraSource) getCustomFieldIDs(ctx context.Context) ([]string, error) {
 	var fields []map[string]any
 	if err := jsonUseNumber(resp.Body(), &fields); err != nil {
 		return nil, fmt.Errorf("failed to parse fields response: %w", err)
+	}
+	return fields, nil
+}
+
+// getCustomFieldIDs fetches all custom field IDs from /field.
+func (s *JiraSource) getCustomFieldIDs(ctx context.Context) ([]string, error) {
+	fields, err := s.getFields(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	var ids []string

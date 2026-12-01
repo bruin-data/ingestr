@@ -16,6 +16,7 @@ URI parameters:
 - `email`: the email address used for authentication with the Jira API
 - `api_token`: the API token for authentication (required for Jira Cloud)
 - `cloud_id` (optional): your Atlassian site's cloud ID. Only needed for service accounts, and ingestr detects it automatically when it's not set
+- `base_url` (optional): a URL that replaces `https://<domain>`, e.g. to reach Jira through a proxy or to point ingestr at a mock server for testing. Use `https` for anything other than a local test server: over plain `http` your email and API token are sent unencrypted
 
 ## Example usage
 
@@ -38,7 +39,7 @@ To connect to Jira, you need:
 
 ### Service accounts
 
-Service accounts are the recommended way to connect for data fetching. Create one in [Atlassian Administration](https://admin.atlassian.com) under **Directory → Service accounts**, give it the **User** role on Jira, and create an API token for it with the `read:jira-work` and `read:jira-user` scopes. The `events`, `issue_custom_field_contexts` and `issue_custom_field_options` tables also need the `manage:jira-configuration` scope and the Jira Administration role. Then use the service account's email and token in the URI as usual:
+Service accounts are the recommended way to connect for data fetching. Create one in [Atlassian Administration](https://admin.atlassian.com) under **Directory → Service accounts**, give it the **User** role on Jira, and create an API token for it with the `read:jira-work` and `read:jira-user` scopes. The `events`, `issue_custom_field_contexts` and `issue_custom_field_options` tables also need the `manage:jira-configuration` scope and the Jira Administration role. The `boards` and `sprints` tables read the Jira Software API and need the `read:board-scope:jira-software`, `read:project:jira` and `read:sprint:jira-software` scopes. Then use the service account's email and token in the URI as usual:
 
 ```plaintext
 jira://company.atlassian.net?email=<service-account-email>&api_token=<api_token>
@@ -62,6 +63,9 @@ Jira source allows ingesting the following tables:
 | `project_versions` | id | - | replace | Fetches versions for each project. |
 | `project_components` | id | - | replace | Fetches components for each project. |
 | `issue_changelogs` | id | - | replace | Fetches changelog entries for all issues across all projects. |
+| `worklogs` | id | updated | merge | Fetches time tracking entries for all issues, including who logged the time, when the work started and how long it took. Deleted worklogs are kept as rows with `is_deleted = true` and `deleted_at` set. |
+| `boards` | id | - | replace | Fetches all Scrum, Kanban and team-managed boards the account can see, with the project each board belongs to. |
+| `sprints` | id | - | replace | Fetches future, active and closed sprints of every board, with their goal and start, end and complete dates. |
 
 Use these as the `--source-table` parameter in the `ingestr ingest` command.
 
@@ -80,9 +84,26 @@ ingestr ingest \
 
 Will only load versions of non-archived projects.
 
+## Sprints and epics on issues
+
+Each row of the `issues` table also has two columns that link it to sprints and epics, no matter which custom field IDs your site uses:
+
+- `sprints`: every sprint the issue has been part of, including the sprint ID, name, state, board and dates. Join it to the `sprints` table on the sprint ID.
+- `epic_key`: the key of the issue's epic, taken from the Epic Link field or from the parent issue when the parent is an epic. It's empty on epics and on subtasks: to find a subtask's epic, use the `epic_key` of its parent issue (`fields_parent`).
+
+If you already load `issues` incrementally, these columns are only filled in for issues updated after you upgrade. Run `issues` once with `--full-refresh` to fill them in for every issue.
+
+## Worklogs
+
+The `worklogs` table holds the time logged on issues. Join it to `issues` on `issue_id` to sum the time spent per issue, epic or sprint.
+
+When a worklog is deleted in Jira, ingestr keeps its row, sets `is_deleted` to `true` and `deleted_at` to when it was deleted, and clears its other columns. Filter on `is_deleted = false` to only count time that's still logged.
+
+Jira only lists worklogs that the account is allowed to see, and leaves out changes made in the last minute. Those show up on the next run.
+
 ## Incremental Loading
 
-The `issues` table supports incremental loading based on the `updated` field. This means subsequent runs will only fetch issues that have been modified since the last run, making the data ingestion more efficient for large Jira instances.
+The `issues` and `worklogs` tables support incremental loading. With `--interval-start`, `issues` only fetches issues updated since that time, and `worklogs` only fetches worklogs created, updated or deleted since that time. Without it, both tables fetch everything.
 
 > [!NOTE]
-> Most tables use "replace" write disposition, meaning they will overwrite existing data on each run. Only the `issues` table supports incremental loading with "merge" disposition.
+> Most tables use "replace" write disposition, meaning they will overwrite existing data on each run. The `issues` and `worklogs` tables use "merge" disposition, so rows from earlier runs are updated in place.
