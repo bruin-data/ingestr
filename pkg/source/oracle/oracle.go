@@ -261,6 +261,7 @@ func (s *OracleSource) getSchema(ctx context.Context, table string) (*schema.Tab
 	s.tzColumns = make(map[string]bool)
 
 	var columns []schema.Column
+	declaredPrecision := map[string]bool{}
 	for rows.Next() {
 		var columnName, dataType, nullable string
 		var dataPrecision, dataScale, charLength sql.NullInt64
@@ -287,6 +288,7 @@ func (s *OracleSource) getSchema(ctx context.Context, table string) (*schema.Tab
 
 		if dataPrecision.Valid {
 			col.Precision = int(dataPrecision.Int64)
+			declaredPrecision[columnName] = true
 		} else if dt == schema.TypeDecimal && dataScale.Valid && dataScale.Int64 == 0 {
 			// Oracle INTEGER/SMALLINT aliases report as NUMBER with NULL precision and scale=0.
 			// Map these to Int64 (BIGINT) to match ingestr/SQLAlchemy behavior.
@@ -343,7 +345,7 @@ func (s *OracleSource) getSchema(ctx context.Context, table string) (*schema.Tab
 		}
 		enforced = enforced && pkRows.Err() == nil
 	}
-	s.pkUnique = enforced && len(primaryKeys) > 0
+	s.pkUnique = enforced && len(primaryKeys) > 0 && primaryKeysConvertLosslessly(columns, primaryKeys, declaredPrecision)
 
 	for i := range columns {
 		for _, pk := range primaryKeys {
@@ -424,6 +426,33 @@ func (s *OracleSource) snapshotSCN(ctx context.Context, table string) string {
 	}
 	config.Debug("[SOURCE] Partitions of %s read as of SCN %s", table, scn)
 	return scn
+}
+
+// primaryKeysConvertLosslessly reports whether distinct key values stay
+// distinct after conversion to Arrow. Fractional seconds beyond microseconds,
+// NUMBERs without a declared precision (read as DECIMAL(38,9)) and floats can
+// collapse distinct keys, so those keys are not reported as unique.
+func primaryKeysConvertLosslessly(columns []schema.Column, primaryKeys []string, declaredPrecision map[string]bool) bool {
+	for _, pk := range primaryKeys {
+		lossless := false
+		for _, col := range columns {
+			if col.Name != pk {
+				continue
+			}
+			switch col.DataType {
+			case schema.TypeString, schema.TypeBinary, schema.TypeInt8, schema.TypeInt16, schema.TypeInt32, schema.TypeInt64:
+				lossless = true
+			case schema.TypeDecimal:
+				lossless = declaredPrecision[col.Name] && col.Precision <= 38 && col.Scale >= 0 && col.Scale <= col.Precision
+			case schema.TypeTimestamp, schema.TypeTimestampTZ:
+				lossless = col.Scale <= 6
+			}
+		}
+		if !lossless {
+			return false
+		}
+	}
+	return true
 }
 
 func oracleNumericPartitionColumn(col schema.Column) bool {

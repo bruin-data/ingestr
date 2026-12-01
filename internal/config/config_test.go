@@ -948,6 +948,12 @@ func TestEffectivePageSize(t *testing.T) {
 		t.Fatalf("explicit page size = %d", got)
 	}
 	cfg.PageSize = DefaultPageSize
+	cfg.PageSizeExplicit = true
+	if got := cfg.EffectivePageSize(); got != DefaultPageSize {
+		t.Fatalf("explicit default page size = %d", got)
+	}
+	cfg.PageSizeExplicit = false
+	cfg.PageSize = DefaultPageSize
 	cfg.DestURI = "postgres://h/db"
 	if got := cfg.EffectivePageSize(); got != DefaultPageSize {
 		t.Fatalf("postgres page size = %d", got)

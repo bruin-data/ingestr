@@ -132,6 +132,7 @@ type IngestConfig struct {
 	Debug             bool
 
 	PageSize                        int
+	PageSizeExplicit                bool // set by cmd when --page-size or its env var was supplied
 	MaxBatchBytes                   int64
 	LoaderFileSize                  int
 	LoaderFileFormat                string
@@ -213,9 +214,10 @@ const DefaultPageSize = 25000
 const defaultOraclePageSize = 5000
 
 // EffectivePageSize returns the page size, replacing the default with a
-// destination-specific one where that is faster.
+// destination-specific one where that is faster. An explicit page size is
+// always kept.
 func (c *IngestConfig) EffectivePageSize() int {
-	if c.PageSize == DefaultPageSize && isOracleURI(c.DestURI) {
+	if !c.PageSizeExplicit && c.PageSize == DefaultPageSize && isOracleURI(c.DestURI) {
 		return defaultOraclePageSize
 	}
 	return c.PageSize

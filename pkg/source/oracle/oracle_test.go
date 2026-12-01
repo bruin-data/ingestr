@@ -317,3 +317,31 @@ func TestBuildSelectQueryRawMode(t *testing.T) {
 		t.Errorf("got %q, want %q", query, expected)
 	}
 }
+
+func TestPrimaryKeysConvertLosslessly(t *testing.T) {
+	columns := []schema.Column{
+		{Name: "ID", DataType: schema.TypeInt64},
+		{Name: "CODE", DataType: schema.TypeString},
+		{Name: "AMOUNT", DataType: schema.TypeDecimal, Precision: 18, Scale: 4},
+		{Name: "FREE_NUMBER", DataType: schema.TypeDecimal, Precision: 38, Scale: 9},
+		{Name: "AT_MICROS", DataType: schema.TypeTimestamp, Scale: 6},
+		{Name: "AT_NANOS", DataType: schema.TypeTimestamp, Scale: 9},
+		{Name: "DAY", DataType: schema.TypeTimestampTZ},
+		{Name: "RATIO", DataType: schema.TypeFloat64},
+	}
+	declared := map[string]bool{"AMOUNT": true}
+	for keys, want := range map[string]bool{
+		"ID":          true,
+		"CODE":        true,
+		"AMOUNT":      true,
+		"AT_MICROS":   true,
+		"DAY":         true,
+		"FREE_NUMBER": false,
+		"AT_NANOS":    false,
+		"RATIO":       false,
+	} {
+		if got := primaryKeysConvertLosslessly(columns, []string{"ID", keys}, declared); got != want {
+			t.Errorf("%s: got %v, want %v", keys, got, want)
+		}
+	}
+}

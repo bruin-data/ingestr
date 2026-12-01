@@ -461,6 +461,7 @@ func configureIngest(c *cli.Command, cfg *config.IngestConfig) error {
 	cfg.CDCDeleteBehavior = config.CDCDeleteBehavior(c.String("cdc-delete-behavior"))
 	cfg.Progress = config.ProgressMode(c.String("progress"))
 	cfg.PageSize = int(c.Int("page-size"))
+	cfg.PageSizeExplicit = c.IsSet("page-size")
 	switch mb := int64(c.Int("batch-size")); {
 	case mb <= 0:
 		return fmt.Errorf("--batch-size must be a positive number of MiB, got %d", mb)
