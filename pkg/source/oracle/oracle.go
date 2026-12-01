@@ -474,6 +474,7 @@ func (s *OracleSource) readQuery(ctx context.Context, table string, columns []sc
 		}
 		defer func() { _ = rows.Close() }()
 		config.Debug("[SOURCE] Query started in %v", time.Since(startQuery))
+		defer beginOracleReadGC()()
 		pipe := newRowPipe(ctx, rows, len(columns))
 		defer pipe.Close()
 
@@ -553,6 +554,7 @@ func (s *OracleSource) ExecuteCustomQuery(ctx context.Context, query string, opt
 			}
 		}
 		arrowSchema := buildArrowSchema(columns)
+		defer beginOracleReadGC()()
 		pipe := newRowPipe(ctx, rows, len(columns))
 		defer pipe.Close()
 
