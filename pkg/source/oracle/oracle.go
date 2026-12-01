@@ -474,13 +474,15 @@ func (s *OracleSource) readQuery(ctx context.Context, table string, columns []sc
 		}
 		defer func() { _ = rows.Close() }()
 		config.Debug("[SOURCE] Query started in %v", time.Since(startQuery))
+		pipe := newRowPipe(ctx, rows, len(columns))
+		defer pipe.Close()
 
 		batchNum := 0
 		totalRows := int64(0)
 
 		for {
 			startBatch := time.Now()
-			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, batchSize, opts.MaxBatchBytes)
+			record, count, err := rowsToArrowRecordBatch(pipe, arrowSchema, columns, batchSize, opts.MaxBatchBytes)
 			if err != nil {
 				results <- source.RecordBatchResult{Err: err}
 				return
@@ -551,9 +553,11 @@ func (s *OracleSource) ExecuteCustomQuery(ctx context.Context, query string, opt
 			}
 		}
 		arrowSchema := buildArrowSchema(columns)
+		pipe := newRowPipe(ctx, rows, len(columns))
+		defer pipe.Close()
 
 		for {
-			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, batchSize, opts.MaxBatchBytes)
+			record, count, err := rowsToArrowRecordBatch(pipe, arrowSchema, columns, batchSize, opts.MaxBatchBytes)
 			if err != nil {
 				results <- source.RecordBatchResult{Err: err}
 				return
@@ -672,31 +676,26 @@ func quoteTable(table string) string {
 	return quoteIdentifier(strings.ToUpper(table))
 }
 
-func rowsToArrowRecordBatch(rows *sql.Rows, arrowSchema *arrow.Schema, columns []schema.Column, batchSize int, maxBatchBytes int64) (arrow.RecordBatch, int64, error) {
+func rowsToArrowRecordBatch(pipe *rowPipe, arrowSchema *arrow.Schema, columns []schema.Column, batchSize int, maxBatchBytes int64) (arrow.RecordBatch, int64, error) {
 	mem := memory.NewGoAllocator()
 	builders := make([]array.Builder, len(columns))
-
 	for i, field := range arrowSchema.Fields() {
 		builders[i] = array.NewBuilder(mem, field.Type)
 	}
-
-	scanDest := make([]interface{}, len(columns))
-	for i := range columns {
-		scanDest[i] = new(interface{})
+	release := func() {
+		for _, b := range builders {
+			b.Release()
+		}
 	}
 
 	var rowCount int64
 	var accBytes int64
-	for rows.Next() {
-		if err := rows.Scan(scanDest...); err != nil {
-			for _, b := range builders {
-				b.Release()
-			}
-			return nil, 0, fmt.Errorf("failed to scan row: %w", err)
+	for {
+		row, ok := pipe.Next()
+		if !ok {
+			break
 		}
-
-		for i, dest := range scanDest {
-			val := *dest.(*interface{})
+		for i, val := range row {
 			arrowconv.AppendValue(builders[i], val)
 			if maxBatchBytes > 0 {
 				accBytes += arrowconv.ValueBytes(val)
@@ -712,30 +711,20 @@ func rowsToArrowRecordBatch(rows *sql.Rows, arrowSchema *arrow.Schema, columns [
 		}
 	}
 
-	if err := rows.Err(); err != nil {
-		for _, b := range builders {
-			b.Release()
-		}
-		return nil, 0, fmt.Errorf("error iterating rows: %w", err)
-	}
-
 	if rowCount == 0 {
-		for _, b := range builders {
-			b.Release()
-		}
-		return nil, 0, nil
+		release()
+		return nil, 0, pipe.Err()
 	}
 
 	arrays := make([]arrow.Array, len(builders))
 	for i, b := range builders {
 		arrays[i] = b.NewArray()
 	}
+	release()
 
 	record := array.NewRecordBatch(arrowSchema, arrays, rowCount)
-
 	for _, arr := range arrays {
 		arr.Release()
 	}
-
 	return record, rowCount, nil
 }
