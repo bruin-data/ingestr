@@ -217,3 +217,34 @@ func TestOracleDirectPathStoresSpecialDoubles(t *testing.T) {
 		require.Equalf(t, 1, same, "row %d should store %s", i, literal)
 	}
 }
+
+// TestOracleDirectPathRejectsDuplicatePrimaryKeys: direct-path loads do not
+// enforce unique keys, they leave the index UNUSABLE, which must fail the load.
+func TestOracleDirectPathRejectsDuplicatePrimaryKeys(t *testing.T) {
+	t.Parallel()
+	if oracleDest.uri == "" {
+		t.Skip("shared oracle destination container not available")
+	}
+	ctx := t.Context()
+	table := "DP_DUPKEY_" + uniqueSuffix()
+
+	dest := oracledest.NewOracleDestination()
+	require.NoError(t, dest.Connect(ctx, oracleDest.uri))
+	t.Cleanup(func() { _ = dest.Close(context.Background()) })
+	t.Cleanup(func() { _ = dest.Exec(context.Background(), fmt.Sprintf("DROP TABLE %s PURGE", table)) })
+
+	require.NoError(t, dest.PrepareTable(ctx, destination.PrepareOptions{Table: table, Schema: oracleDirectPathSchema, PrimaryKeys: []string{"id"}, DropFirst: true}))
+	first := oracleDirectPathRecord(t, 0, 100, func(int) string { return "a" })
+	overlapping := oracleDirectPathRecord(t, 50, 100, func(int) string { return "b" })
+	defer first.Release()
+	defer overlapping.Release()
+
+	ch := make(chan source.RecordBatchResult, 2)
+	ch <- source.RecordBatchResult{Batch: first}
+	ch <- source.RecordBatchResult{Batch: overlapping}
+	first.Retain()
+	overlapping.Retain()
+	close(ch)
+	err := dest.WriteParallel(ctx, ch, destination.WriteOptions{Table: table, Schema: oracleDirectPathSchema, StagingTable: true, Parallelism: 2})
+	require.ErrorContains(t, err, "duplicate primary key")
+}

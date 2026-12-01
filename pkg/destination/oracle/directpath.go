@@ -100,9 +100,11 @@ func (d *OracleDestination) directPathTable(ctx context.Context, table string) (
 
 	var blockers int
 	err := d.db.QueryRowContext(ctx, `
-		SELECT (SELECT COUNT(*) FROM ALL_INDEXES WHERE TABLE_OWNER = :1 AND TABLE_NAME = :2)
+		SELECT (SELECT COUNT(*) FROM ALL_INDEXES i WHERE i.TABLE_OWNER = :1 AND i.TABLE_NAME = :2
+		          AND NOT EXISTS (SELECT 1 FROM ALL_CONSTRAINTS c WHERE c.OWNER = i.TABLE_OWNER
+		            AND c.TABLE_NAME = i.TABLE_NAME AND c.CONSTRAINT_TYPE = 'P' AND c.INDEX_NAME = i.INDEX_NAME))
 		     + (SELECT COUNT(*) FROM ALL_TRIGGERS WHERE TABLE_OWNER = :1 AND TABLE_NAME = :2)
-		     + (SELECT COUNT(*) FROM ALL_CONSTRAINTS WHERE OWNER = :1 AND TABLE_NAME = :2 AND CONSTRAINT_TYPE <> 'C')
+		     + (SELECT COUNT(*) FROM ALL_CONSTRAINTS WHERE OWNER = :1 AND TABLE_NAME = :2 AND CONSTRAINT_TYPE NOT IN ('C', 'P'))
 		     + (SELECT COUNT(*) FROM ALL_TABLES WHERE OWNER = :1 AND TABLE_NAME = :2
 		          AND (PARTITIONED <> 'NO' OR IOT_TYPE IS NOT NULL OR TEMPORARY <> 'N' OR CLUSTER_NAME IS NOT NULL))
 		FROM DUAL`, schemaName, tableName).Scan(&blockers)
@@ -597,6 +599,20 @@ func (d *OracleDestination) writeDirectPath(ctx context.Context, records <-chan 
 	return total, ctx.Err()
 }
 
+// checkDirectPathIndexes fails the load when its primary key index is not VALID:
+// direct-path loads do not reject duplicate keys, they mark the index UNUSABLE.
+func checkDirectPathIndexes(ctx context.Context, conn *sql.Conn, schemaName, tableName string) error {
+	var unusable int
+	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM ALL_INDEXES WHERE TABLE_OWNER = :1 AND TABLE_NAME = :2 AND STATUS <> 'VALID'",
+		schemaName, tableName).Scan(&unusable); err != nil {
+		return fmt.Errorf("failed to check indexes after direct-path load: %w", err)
+	}
+	if unusable > 0 {
+		return fmt.Errorf("direct-path load into %s.%s left its primary key index unusable: the data has duplicate primary key values", schemaName, tableName)
+	}
+	return nil
+}
+
 func (d *OracleDestination) loadDirectPath(ctx context.Context, batches <-chan directPathBatch, table, schemaName, tableName string) (int64, error) {
 	conn, err := d.db.Conn(ctx)
 	if err != nil {
@@ -607,6 +623,7 @@ func (d *OracleDestination) loadDirectPath(ctx context.Context, batches <-chan d
 	var (
 		total    int64
 		batchNum int
+		streamed bool
 	)
 	err = conn.Raw(func(driverConn any) error {
 		oraConn, ok := driverConn.(*goora.Connection)
@@ -631,6 +648,7 @@ func (d *OracleDestination) loadDirectPath(ctx context.Context, batches <-chan d
 			}
 			err := bulk.Commit()
 			bulk = nil
+			streamed = true
 			return err
 		}
 		load := func(batch directPathBatch) (string, error) {
@@ -693,6 +711,11 @@ func (d *OracleDestination) loadDirectPath(ctx context.Context, batches <-chan d
 	})
 	if err != nil {
 		return 0, err
+	}
+	if streamed {
+		if err := checkDirectPathIndexes(ctx, conn, schemaName, tableName); err != nil {
+			return 0, err
+		}
 	}
 	return total, nil
 }
