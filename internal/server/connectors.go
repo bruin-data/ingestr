@@ -309,6 +309,7 @@ func GetConnectors() []ConnectorType {
 		genericURIConnector("athena", "Amazon Athena", []string{"athena"}, true, true),
 		genericURIConnector("iceberg", "Apache Iceberg", []string{"iceberg", "iceberg+rest", "iceberg+r2", "iceberg+glue", "iceberg+hive", "iceberg+hadoop", "iceberg+sql", "iceberg+sqlite", "iceberg+postgres"}, false, true),
 		genericURIConnector("attio", "Attio", []string{"attio"}, true, true),
+		genericURIConnector("avalara", "Avalara AvaTax", []string{"avalara"}, true, false),
 		genericURIConnector("avro", "Avro File", []string{"avro"}, true, false),
 		genericURIConnector("balldontlie", "balldontlie", []string{"balldontlie"}, true, false),
 		genericURIConnector("bamboohr", "BambooHR", []string{"bamboohr"}, true, false),
