@@ -805,7 +805,7 @@ func TestJiraNewTablesStrategy(t *testing.T) {
 }
 
 func TestAddAgileFields(t *testing.T) {
-	ids := agileFieldIDs{resolved: true, sprint: "customfield_10020", epicLink: "customfield_10014"}
+	ids := agileFieldIDs{sprint: "customfield_10020", epicLink: "customfield_10014"}
 	sprints := []any{map[string]any{"id": json.Number("7"), "name": "Sprint 7", "state": "closed", "boardId": json.Number("1")}}
 	epicParent := map[string]any{"key": "ENG-1", "fields": map[string]any{"issuetype": map[string]any{"hierarchyLevel": json.Number("1")}}}
 	storyParent := map[string]any{"key": "ENG-2", "fields": map[string]any{"issuetype": map[string]any{"hierarchyLevel": json.Number("0")}}}
@@ -816,20 +816,15 @@ func TestAddAgileFields(t *testing.T) {
 		flat        map[string]any
 		wantEpic    any
 		wantSprints bool
-		wantNoEpic  bool
 	}{
-		{"epic link field wins", ids, map[string]any{"fields_customfield_10014": "ENG-9", "fields_parent": epicParent, "fields_customfield_10020": sprints}, "ENG-9", true, false},
-		{"parent epic fallback", ids, map[string]any{"fields_parent": epicParent}, "ENG-1", true, false},
-		{"parent is not an epic", ids, map[string]any{"fields_parent": storyParent}, nil, true, false},
-		{"no agile fields on the site", agileFieldIDs{resolved: true}, map[string]any{"fields_parent": epicParent}, "ENG-1", false, false},
-		{"field lookup failed", agileFieldIDs{}, map[string]any{"fields_parent": epicParent, "fields_customfield_10014": "ENG-9"}, nil, false, true},
+		{"epic link field wins", ids, map[string]any{"fields_customfield_10014": "ENG-9", "fields_parent": epicParent, "fields_customfield_10020": sprints}, "ENG-9", true},
+		{"parent epic fallback", ids, map[string]any{"fields_parent": epicParent}, "ENG-1", true},
+		{"parent is not an epic", ids, map[string]any{"fields_parent": storyParent}, nil, true},
+		{"no agile fields on the site", agileFieldIDs{}, map[string]any{"fields_parent": epicParent}, "ENG-1", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			addAgileFields(tt.flat, tt.ids)
-			if _, ok := tt.flat["epic_key"]; ok == tt.wantNoEpic {
-				t.Fatalf("epic_key present=%v want %v", ok, !tt.wantNoEpic)
-			}
 			if tt.flat["epic_key"] != tt.wantEpic {
 				t.Fatalf("epic_key=%v want %v", tt.flat["epic_key"], tt.wantEpic)
 			}
@@ -880,13 +875,7 @@ func TestJiraIssuesIncludeSprintsAndEpicKey(t *testing.T) {
 
 	fieldStatus = http.StatusForbidden
 	got, err = readTable(t, s, "issues", source.ReadOptions{})
-	if err != nil || len(got.rows) != 1 {
-		t.Fatalf("issues must still load when /field fails: rows=%d err=%v", len(got.rows), err)
-	}
-	if _, ok := got.rows[0]["sprints"]; ok {
-		t.Fatalf("sprints must be absent when the sprint field is unknown: %v", got.rows[0])
-	}
-	if _, ok := got.rows[0]["epic_key"]; ok {
-		t.Fatalf("epic_key must be absent when /field fails, so a merge keeps the earlier value: %v", got.rows[0])
+	if err == nil || !strings.Contains(err.Error(), "sprint and epic link fields") || len(got.rows) != 0 {
+		t.Fatalf("issues must fail before emitting rows when /field fails, or merge would NULL out sprints/epic_key: rows=%d err=%v", len(got.rows), err)
 	}
 }

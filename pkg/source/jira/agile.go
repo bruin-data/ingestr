@@ -24,8 +24,6 @@ const (
 var sprintTimestampFields = []string{"startDate", "endDate", "completeDate", "createdDate"}
 
 type agileFieldIDs struct {
-	// resolved is false when /field couldn't be read, so the Epic Link field's ID is unknown.
-	resolved bool
 	sprint   string
 	epicLink string
 }
@@ -37,7 +35,7 @@ func (s *JiraSource) getAgileFieldIDs(ctx context.Context) (agileFieldIDs, error
 		return agileFieldIDs{}, err
 	}
 
-	ids := agileFieldIDs{resolved: true}
+	var ids agileFieldIDs
 	for _, f := range fields {
 		id, _ := f["id"].(string)
 		fieldSchema, _ := f["schema"].(map[string]any)
@@ -54,11 +52,7 @@ func (s *JiraSource) getAgileFieldIDs(ctx context.Context) (agileFieldIDs, error
 
 // addAgileFields copies the sprint field to a stable "sprints" column and sets "epic_key" from the legacy
 // Epic Link field, falling back to the parent issue when the parent is an epic.
-// Without a resolved field list neither column is set, so a merge doesn't overwrite earlier values with NULL.
 func addAgileFields(flat map[string]any, ids agileFieldIDs) {
-	if !ids.resolved {
-		return
-	}
 	if ids.sprint != "" {
 		flat["sprints"] = flat["fields_"+ids.sprint]
 	}

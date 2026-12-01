@@ -748,9 +748,10 @@ func (s *JiraSource) readIssues(ctx context.Context, opts source.ReadOptions, re
 	}
 	jql := fmt.Sprintf("updated >= '%s' ORDER BY updated ASC", dateStr)
 
+	// Loading issues without these columns would merge NULLs over their earlier values, so a failed lookup fails the run.
 	agileFields, err := s.getAgileFieldIDs(ctx)
 	if err != nil {
-		output.Warnf("Warning: jira issues will not include sprints/epic_key columns: %v\n", err)
+		return fmt.Errorf("failed to look up the sprint and epic link fields for issues: %w", err)
 	}
 
 	nextPageToken := ""
