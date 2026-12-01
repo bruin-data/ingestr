@@ -518,10 +518,11 @@ func (s *OracleSource) readQuery(ctx context.Context, table string, columns []sc
 		defer close(results)
 
 		query := buildSelectQueryAsOf(table, columns, opts, tzColumns, asOf)
-		config.Debug("[SOURCE] Query: %s", query)
+		rawQuery := buildSelectQueryFor(table, columns, opts, tzColumns, asOf, true)
+		config.Debug("[SOURCE] Query: %s", rawQuery)
 
 		startQuery := time.Now()
-		if handled, err := s.readRaw(ctx, query, arrowSchema, columns, batchSize, opts.MaxBatchBytes, results); handled {
+		if handled, err := s.readRaw(ctx, rawQuery, arrowSchema, columns, batchSize, opts.MaxBatchBytes, results); handled {
 			if err != nil {
 				select {
 				case results <- source.RecordBatchResult{Err: err}:
@@ -689,9 +690,24 @@ func buildSelectQuery(table string, columns []schema.Column, opts source.ReadOpt
 }
 
 func buildSelectQueryAsOf(table string, columns []schema.Column, opts source.ReadOptions, tzColumns map[string]bool, asOf string) string {
+	return buildSelectQueryFor(table, columns, opts, tzColumns, asOf, false)
+}
+
+// buildSelectQueryFor builds the table query. rawMode selects plain date and
+// time columns: the raw column decoder reads them as UTC directly, so the
+// FROM_TZ wrapping the driver path needs would only cost server CPU.
+func buildSelectQueryFor(table string, columns []schema.Column, opts source.ReadOptions, tzColumns map[string]bool, asOf string, rawMode bool) string {
 	colNames := make([]string, len(columns))
 	for i, col := range columns {
 		name := quoteIdentifier(col.Name)
+		if rawMode {
+			if tzColumns[col.Name] {
+				colNames[i] = fmt.Sprintf("SYS_EXTRACT_UTC(%s) AS %s", name, name)
+			} else {
+				colNames[i] = name
+			}
+			continue
+		}
 		// Date and time values arrive as TIMESTAMP WITH TIME ZONE at +00:00: go-ora
 		// decodes those straight to UTC, while plain DATE/TIMESTAMP values cost
 		// a zone comparison (and a time.Now call) each. SYS_EXTRACT_UTC keeps the

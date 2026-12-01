@@ -304,3 +304,16 @@ func TestBuildSelectQueryAsOfSnapshot(t *testing.T) {
 		t.Fatalf("query = %s, want %s", query, want)
 	}
 }
+
+func TestBuildSelectQueryRawMode(t *testing.T) {
+	columns := []schema.Column{
+		{Name: "D", DataType: schema.TypeTimestampTZ},
+		{Name: "TS", DataType: schema.TypeTimestamp},
+		{Name: "TZ", DataType: schema.TypeTimestampTZ},
+	}
+	query := buildSelectQueryFor("EMPLOYEES", columns, source.ReadOptions{}, map[string]bool{"TZ": true}, "", true)
+	expected := `SELECT "D", "TS", SYS_EXTRACT_UTC("TZ") AS "TZ" FROM "EMPLOYEES"`
+	if query != expected {
+		t.Errorf("got %q, want %q", query, expected)
+	}
+}
