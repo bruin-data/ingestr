@@ -79,6 +79,7 @@ Use this page to browse platforms by category. The sidebar keeps the full alphab
 - [Asana](/supported-sources/asana.md)
 - [BambooHR](/supported-sources/bamboohr.md)
 - [ClickUp](/supported-sources/clickup.md)
+- [Confluence](/supported-sources/confluence.md)
 - [Deel](/supported-sources/deel.md)
 - [Docebo](/supported-sources/docebo.md)
 - [Fireflies](/supported-sources/fireflies.md)
