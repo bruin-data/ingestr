@@ -21,7 +21,7 @@ start_mock() {
   MOCK_PID=$!
   sleep 0.5
   kill -0 "$MOCK_PID" 2>/dev/null || { echo "mock server failed to start, see /tmp/jiramock.log" >&2; exit 1; }
-  until curl -sf -u bot@example.com:mock-token "http://$ADDR/rest/api/3/myself" >/dev/null; do sleep 0.2; done
+  until curl -s -o /dev/null "http://$ADDR/"; do sleep 0.2; done
 }
 trap '[ -n "$MOCK_PID" ] && kill $MOCK_PID 2>/dev/null || true' EXIT
 : >/tmp/jiramock.log
