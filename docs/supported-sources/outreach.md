@@ -88,5 +88,7 @@ ingestr ingest \
     --dest-uri 'duckdb:///outreach.duckdb' \
     --dest-table 'outreach.mailings' \
     --interval-start '2026-01-01' \
-    --interval-end '2026-01-31'
+    --interval-end '2026-02-01'
 ```
+
+A date without a time means midnight UTC, and both ends of the interval are inclusive. An end of `2026-02-01` therefore covers all of January 31, plus any record updated exactly at midnight on February 1; merging by `id` makes that overlap with the next run harmless.
