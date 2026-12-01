@@ -527,7 +527,11 @@ func (s *GongSource) statsDays(ctx context.Context, table string, opts source.Re
 		return time.Time{}, time.Time{}, fmt.Errorf("%s: interval start %s is after interval end %s", table, start.Format(dayLayout), end.Format(dayLayout))
 	}
 	if end.After(lastDay) {
-		if loc := s.companyLocation(ctx, lastDay); loc != nil {
+		loc, err := s.companyLocation(ctx, lastDay)
+		if err != nil {
+			return time.Time{}, time.Time{}, fmt.Errorf("%s: %w; retry, or end the interval at %s", table, err, lastDay.Format(dayLayout))
+		}
+		if loc != nil {
 			lastDay = calendarDay(s.now().In(loc)).AddDate(0, 0, -1)
 			zone = loc.String()
 		}
@@ -543,33 +547,35 @@ func (s *GongSource) statsDays(ctx context.Context, table string, opts source.Re
 }
 
 // companyLocation reads the company's time zone, which Gong reports only in stats responses.
-// It returns nil when that fails, and callers keep assuming UTC-12.
-func (s *GongSource) companyLocation(ctx context.Context, safeDay time.Time) *time.Location {
+// Only an access denial falls back to UTC-12 (nil): it repeats on every run with these
+// credentials. Other failures error, since a retry capped earlier than a previous run would
+// delete days that run loaded without loading them again.
+func (s *GongSource) companyLocation(ctx context.Context, safeDay time.Time) (*time.Location, error) {
 	resp, err := s.client.R(ctx).SetHeader("Content-Type", "application/json").SetBody(map[string]interface{}{"filter": map[string]interface{}{
 		"fromDate": safeDay.AddDate(0, 0, -(defaultStatsDays - 1)).Format(dayLayout),
 		"toDate":   safeDay.AddDate(0, 0, 1).Format(dayLayout),
 	}}).Post("/v2/stats/activity/aggregate")
 	if err != nil {
-		config.Debug("[GONG] could not read the company time zone, assuming UTC-12: %v", err)
-		return nil
+		return nil, fmt.Errorf("failed to read the company time zone: %w", err)
+	}
+	if resp.StatusCode() == http.StatusUnauthorized || resp.StatusCode() == http.StatusForbidden {
+		config.Debug("[GONG] no access to the company time zone, assuming UTC-12: status %d: %s", resp.StatusCode(), resp.String())
+		return nil, nil
 	}
 	if !resp.IsSuccess() {
-		config.Debug("[GONG] could not read the company time zone, assuming UTC-12: status %d: %s", resp.StatusCode(), resp.String())
-		return nil
+		return nil, fmt.Errorf("failed to read the company time zone: gong API POST /v2/stats/activity/aggregate returned status %d: %s", resp.StatusCode(), resp.String())
 	}
 	var body struct {
 		TimeZone string `json:"timeZone"`
 	}
 	if err := json.Unmarshal(resp.Body(), &body); err != nil || body.TimeZone == "" {
-		config.Debug("[GONG] stats response has no company time zone, assuming UTC-12")
-		return nil
+		return nil, fmt.Errorf("failed to read the company time zone: the stats response has no timeZone")
 	}
 	loc, err := time.LoadLocation(body.TimeZone)
 	if err != nil {
-		config.Debug("[GONG] unknown company time zone %q, assuming UTC-12: %v", body.TimeZone, err)
-		return nil
+		return nil, fmt.Errorf("failed to read the company time zone: unknown time zone %q: %w", body.TimeZone, err)
 	}
-	return loc
+	return loc, nil
 }
 
 func calendarDay(t time.Time) time.Time {

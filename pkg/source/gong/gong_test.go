@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -563,17 +564,19 @@ func TestStatsDays(t *testing.T) {
 	day := func(d string) time.Time { return *timePtr(d + "T00:00:00Z") }
 	// 10:00 UTC is still 2026-11-23 at UTC-12, so without the company's time zone the last
 	// full day Gong can serve is the 22nd.
+	failWith := func(status int) string { return "status:" + strconv.Itoa(status) }
 	sourceIn := func(t *testing.T, timeZone string) (*GongSource, *fakeGong) {
 		f := newFakeGong(t, func(_ int, req recorded, w http.ResponseWriter) {
 			assert.Equal(t, "/v2/stats/activity/aggregate", req.path)
 			assert.Equal(t, map[string]interface{}{"fromDate": "2026-10-24", "toDate": "2026-11-23"}, req.body["filter"])
-			if timeZone == "" {
-				writeJSON(w, http.StatusNotFound, map[string]interface{}{"requestId": "r", "errors": []string{"No users found"}})
+			if status, ok := strings.CutPrefix(timeZone, "status:"); ok {
+				code, _ := strconv.Atoi(status)
+				writeJSON(w, code, map[string]interface{}{"requestId": "r", "errors": []string{"failed"}})
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]interface{}{"requestId": "r", "timeZone": timeZone, "usersAggregateActivityStats": []interface{}{}})
 		})
-		s := connect(t, f)
+		s := connect(t, f, httpclient.WithRetry(1, time.Millisecond, time.Millisecond))
 		s.now = fixedNow("2026-11-24T10:00:00Z")
 		return s, f
 	}
@@ -601,13 +604,24 @@ func TestStatsDays(t *testing.T) {
 	_, _, err = s.statsDays(ctx, "t", source.ReadOptions{IntervalStart: timePtr("2026-11-23T00:00:00Z"), IntervalEnd: timePtr("2026-11-24T00:00:00Z")})
 	require.ErrorContains(t, err, "Gong only serves stats through 2026-11-22 (Pacific/Pago_Pago), so 2026-11-23 is not available yet", "a skipped day would never be loaded by later windows")
 
-	s, _ = sourceIn(t, "")
-	start, end, err = s.statsDays(ctx, "t", source.ReadOptions{IntervalStart: timePtr("2026-11-20T00:00:00Z"), IntervalEnd: timePtr("2026-11-24T10:00:00Z")})
-	require.NoError(t, err)
-	assert.Equal(t, day("2026-11-20"), start)
-	assert.Equal(t, day("2026-11-22"), end, "without the time zone, days not over at UTC-12 are capped")
-	_, _, err = s.statsDays(ctx, "t", source.ReadOptions{IntervalStart: timePtr("2026-11-23T00:00:00Z"), IntervalEnd: timePtr("2026-11-24T00:00:00Z")})
-	require.ErrorContains(t, err, "through 2026-11-22 (UTC-12)")
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		s, _ = sourceIn(t, failWith(status))
+		start, end, err = s.statsDays(ctx, "t", source.ReadOptions{IntervalStart: timePtr("2026-11-20T00:00:00Z"), IntervalEnd: timePtr("2026-11-24T10:00:00Z")})
+		require.NoError(t, err, status)
+		assert.Equal(t, day("2026-11-20"), start, status)
+		assert.Equal(t, day("2026-11-22"), end, "without access to the time zone, days not over at UTC-12 are capped")
+		_, _, err = s.statsDays(ctx, "t", source.ReadOptions{IntervalStart: timePtr("2026-11-23T00:00:00Z"), IntervalEnd: timePtr("2026-11-24T00:00:00Z")})
+		require.ErrorContains(t, err, "through 2026-11-22 (UTC-12)")
+	}
+
+	// A run that loaded the 23rd in Istanbul is retried while the lookup fails. Capping at UTC-12
+	// would replace the 20th-24th with only the 20th-22nd and lose the 23rd, so the retry fails.
+	for _, timeZone := range []string{failWith(http.StatusNotFound), failWith(http.StatusInternalServerError), "", "Mars/Olympus_Mons"} {
+		s, _ = sourceIn(t, timeZone)
+		_, _, err = s.statsDays(ctx, "t", source.ReadOptions{IntervalStart: timePtr("2026-11-20T00:00:00Z"), IntervalEnd: timePtr("2026-11-24T10:00:00Z")})
+		require.ErrorContains(t, err, "t: failed to read the company time zone", timeZone)
+		require.ErrorContains(t, err, "retry, or end the interval at 2026-11-22", timeZone)
+	}
 
 	_, _, err = s.statsDays(ctx, "t", source.ReadOptions{IntervalStart: timePtr("2026-11-05T00:00:00Z"), IntervalEnd: timePtr("2026-11-01T00:00:00Z")})
 	require.ErrorContains(t, err, "interval start 2026-11-05 is after interval end 2026-11-01")
