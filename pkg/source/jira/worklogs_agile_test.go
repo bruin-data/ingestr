@@ -789,7 +789,7 @@ func TestJiraNewTablesStrategy(t *testing.T) {
 	}{
 		{"worklogs", "merge", "updated", false},
 		{"boards", "replace", "", true},
-		{"sprints", "merge", "", true},
+		{"sprints", "replace", "", true},
 	}
 	for _, tt := range tests {
 		tbl, err := s.GetTable(context.Background(), source.TableRequest{Name: tt.table})
@@ -877,5 +877,52 @@ func TestJiraIssuesIncludeSprintsAndEpicKey(t *testing.T) {
 	got, err = readTable(t, s, "issues", source.ReadOptions{})
 	if err == nil || !strings.Contains(err.Error(), "sprint and epic link fields") || len(got.rows) != 0 {
 		t.Fatalf("issues must fail before emitting rows when /field fails, or merge would NULL out sprints/epic_key: rows=%d err=%v", len(got.rows), err)
+	}
+}
+
+// JQL has no zone suffix and Jira reads it in the account's profile zone, so the interval start is converted to it.
+func TestJiraIssuesJQLUsesAccountTimeZone(t *testing.T) {
+	tests := []struct {
+		timeZone string
+		want     string
+	}{
+		{"America/New_York", "updated >= '2026-01-15 05:00'"},
+		{"Europe/Istanbul", "updated >= '2026-01-15 13:00'"},
+		{"", "updated >= '2026-01-14 22:00'"},
+		{"Not/AZone", "updated >= '2026-01-14 22:00'"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.timeZone, func(t *testing.T) {
+			var jql string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/rest/api/3/myself":
+					writeJSON(w, map[string]any{"accountId": "abc", "timeZone": tt.timeZone})
+				case "/rest/api/3/field":
+					writeJSON(w, []map[string]any{})
+				case "/rest/api/3/search/jql":
+					jql = r.URL.Query().Get("jql")
+					writeJSON(w, map[string]any{"issues": []map[string]any{}})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			s := NewJiraSource()
+			uri := fmt.Sprintf("jira://mock?email=%s&api_token=%s&base_url=%s", url.QueryEscape(mockEmail), mockToken, url.QueryEscape(srv.URL))
+			if err := s.Connect(context.Background(), uri); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = s.Close(context.Background()) }()
+
+			start := time.Date(2026, 1, 15, 10, 0, 0, 0, time.UTC)
+			if _, err := readTable(t, s, "issues", source.ReadOptions{IntervalStart: &start}); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(jql, tt.want) {
+				t.Fatalf("jql = %q, want prefix %q", jql, tt.want)
+			}
+		})
 	}
 }

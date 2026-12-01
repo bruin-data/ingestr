@@ -65,7 +65,7 @@ Jira source allows ingesting the following tables:
 | `issue_changelogs` | id | - | replace | Fetches changelog entries for all issues across all projects. |
 | `worklogs` | id | updated | merge | Fetches time tracking entries for all issues, including who logged the time, when the work started and how long it took. Deleted worklogs are kept as rows with `is_deleted = true` and `deleted_at` set. |
 | `boards` | id | - | replace | Fetches all Scrum, Kanban and team-managed boards the account can see, with the project each board belongs to. |
-| `sprints` | id | - | merge | Fetches future, active and closed sprints of every board, with their goal and start, end and complete dates. |
+| `sprints` | id | - | replace | Fetches future, active and closed sprints of every board, with their goal and start, end and complete dates. |
 
 Use these as the `--source-table` parameter in the `ingestr ingest` command.
 
@@ -89,7 +89,9 @@ Will only load versions of non-archived projects.
 Each row of the `issues` table also has two columns that link it to sprints and epics, no matter which custom field IDs your site uses:
 
 - `sprints`: every sprint the issue has been part of, including the sprint ID, name, state, board and dates. Join it to the `sprints` table on the sprint ID.
-- `epic_key`: the key of the issue's epic, taken from the Epic Link field or from the parent issue when the parent is an epic.
+- `epic_key`: the key of the issue's epic, taken from the Epic Link field or from the parent issue when the parent is an epic. It's empty on epics and on subtasks: to find a subtask's epic, use the `epic_key` of its parent issue (`fields_parent`).
+
+If you already load `issues` incrementally, these columns are only filled in for issues updated after you upgrade. Run `issues` once with `--full-refresh` to fill them in for every issue.
 
 ## Worklogs
 
@@ -104,4 +106,4 @@ Jira only lists worklogs that the account is allowed to see, and leaves out chan
 The `issues` and `worklogs` tables support incremental loading. With `--interval-start`, `issues` only fetches issues updated since that time, and `worklogs` only fetches worklogs created, updated or deleted since that time. Without it, both tables fetch everything.
 
 > [!NOTE]
-> Most tables use "replace" write disposition, meaning they will overwrite existing data on each run. The `issues`, `worklogs` and `sprints` tables use "merge" disposition, so rows from earlier runs are updated in place.
+> Most tables use "replace" write disposition, meaning they will overwrite existing data on each run. The `issues` and `worklogs` tables use "merge" disposition, so rows from earlier runs are updated in place.

@@ -69,6 +69,8 @@ type JiraSource struct {
 	client      *httpclient.Client
 	agileClient *httpclient.Client
 	domain      string
+	// timeZone is the account's profile time zone from /myself; JQL reads dates in it.
+	timeZone string
 }
 
 func NewJiraSource() *JiraSource {
@@ -142,7 +144,7 @@ func insecureRemoteURL(raw string) bool {
 	return ip == nil || !ip.IsLoopback()
 }
 
-// The platform and Agile APIs share one limiter because Jira rate-limits the site as a whole.
+// The platform and Agile APIs share one limiter. Jira's burst limits are per endpoint, so this is conservative.
 func (s *JiraSource) setClients(rootURL string, creds jiraCredentials) {
 	limiter := httpclient.NewRateLimiter(rateLimit, rateLimitBurst)
 	s.client = newJiraClient(rootURL+"/rest/api/3", creds, limiter)
@@ -172,6 +174,12 @@ func (s *JiraSource) verifyCredentials(ctx context.Context) error {
 	}
 	if !resp.IsSuccess() {
 		return fmt.Errorf("failed to verify jira credentials: status %d: %s", resp.StatusCode(), resp.String())
+	}
+	var me struct {
+		TimeZone string `json:"timeZone"`
+	}
+	if err := resp.JSON(&me); err == nil {
+		s.timeZone = me.TimeZone
 	}
 	return nil
 }
@@ -232,7 +240,6 @@ func (s *JiraSource) GetTable(ctx context.Context, req source.TableRequest) (sou
 	case "boards":
 		ignoresInterval = true
 	case "sprints":
-		strategy = config.StrategyMerge
 		ignoresInterval = true
 	}
 
@@ -700,6 +707,16 @@ func (s *JiraSource) paginateProjectSearch(ctx context.Context, statuses []strin
 	return all, nil
 }
 
+// jqlDateTime formats t for JQL, which has no zone suffix and reads dates in the account's profile time zone.
+// If that zone is unknown, it starts 12h early (the furthest zone west is UTC-12); merge drops the overlap.
+func jqlDateTime(t time.Time, timeZone string) string {
+	loc, err := time.LoadLocation(timeZone)
+	if timeZone == "" || err != nil {
+		t, loc = t.Add(-12*time.Hour), time.UTC
+	}
+	return t.In(loc).Format("2006-01-02 15:04")
+}
+
 // readIssues fetches issues via the search/jql endpoint with nextPageToken pagination.
 // Server-side incremental filtering via JQL: updated >= 'date'.
 func (s *JiraSource) readIssues(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
@@ -708,7 +725,7 @@ func (s *JiraSource) readIssues(ctx context.Context, opts source.ReadOptions, re
 	// Jira search/jql requires bounded queries. Default to 2010-01-01 like ingestr.
 	dateStr := "2010-01-01 00:00"
 	if opts.IntervalStart != nil {
-		dateStr = opts.IntervalStart.Format("2006-01-02 15:04")
+		dateStr = jqlDateTime(*opts.IntervalStart, s.timeZone)
 	}
 	jql := fmt.Sprintf("updated >= '%s' ORDER BY updated ASC", dateStr)
 
