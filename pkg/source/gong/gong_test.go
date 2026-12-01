@@ -560,34 +560,56 @@ func fixedNow(s string) func() time.Time {
 }
 
 func TestStatsDays(t *testing.T) {
-	s := NewGongSource()
-	s.now = fixedNow("2026-11-24T10:00:00Z")
 	day := func(d string) time.Time { return *timePtr(d + "T00:00:00Z") }
+	// 10:00 UTC is still 2026-11-23 at UTC-12, so without the company's time zone the last
+	// full day Gong can serve is the 22nd.
+	sourceIn := func(t *testing.T, timeZone string) (*GongSource, *fakeGong) {
+		f := newFakeGong(t, func(_ int, req recorded, w http.ResponseWriter) {
+			assert.Equal(t, "/v2/stats/activity/aggregate", req.path)
+			assert.Equal(t, map[string]interface{}{"fromDate": "2026-10-24", "toDate": "2026-11-23"}, req.body["filter"])
+			if timeZone == "" {
+				writeJSON(w, http.StatusNotFound, map[string]interface{}{"requestId": "r", "errors": []string{"No users found"}})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{"requestId": "r", "timeZone": timeZone, "usersAggregateActivityStats": []interface{}{}})
+		})
+		s := connect(t, f)
+		s.now = fixedNow("2026-11-24T10:00:00Z")
+		return s, f
+	}
+	ctx := context.Background()
 
-	// 10:00 UTC is still 2026-11-23 at UTC-12, so the last full day Gong can serve is the 22nd.
-	start, end, ok, err := s.statsDays("t", source.ReadOptions{})
+	s, f := sourceIn(t, "Europe/Istanbul")
+	start, end, err := s.statsDays(ctx, "t", source.ReadOptions{})
 	require.NoError(t, err)
-	assert.True(t, ok)
 	assert.Equal(t, day("2026-10-24"), start)
 	assert.Equal(t, day("2026-11-22"), end)
 
-	start, end, ok, err = s.statsDays("t", source.ReadOptions{IntervalStart: timePtr("2026-11-01T23:00:00Z"), IntervalEnd: timePtr("2026-11-05T00:00:00Z")})
+	start, end, err = s.statsDays(ctx, "t", source.ReadOptions{IntervalStart: timePtr("2026-11-01T23:00:00Z"), IntervalEnd: timePtr("2026-11-05T00:00:00Z")})
 	require.NoError(t, err)
-	assert.True(t, ok)
 	assert.Equal(t, day("2026-11-01"), start)
 	assert.Equal(t, day("2026-11-05"), end, "the end day stays inclusive to match the delete+insert bound")
+	assert.Empty(t, f.recorded(), "the time zone is only looked up when the interval reaches recent days")
 
-	start, end, ok, err = s.statsDays("t", source.ReadOptions{IntervalStart: timePtr("2026-11-20T00:00:00Z"), IntervalEnd: timePtr("2026-11-24T10:00:00Z")})
+	start, end, err = s.statsDays(ctx, "t", source.ReadOptions{IntervalStart: timePtr("2026-11-23T00:00:00Z"), IntervalEnd: timePtr("2026-11-24T00:00:00Z")})
 	require.NoError(t, err)
-	assert.True(t, ok)
+	assert.Equal(t, day("2026-11-23"), start, "the 23rd is over in Istanbul, so it is loaded")
+	assert.Equal(t, day("2026-11-23"), end, "the 24th is not over yet")
+	assert.Len(t, f.recorded(), 1)
+
+	s, _ = sourceIn(t, "Pacific/Pago_Pago")
+	_, _, err = s.statsDays(ctx, "t", source.ReadOptions{IntervalStart: timePtr("2026-11-23T00:00:00Z"), IntervalEnd: timePtr("2026-11-24T00:00:00Z")})
+	require.ErrorContains(t, err, "Gong only serves stats through 2026-11-22 (Pacific/Pago_Pago), so 2026-11-23 is not available yet", "a skipped day would never be loaded by later windows")
+
+	s, _ = sourceIn(t, "")
+	start, end, err = s.statsDays(ctx, "t", source.ReadOptions{IntervalStart: timePtr("2026-11-20T00:00:00Z"), IntervalEnd: timePtr("2026-11-24T10:00:00Z")})
+	require.NoError(t, err)
 	assert.Equal(t, day("2026-11-20"), start)
-	assert.Equal(t, day("2026-11-22"), end, "days Gong can't serve yet are capped")
+	assert.Equal(t, day("2026-11-22"), end, "without the time zone, days not over at UTC-12 are capped")
+	_, _, err = s.statsDays(ctx, "t", source.ReadOptions{IntervalStart: timePtr("2026-11-23T00:00:00Z"), IntervalEnd: timePtr("2026-11-24T00:00:00Z")})
+	require.ErrorContains(t, err, "through 2026-11-22 (UTC-12)")
 
-	_, _, ok, err = s.statsDays("t", source.ReadOptions{IntervalStart: timePtr("2026-11-23T00:00:00Z"), IntervalEnd: timePtr("2026-11-24T00:00:00Z")})
-	require.NoError(t, err)
-	assert.False(t, ok, "nothing to load when the whole interval is too recent")
-
-	_, _, _, err = s.statsDays("t", source.ReadOptions{IntervalStart: timePtr("2026-11-05T00:00:00Z"), IntervalEnd: timePtr("2026-11-01T00:00:00Z")})
+	_, _, err = s.statsDays(ctx, "t", source.ReadOptions{IntervalStart: timePtr("2026-11-05T00:00:00Z"), IntervalEnd: timePtr("2026-11-01T00:00:00Z")})
 	require.ErrorContains(t, err, "interval start 2026-11-05 is after interval end 2026-11-01")
 }
 

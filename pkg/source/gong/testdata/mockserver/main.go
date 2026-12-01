@@ -22,7 +22,10 @@ import (
 	"time"
 )
 
-const dayLayout = "2006-01-02"
+const (
+	dayLayout       = "2006-01-02"
+	companyTimeZone = "America/New_York"
+)
 
 type server struct {
 	key, secret, token string
@@ -61,7 +64,11 @@ func main() {
 	token := flag.String("token", "mock-token", "OAuth access token accepted with Bearer auth")
 	pageSize := flag.Int("page-size", 2, "records per page (Gong uses 100; small pages exercise the cursor)")
 	throttle := flag.Int64("throttle-every", 0, "answer every Nth request with 429 and Retry-After: 1 (0 disables)")
-	today := flag.String("today", time.Now().UTC().Format(dayLayout), "the mock's current day; stats requests with a later toDate are rejected")
+	companyLoc, err := time.LoadLocation(companyTimeZone)
+	if err != nil {
+		log.Fatalf("loading %s: %v", companyTimeZone, err)
+	}
+	today := flag.String("today", time.Now().In(companyLoc).Format(dayLayout), "the mock's current day in the company's timezone; stats requests with a later toDate are rejected")
 	flag.Parse()
 
 	day, err := time.Parse(dayLayout, *today)
@@ -84,6 +91,7 @@ func main() {
 	mux.HandleFunc("/v2/calls/transcript", s.handle(http.MethodPost, s.transcripts))
 	mux.HandleFunc("/v2/stats/activity/day-by-day", s.handle(http.MethodPost, s.dayByDay))
 	mux.HandleFunc("/v2/stats/interaction", s.handle(http.MethodPost, s.interaction))
+	mux.HandleFunc("/v2/stats/activity/aggregate", s.handle(http.MethodPost, s.aggregate))
 
 	log.Printf("gong mock listening on http://%s", *addr)
 	log.Fatal(http.ListenAndServe(*addr, mux))
@@ -361,6 +369,17 @@ func (s *server) dayByDay(_ http.ResponseWriter, _ *http.Request, req request) (
 	return http.StatusOK, map[string]interface{}{"requestId": "mock", "records": records, "usersDetailedActivities": out}
 }
 
+func (s *server) aggregate(_ http.ResponseWriter, _ *http.Request, req request) (int, interface{}) {
+	if _, _, err := s.statsRange(req.Filter); err != nil {
+		return http.StatusBadRequest, gongError(err.Error())
+	}
+	var stats []map[string]interface{}
+	for _, u := range users[:2] {
+		stats = append(stats, map[string]interface{}{"userId": u["id"], "userEmailAddress": u["emailAddress"], "userAggregateActivityStats": map[string]interface{}{}})
+	}
+	return http.StatusOK, map[string]interface{}{"requestId": "mock", "timeZone": companyTimeZone, "usersAggregateActivityStats": stats}
+}
+
 func (s *server) interaction(_ http.ResponseWriter, _ *http.Request, req request) (int, interface{}) {
 	from, to, err := s.statsRange(req.Filter)
 	if err != nil {
@@ -390,7 +409,7 @@ func (s *server) interaction(_ http.ResponseWriter, _ *http.Request, req request
 		return http.StatusBadRequest, gongError("Invalid cursor")
 	}
 	return http.StatusOK, map[string]interface{}{
-		"requestId": "mock", "records": records, "timeZone": "America/New_York",
+		"requestId": "mock", "records": records, "timeZone": companyTimeZone,
 		"fromDateTime": from.Format(dayLayout) + "T00:00:00-05:00", "toDateTime": to.Format(dayLayout) + "T00:00:00-05:00",
 		"peopleInteractionStats": stats[first:last],
 	}

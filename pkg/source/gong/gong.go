@@ -510,9 +510,10 @@ func (s *GongSource) fetchTranscripts(ctx context.Context, window map[string]int
 }
 
 // statsDays returns the inclusive day range for the stats tables, capped at the last day Gong
-// can serve. ok is false when the whole range is still too recent.
-func (s *GongSource) statsDays(table string, opts source.ReadOptions) (time.Time, time.Time, bool, error) {
+// can serve. It errors when no requested day can be served yet, so those days aren't skipped.
+func (s *GongSource) statsDays(ctx context.Context, table string, opts source.ReadOptions) (time.Time, time.Time, error) {
 	lastDay := calendarDay(s.now().UTC().Add(-companyDayLag)).AddDate(0, 0, -1)
+	zone := "UTC-12"
 
 	end := lastDay
 	if opts.IntervalEnd != nil {
@@ -523,16 +524,52 @@ func (s *GongSource) statsDays(table string, opts source.ReadOptions) (time.Time
 		start = calendarDay(*opts.IntervalStart)
 	}
 	if start.After(end) {
-		return time.Time{}, time.Time{}, false, fmt.Errorf("%s: interval start %s is after interval end %s", table, start.Format(dayLayout), end.Format(dayLayout))
+		return time.Time{}, time.Time{}, fmt.Errorf("%s: interval start %s is after interval end %s", table, start.Format(dayLayout), end.Format(dayLayout))
 	}
 	if end.After(lastDay) {
-		output.Warnf("\n[GONG] Warning: %s: Gong only serves stats through %s, later days are not loaded in this run\n", table, lastDay.Format(dayLayout))
+		if loc := s.companyLocation(ctx, lastDay); loc != nil {
+			lastDay = calendarDay(s.now().In(loc)).AddDate(0, 0, -1)
+			zone = loc.String()
+		}
+	}
+	if start.After(lastDay) {
+		return time.Time{}, time.Time{}, fmt.Errorf("%s: Gong only serves stats through %s (%s), so %s is not available yet; run this interval again once the day is over", table, lastDay.Format(dayLayout), zone, start.Format(dayLayout))
+	}
+	if end.After(lastDay) {
+		output.Warnf("\n[GONG] Warning: %s: Gong only serves stats through %s (%s), later days are not loaded in this run\n", table, lastDay.Format(dayLayout), zone)
 		end = lastDay
 	}
-	if start.After(end) {
-		return start, end, false, nil
+	return start, end, nil
+}
+
+// companyLocation reads the company's time zone, which Gong reports only in stats responses.
+// It returns nil when that fails, and callers keep assuming UTC-12.
+func (s *GongSource) companyLocation(ctx context.Context, safeDay time.Time) *time.Location {
+	resp, err := s.client.R(ctx).SetHeader("Content-Type", "application/json").SetBody(map[string]interface{}{"filter": map[string]interface{}{
+		"fromDate": safeDay.AddDate(0, 0, -(defaultStatsDays - 1)).Format(dayLayout),
+		"toDate":   safeDay.AddDate(0, 0, 1).Format(dayLayout),
+	}}).Post("/v2/stats/activity/aggregate")
+	if err != nil {
+		config.Debug("[GONG] could not read the company time zone, assuming UTC-12: %v", err)
+		return nil
 	}
-	return start, end, true, nil
+	if !resp.IsSuccess() {
+		config.Debug("[GONG] could not read the company time zone, assuming UTC-12: status %d: %s", resp.StatusCode(), resp.String())
+		return nil
+	}
+	var body struct {
+		TimeZone string `json:"timeZone"`
+	}
+	if err := json.Unmarshal(resp.Body(), &body); err != nil || body.TimeZone == "" {
+		config.Debug("[GONG] stats response has no company time zone, assuming UTC-12")
+		return nil
+	}
+	loc, err := time.LoadLocation(body.TimeZone)
+	if err != nil {
+		config.Debug("[GONG] unknown company time zone %q, assuming UTC-12: %v", body.TimeZone, err)
+		return nil
+	}
+	return loc
 }
 
 func calendarDay(t time.Time) time.Time {
@@ -542,8 +579,8 @@ func calendarDay(t time.Time) time.Time {
 
 func (s *GongSource) readActivityDayByDay(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
 	table := "stats_activity_day_by_day"
-	start, end, ok, err := s.statsDays(table, opts)
-	if err != nil || !ok {
+	start, end, err := s.statsDays(ctx, table, opts)
+	if err != nil {
 		return err
 	}
 	pr := pageRequest{
@@ -584,8 +621,8 @@ func (s *GongSource) readActivityDayByDay(ctx context.Context, opts source.ReadO
 // whole requested range.
 func (s *GongSource) readInteractionStats(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
 	table := "stats_interaction"
-	start, end, ok, err := s.statsDays(table, opts)
-	if err != nil || !ok {
+	start, end, err := s.statsDays(ctx, table, opts)
+	if err != nil {
 		return err
 	}
 	for day := start; !day.After(end); day = day.AddDate(0, 0, 1) {
