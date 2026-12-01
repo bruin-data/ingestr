@@ -393,8 +393,9 @@ type mockBoard struct {
 	ID      int
 	Type    string
 	Sprints []map[string]any
-	// Status fails the first sprint page; LaterPageStatus fails every page after it.
+	// Status fails the first sprint page (with ErrorBody if set); LaterPageStatus fails every page after it.
 	Status          int
+	ErrorBody       string
 	LaterPageStatus int
 }
 
@@ -465,7 +466,11 @@ func newMockAgileServer(t *testing.T, boards []mockBoard, boardStartAts *[]int) 
 				t.Errorf("state=%q want future,active,closed", got)
 			}
 			if b.Status != 0 {
-				http.Error(w, `{"errorMessages":["The board does not support sprints"]}`, b.Status)
+				body := b.ErrorBody
+				if body == "" {
+					body = `{"errorMessages":["The board does not support sprints"]}`
+				}
+				http.Error(w, body, b.Status)
 				return
 			}
 			if b.LaterPageStatus != 0 && r.URL.Query().Get("startAt") != "0" {
@@ -571,6 +576,15 @@ func TestJiraSprintsSkipOnlyMissingBoards(t *testing.T) {
 		t.Fatalf("rows=%d want 2: the 404 board is skipped and sprints without an id are dropped: %v", len(got.rows), got.rows)
 	}
 
+	boards = []mockBoard{
+		{ID: 2, Type: "scrum", Sprints: mockSprints(1, 2, 2)},
+		{ID: 4, Type: "scrum", Status: http.StatusBadRequest, ErrorBody: `{"errorMessages":["The value 'x' is invalid for state"]}`},
+	}
+	_, err = readTable(t, newMockJiraSource(newMockAgileServer(t, boards, nil)), "sprints", source.ReadOptions{})
+	if err == nil || !strings.Contains(err.Error(), "sprints for board 4 returned status 400") {
+		t.Fatalf("an unexpected 400 must fail the replace run instead of dropping the board's sprints, got %v", err)
+	}
+
 	boards = []mockBoard{{ID: 3, Type: "scrum", Sprints: mockSprints(1, 120, 3), LaterPageStatus: http.StatusBadRequest}}
 	_, err = readTable(t, newMockJiraSource(newMockAgileServer(t, boards, nil)), "sprints", source.ReadOptions{})
 	if err == nil || !strings.Contains(err.Error(), "sprints for board 3 returned status 400") {
@@ -592,6 +606,34 @@ func TestJiraAgileStopsWithErrorAtPageCap(t *testing.T) {
 	}
 	if hits != agileMaxPages {
 		t.Fatalf("hits=%d want %d", hits, agileMaxPages)
+	}
+}
+
+func TestJiraIssuesStopWithErrorAtPageCap(t *testing.T) {
+	orig := issueSearchMaxPages
+	issueSearchMaxPages = 3
+	defer func() { issueSearchMaxPages = orig }()
+
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/rest/api/3/field" {
+			writeJSON(w, []map[string]any{})
+			return
+		}
+		n := atomic.AddInt32(&hits, 1)
+		writeJSON(w, map[string]any{
+			"issues":        []map[string]any{{"id": strconv.Itoa(int(n)), "fields": map[string]any{"updated": "2026-01-01T00:00:00.000+0000"}}},
+			"nextPageToken": fmt.Sprintf("page-%d", n),
+		})
+	}))
+	defer srv.Close()
+
+	got, err := readTable(t, newMockJiraSource(srv), "issues", source.ReadOptions{})
+	if err == nil || !strings.Contains(err.Error(), "exceeded 3 pages") {
+		t.Fatalf("expected a page-cap error instead of a silently partial issues load, got %v (rows=%d)", err, len(got.rows))
+	}
+	if hits != 3 {
+		t.Fatalf("hits=%d want 3", hits)
 	}
 }
 

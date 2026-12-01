@@ -105,13 +105,17 @@ func (s *JiraSource) paginateAgile(ctx context.Context, endpoint, label string, 
 		if err != nil {
 			return fmt.Errorf("failed to fetch %s: %w", label, err)
 		}
+		// sprints is a replace table, so only skip responses that mean the board has no sprints to load:
+		// a 400 saying so, or a 404 for a board deleted since it was listed. Any other 400 fails the run.
 		if startAt == 0 && slices.Contains(skipStatuses, resp.StatusCode()) {
-			if resp.StatusCode() == http.StatusBadRequest && strings.Contains(resp.String(), "does not support sprints") {
+			switch {
+			case resp.StatusCode() == http.StatusBadRequest && strings.Contains(resp.String(), "does not support sprints"):
 				config.Debug("[JIRA] skipping %s: the board does not support sprints", label)
-			} else {
+				return nil
+			case resp.StatusCode() != http.StatusBadRequest:
 				output.Warnf("Warning: skipping jira %s: status %d: %s\n", label, resp.StatusCode(), resp.String())
+				return nil
 			}
-			return nil
 		}
 		if !resp.IsSuccess() {
 			return fmt.Errorf("jira %s returned status %d: %s", label, resp.StatusCode(), resp.String())

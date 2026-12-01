@@ -45,6 +45,9 @@ const (
 	agileMaxPages = 1000
 )
 
+// Upper bound for issues search pages (10M issues); hitting it fails the run instead of truncating. A var so tests can lower it.
+var issueSearchMaxPages = 100000
+
 var supportedTables = []string{
 	"projects",
 	"issues",
@@ -738,7 +741,8 @@ func (s *JiraSource) readIssues(ctx context.Context, opts source.ReadOptions, re
 	nextPageToken := ""
 	totalProcessed := 0
 
-	for page := 0; page < maxPages; page++ {
+	complete := false
+	for page := 0; page < issueSearchMaxPages && !complete; page++ {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -769,6 +773,7 @@ func (s *JiraSource) readIssues(ctx context.Context, opts source.ReadOptions, re
 
 		rawIssues, ok := result["issues"].([]any)
 		if !ok || len(rawIssues) == 0 {
+			complete = true
 			break
 		}
 
@@ -802,15 +807,15 @@ func (s *JiraSource) readIssues(ctx context.Context, opts source.ReadOptions, re
 		}
 		totalProcessed += len(rows)
 
-		if done {
-			break
-		}
-
 		npt, _ := result["nextPageToken"].(string)
-		if npt == "" {
+		if done || npt == "" {
+			complete = true
 			break
 		}
 		nextPageToken = npt
+	}
+	if !complete {
+		return fmt.Errorf("jira issues exceeded %d pages; stopping instead of loading a partial result", issueSearchMaxPages)
 	}
 
 	config.Debug("[JIRA] finished reading issues: %d total records", totalProcessed)
