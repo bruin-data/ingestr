@@ -364,11 +364,8 @@ func (s *OracleSource) read(ctx context.Context, table string, tableSchema *sche
 	}
 
 	asOf := ""
-	if column, scn, ok := s.snapshotPartitionColumn(ctx, table, tableSchema, opts); ok {
-		config.Debug("[SOURCE] Reading %s in parallel by %s as of SCN %s", table, column, scn)
-		opts.ExtractPartitionBy = column
-		opts.ExtractPartitionAuto = true
-		asOf = scn
+	if opts.ExtractPartitioningEnabled() {
+		asOf = s.snapshotSCN(ctx, table)
 	}
 
 	read := func(ctx context.Context, readOpts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
@@ -389,26 +386,11 @@ func (s *OracleSource) read(ctx context.Context, table string, tableSchema *sche
 	return source.ReadExtractPartitions(ctx, opts, tableSchema, read, discover)
 }
 
-// snapshotPartitionColumn picks a full-table read that can be split across
-// sessions without losing read consistency: every session reads AS OF the same
-// SCN, partitioned on a single-column integer primary key. It needs the current
-// SCN (V$DATABASE or DBMS_FLASHBACK) and flashback query on the table; without
-// them the read stays one cursor.
-func (s *OracleSource) snapshotPartitionColumn(ctx context.Context, table string, tableSchema *schema.TableSchema, opts source.ReadOptions) (string, string, bool) {
-	if opts.ExtractPartitioningEnabled() || opts.IncrementalKey != "" || opts.Limit > 0 || opts.Parallelism <= 1 ||
-		len(tableSchema.PrimaryKeys) != 1 {
-		return "", "", false
-	}
-	var column string
-	for _, col := range tableSchema.Columns {
-		if col.Name == tableSchema.PrimaryKeys[0] && oracleNumericPartitionColumn(col) {
-			column = col.Name
-		}
-	}
-	if column == "" {
-		return "", "", false
-	}
-
+// snapshotSCN returns an SCN that every partition of an extract-partitioned
+// read queries AS OF, so the parallel sessions see one consistent snapshot. It
+// needs the current SCN (V$DATABASE or DBMS_FLASHBACK) and flashback query on
+// the table; without them each partition reads at its own start time.
+func (s *OracleSource) snapshotSCN(ctx context.Context, table string) string {
 	var scn string
 	for _, query := range []string{
 		"SELECT TO_CHAR(CURRENT_SCN) FROM V$DATABASE",
@@ -420,16 +402,17 @@ func (s *OracleSource) snapshotPartitionColumn(ctx context.Context, table string
 		scn = ""
 	}
 	if scn == "" {
-		config.Debug("[SOURCE] Reading %s with one cursor: the current SCN is not readable (grant SELECT on V_$DATABASE or EXECUTE on DBMS_FLASHBACK for parallel reads)", table)
-		return "", "", false
+		config.Debug("[SOURCE] Partitions of %s read independently: the current SCN is not readable (grant SELECT on V_$DATABASE or EXECUTE on DBMS_FLASHBACK for a consistent snapshot)", table)
+		return ""
 	}
 	var probe int
 	err := s.db.QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s AS OF SCN %s WHERE ROWNUM = 1", quoteTable(table), scn)).Scan(&probe)
 	if err != nil {
-		config.Debug("[SOURCE] Reading %s with one cursor: flashback query failed: %v", table, err)
-		return "", "", false
+		config.Debug("[SOURCE] Partitions of %s read independently: flashback query failed: %v", table, err)
+		return ""
 	}
-	return column, scn, true
+	config.Debug("[SOURCE] Partitions of %s read as of SCN %s", table, scn)
+	return scn
 }
 
 func oracleNumericPartitionColumn(col schema.Column) bool {
