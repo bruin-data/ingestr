@@ -66,6 +66,7 @@ Use this page to browse platforms by category. The sidebar keeps the full alphab
 - [Primer](/supported-sources/primer.md)
 - [QuickBooks](/supported-sources/quickbooks.md)
 - [RevenueCat](/supported-sources/revenuecat.md)
+- [Sage Intacct](/supported-sources/sageintacct.md)
 - [Shopify](/supported-sources/shopify.md)
 - [Solidgate](/supported-sources/solidgate.md)
 - [Stripe](/supported-sources/stripe.md)
