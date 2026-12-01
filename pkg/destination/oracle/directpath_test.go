@@ -116,10 +116,10 @@ func parseDirectPathStream(t *testing.T, stream []byte) [][][]byte {
 		row, cols := stream[4:rowLen], int(stream[3])
 		var values [][]byte
 		for range cols {
-			switch {
-			case row[0] == 0xFF:
+			switch row[0] {
+			case 0xFF:
 				values, row = append(values, nil), row[1:]
-			case row[0] == 0xFE:
+			case 0xFE:
 				n := int(binary.BigEndian.Uint16(row[1:3]))
 				values, row = append(values, row[3:3+n]), row[3+n:]
 			default:
