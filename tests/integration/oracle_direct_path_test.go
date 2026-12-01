@@ -248,3 +248,176 @@ func TestOracleDirectPathRejectsDuplicatePrimaryKeys(t *testing.T) {
 	err := dest.WriteParallel(ctx, ch, destination.WriteOptions{Table: table, Schema: oracleDirectPathSchema, StagingTable: true, Parallelism: 2})
 	require.ErrorContains(t, err, "duplicate primary key")
 }
+
+// TestOracleDirectPathManyConcurrentTables writes more staging tables at once
+// than the connection pool holds, with every input kept open until all writers
+// have taken a batch, as the multi-table router does.
+func TestOracleDirectPathManyConcurrentTables(t *testing.T) {
+	t.Parallel()
+	if oracleDest.uri == "" {
+		t.Skip("shared oracle destination container not available")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	suffix := uniqueSuffix()
+
+	dest := oracledest.NewOracleDestination()
+	require.NoError(t, dest.Connect(ctx, oracleDest.uri))
+	t.Cleanup(func() { _ = dest.Close(context.Background()) })
+	db, err := sql.Open("oracle", oracleSQLConnString(oracleDest.uri))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	const tables = 12
+	names := make([]string, tables)
+	inputs := make([]chan source.RecordBatchResult, tables)
+	for i := range names {
+		names[i] = fmt.Sprintf("DP_MANY_%d_%s", i, suffix)
+		table := names[i]
+		t.Cleanup(func() { _ = dest.Exec(context.Background(), fmt.Sprintf("DROP TABLE %s PURGE", table)) })
+		require.NoError(t, dest.PrepareTable(ctx, destination.PrepareOptions{Table: table, Schema: oracleDirectPathSchema, DropFirst: true}))
+		inputs[i] = make(chan source.RecordBatchResult)
+	}
+
+	errs := make(chan error, tables)
+	for i := range names {
+		go func() {
+			errs <- dest.WriteParallel(ctx, inputs[i], destination.WriteOptions{Table: names[i], Schema: oracleDirectPathSchema, StagingTable: true, Parallelism: 4})
+		}()
+	}
+	const batches = 12
+	for b := range batches {
+		for i := range inputs {
+			record := oracleDirectPathRecord(t, b*10, 10, func(int) string { return "x" })
+			select {
+			case inputs[i] <- source.RecordBatchResult{Batch: record}:
+			case <-ctx.Done():
+				record.Release()
+				t.Fatalf("writer for %s stopped taking batches: %v", names[i], ctx.Err())
+			}
+		}
+	}
+	for i := range inputs {
+		close(inputs[i])
+	}
+	for range names {
+		require.NoError(t, <-errs)
+	}
+	for _, table := range names {
+		var rows int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&rows))
+		require.Equal(t, batches*10, rows)
+	}
+}
+
+// TestOracleDirectPathInsertsUnencodableBatches covers a staging table whose
+// batches have no direct-path encoding, so every batch takes the INSERT path.
+func TestOracleDirectPathInsertsUnencodableBatches(t *testing.T) {
+	t.Parallel()
+	if oracleDest.uri == "" {
+		t.Skip("shared oracle destination container not available")
+	}
+	ctx := t.Context()
+	table := "DP_TIME_" + uniqueSuffix()
+
+	dest := oracledest.NewOracleDestination()
+	require.NoError(t, dest.Connect(ctx, oracleDest.uri))
+	t.Cleanup(func() { _ = dest.Close(context.Background()) })
+	db, err := sql.Open("oracle", oracleSQLConnString(oracleDest.uri))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = dest.Exec(context.Background(), fmt.Sprintf("DROP TABLE %s PURGE", table)) })
+
+	tableSchema := &schema.TableSchema{Columns: []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64},
+		{Name: "at", DataType: schema.TypeTime, Nullable: true},
+	}}
+	require.NoError(t, dest.PrepareTable(ctx, destination.PrepareOptions{Table: table, Schema: tableSchema, DropFirst: true}))
+	fields := make([]arrow.Field, len(tableSchema.Columns))
+	for i, col := range tableSchema.Columns {
+		fields[i] = arrow.Field{Name: col.Name, Type: schema.DataTypeToArrowType(col), Nullable: col.Nullable}
+	}
+	arrowSchema := arrow.NewSchema(fields, nil)
+
+	const batches, rows = 8, 25
+	ch := make(chan source.RecordBatchResult, batches)
+	for b := range batches {
+		builder := array.NewRecordBuilder(memory.NewGoAllocator(), arrowSchema)
+		for r := range rows {
+			builder.Field(0).(*array.Int64Builder).Append(int64(b*rows + r))
+			builder.Field(1).AppendNull()
+		}
+		ch <- source.RecordBatchResult{Batch: builder.NewRecordBatch()}
+		builder.Release()
+	}
+	close(ch)
+	require.NoError(t, dest.WriteParallel(ctx, ch, destination.WriteOptions{Table: table, Schema: tableSchema, StagingTable: true, Parallelism: 4}))
+
+	var count, distinct int
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*), COUNT(DISTINCT ID) FROM "+table).Scan(&count, &distinct))
+	require.Equal(t, batches*rows, count)
+	require.Equal(t, batches*rows, distinct)
+}
+
+// TestOracleInsertNaiveTimestampsIntoZonedColumns: go-ora sets each session's
+// TIME_ZONE to the client's offset at login, so naive values bound as plain
+// TIMESTAMPs would be read as client-local time by zoned columns. Not parallel:
+// it swaps time.Local while the destination connects.
+func TestOracleInsertNaiveTimestampsIntoZonedColumns(t *testing.T) {
+	if oracleDest.uri == "" {
+		t.Skip("shared oracle destination container not available")
+	}
+	ctx := t.Context()
+	table := "DP_NAIVE_TZ_" + uniqueSuffix()
+
+	newYork, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	local := time.Local
+	time.Local = newYork
+	dest := oracledest.NewOracleDestination()
+	err = dest.Connect(ctx, oracleDest.uri)
+	time.Local = local
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dest.Close(context.Background()) })
+	db, err := sql.Open("oracle", oracleSQLConnString(oracleDest.uri))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = dest.Exec(context.Background(), fmt.Sprintf("DROP TABLE %s PURGE", table)) })
+
+	require.NoError(t, dest.Exec(ctx, fmt.Sprintf(`CREATE TABLE %s (ID NUMBER(10), TS TIMESTAMP(6), TSTZ TIMESTAMP(6) WITH TIME ZONE,
+		LTZ TIMESTAMP(6) WITH LOCAL TIME ZONE, D DATE, DTZ TIMESTAMP(6) WITH TIME ZONE)`, table)))
+
+	at := time.Date(2024, 1, 2, 3, 4, 5, 6000, time.UTC)
+	day := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	naive := &arrow.TimestampType{Unit: arrow.Microsecond}
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "ID", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "TS", Type: naive},
+		{Name: "TSTZ", Type: naive},
+		{Name: "LTZ", Type: naive},
+		{Name: "D", Type: arrow.FixedWidthTypes.Date32},
+		{Name: "DTZ", Type: arrow.FixedWidthTypes.Date32},
+	}, nil)
+	builder := array.NewRecordBuilder(memory.NewGoAllocator(), arrowSchema)
+	builder.Field(0).(*array.Int64Builder).Append(1)
+	for c := 1; c <= 3; c++ {
+		builder.Field(c).(*array.TimestampBuilder).Append(arrow.Timestamp(at.UnixMicro()))
+	}
+	builder.Field(4).(*array.Date32Builder).Append(arrow.Date32FromTime(day))
+	builder.Field(5).(*array.Date32Builder).Append(arrow.Date32FromTime(day))
+	ch := make(chan source.RecordBatchResult, 1)
+	ch <- source.RecordBatchResult{Batch: builder.NewRecordBatch()}
+	builder.Release()
+	close(ch)
+	require.NoError(t, dest.WriteParallel(ctx, ch, destination.WriteOptions{Table: table, Parallelism: 1}))
+
+	var ts, tstz, ltz, d, dtz string
+	require.NoError(t, db.QueryRowContext(ctx, fmt.Sprintf(`SELECT TO_CHAR(TS, 'YYYY-MM-DD HH24:MI:SS.FF6'),
+		TO_CHAR(SYS_EXTRACT_UTC(TSTZ), 'YYYY-MM-DD HH24:MI:SS.FF6'), TO_CHAR(SYS_EXTRACT_UTC(LTZ), 'YYYY-MM-DD HH24:MI:SS.FF6'),
+		TO_CHAR(D, 'YYYY-MM-DD HH24:MI:SS'), TO_CHAR(SYS_EXTRACT_UTC(DTZ), 'YYYY-MM-DD HH24:MI:SS') FROM %s`, table)).Scan(&ts, &tstz, &ltz, &d, &dtz))
+	require.Equal(t, "2024-01-02 03:04:05.000006", ts)
+	require.Equal(t, "2024-01-02 03:04:05.000006", tstz)
+	require.Equal(t, "2024-01-02 03:04:05.000006", ltz)
+	require.Equal(t, "2024-01-02 00:00:00", d)
+	require.Equal(t, "2024-01-02 00:00:00", dtz)
+}

@@ -80,6 +80,19 @@ func (d *OracleDestination) createdByThisRun(schemaName, tableName string) bool 
 	return d.createdTables[schemaName+"."+tableName]
 }
 
+// tryAcquireDirectPathSlot caps concurrent direct-path loads: each holds a pooled
+// connection until its input ends, and multi-table writes run one per table, so
+// an uncapped number would starve the pool and stall every table.
+func (d *OracleDestination) tryAcquireDirectPathSlot(table string) bool {
+	select {
+	case d.directPathSlots <- struct{}{}:
+		return true
+	default:
+		config.Debug("[ORACLE] Direct-path load slots in use; %s uses INSERT", table)
+		return false
+	}
+}
+
 func (d *OracleDestination) databaseIsAL32UTF8(ctx context.Context) bool {
 	d.charsetOnce.Do(func() {
 		var charset string
@@ -580,7 +593,7 @@ func (d *OracleDestination) writeDirectPath(ctx context.Context, records <-chan 
 		close(encoded)
 	}()
 
-	total, loadErr := d.loadDirectPath(ctx, encoded, table, schemaName, tableName)
+	total, loadErr := d.loadDirectPath(ctx, encoded, table, workers, schemaName, tableName)
 	if loadErr != nil {
 		cancel()
 	}
@@ -613,12 +626,62 @@ func checkDirectPathIndexes(ctx context.Context, conn *sql.Conn, schemaName, tab
 	return nil
 }
 
-func (d *OracleDestination) loadDirectPath(ctx context.Context, batches <-chan directPathBatch, table, schemaName, tableName string) (int64, error) {
+func (d *OracleDestination) loadDirectPath(ctx context.Context, batches <-chan directPathBatch, table string, workers int, schemaName, tableName string) (int64, error) {
 	conn, err := d.db.Conn(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get connection for direct-path load: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
+
+	ctx, cancel := context.WithCancel(ctx)
+	// Batches without a direct-path encoding are inserted by up to workers
+	// goroutines on other pooled connections, never while a direct-path load
+	// holds the table.
+	var (
+		insertWG  sync.WaitGroup
+		insertSem = make(chan struct{}, max(workers, 1))
+		insertMu  sync.Mutex
+		insertErr error
+	)
+	defer func() {
+		cancel()
+		insertWG.Wait()
+	}()
+	waitInserts := func() error {
+		insertWG.Wait()
+		insertMu.Lock()
+		defer insertMu.Unlock()
+		return insertErr
+	}
+	insert := func(record arrow.RecordBatch, batchNum int) error {
+		select {
+		case insertSem <- struct{}{}:
+		case <-ctx.Done():
+			record.Release()
+			if err := waitInserts(); err != nil {
+				return err
+			}
+			return ctx.Err()
+		}
+		insertWG.Add(1)
+		go func() {
+			defer insertWG.Done()
+			defer func() { <-insertSem }()
+			defer record.Release()
+			start := time.Now()
+			if _, err := d.writeRecordBatch(ctx, record, table); err != nil {
+				insertMu.Lock()
+				if insertErr == nil {
+					insertErr = fmt.Errorf("failed to write batch %d: %w", batchNum, err)
+				}
+				insertMu.Unlock()
+				cancel()
+				return
+			}
+			config.Debug("[ORACLE] Batch %d: %d rows via INSERT in %v", batchNum, record.NumRows(), time.Since(start))
+		}()
+		return nil
+	}
 
 	var (
 		total    int64
@@ -653,13 +716,17 @@ func (d *OracleDestination) loadDirectPath(ctx context.Context, batches <-chan d
 			config.Debug("[ORACLE] Direct-path load committed in %v", time.Since(start))
 			return err
 		}
-		load := func(batch directPathBatch) (string, error) {
+		// load reports whether the batch's record was handed to an insert worker.
+		load := func(batch directPathBatch) (bool, error) {
 			if bulk != nil && !slices.Equal(bulkColumns, batch.columns) {
 				if err := finish(); err != nil {
-					return "", fail(fmt.Errorf("failed to finish direct-path load: %w", err))
+					return false, fail(fmt.Errorf("failed to finish direct-path load: %w", err))
 				}
 			}
 			if bulk == nil && !disabled && batch.stream != nil {
+				if err := waitInserts(); err != nil {
+					return false, fail(err)
+				}
 				bulk = goora.NewBulkCopy(oraConn, tableName)
 				bulk.SchemaName = schemaName
 				bulk.ColumnNames = batch.columns
@@ -669,24 +736,27 @@ func (d *OracleDestination) loadDirectPath(ctx context.Context, batches <-chan d
 					config.Debug("[ORACLE] Direct-path load into %s unavailable, using INSERT: %v", table, err)
 					bulk, disabled = nil, true
 				} else if n := bulkCopyColumnCount(bulk); n != len(batch.columns) {
-					return "", fail(fmt.Errorf("direct-path load into %s prepared %d columns, expected %d", table, n, len(batch.columns)))
+					return false, fail(fmt.Errorf("direct-path load into %s prepared %d columns, expected %d", table, n, len(batch.columns)))
 				}
 			}
 			if bulk == nil || batch.stream == nil {
-				if _, err := d.writeRecordBatch(ctx, batch.record, table); err != nil {
-					return "", fail(fmt.Errorf("failed to write batch %d: %w", batchNum, err))
+				if err := insert(batch.record, batchNum); err != nil {
+					return true, fail(err)
 				}
-				return "INSERT", nil
+				return true, nil
 			}
 			bulkCopyStream(bulk).Write(batch.stream)
 			if err := bulk.EndStream(); err != nil {
-				return "", fail(fmt.Errorf("failed to stream batch %d into %s: %w", batchNum, table, err))
+				return false, fail(fmt.Errorf("failed to stream batch %d into %s: %w", batchNum, table, err))
 			}
-			return "direct path", nil
+			return false, nil
 		}
 		for batch := range batches {
 			if ctx.Err() != nil {
 				batch.record.Release()
+				if err := waitInserts(); err != nil {
+					return fail(err)
+				}
 				return fail(ctx.Err())
 			}
 			batchNum++
@@ -697,17 +767,24 @@ func (d *OracleDestination) loadDirectPath(ctx context.Context, batches <-chan d
 					return fail(fmt.Errorf("failed to finish direct-path load: %w", err))
 				}
 			}
-			method, err := load(batch)
 			rows := batch.record.NumRows()
-			batch.record.Release()
+			handedOff, err := load(batch)
+			if !handedOff {
+				batch.record.Release()
+			}
 			if err != nil {
 				return err
 			}
 			total += rows
-			config.Debug("[ORACLE] Batch %d: %d rows via %s in %v (total: %d)", batchNum, rows, method, time.Since(start), total)
+			if !handedOff {
+				config.Debug("[ORACLE] Batch %d: %d rows via direct path in %v (total: %d)", batchNum, rows, time.Since(start), total)
+			}
 		}
 		if err := finish(); err != nil {
 			return fail(fmt.Errorf("failed to finish direct-path load into %s: %w", table, err))
+		}
+		if err := waitInserts(); err != nil {
+			return fail(err)
 		}
 		return nil
 	})

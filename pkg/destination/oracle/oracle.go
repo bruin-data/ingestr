@@ -39,12 +39,15 @@ type OracleDestination struct {
 	createdTables   map[string]bool
 	charsetOnce     sync.Once
 	charsetAL32UTF8 bool
+	directPathSlots chan struct{}
 }
 
 type oracleCDCInternalAliases struct {
 	activeRowNumber      string
 	equalLSNDeleteMarker string
 }
+
+const oracleMaxOpenConns = 10
 
 func NewOracleDestination() *OracleDestination {
 	return &OracleDestination{}
@@ -65,7 +68,7 @@ func (d *OracleDestination) Connect(ctx context.Context, uri string) error {
 		if err != nil {
 			return nil, err
 		}
-		db.SetMaxOpenConns(10)
+		db.SetMaxOpenConns(oracleMaxOpenConns)
 		db.SetMaxIdleConns(5)
 		db.SetConnMaxLifetime(5 * time.Minute)
 		return db, nil
@@ -78,6 +81,7 @@ func (d *OracleDestination) Connect(ctx context.Context, uri string) error {
 
 	d.db = db
 	d.uri = uri
+	d.directPathSlots = make(chan struct{}, oracleMaxOpenConns/2)
 	if err := d.db.QueryRowContext(ctx, "SELECT USER FROM DUAL").Scan(&d.currentUser); err != nil {
 		_ = db.Close()
 		return fmt.Errorf("failed to get current Oracle user: %w", err)
@@ -330,8 +334,9 @@ func (d *OracleDestination) WriteParallel(ctx context.Context, records <-chan so
 		if err != nil {
 			return err
 		}
-		if ok {
+		if ok && d.tryAcquireDirectPathSlot(opts.Table) {
 			rows, err := d.writeDirectPath(ctx, records, opts.Table, max(workers, 1), schemaName, tableName, columns)
+			<-d.directPathSlots
 			if err != nil {
 				return err
 			}
@@ -1714,11 +1719,14 @@ func oracleColumnUsesLOB(col schema.Column) bool {
 	}
 }
 
-// insertPlaceholder binds zoned timestamps as plain UTC TIMESTAMPs and attaches the zone
-// server-side: go-ora encodes time.Time as TIMESTAMP WITH TIME ZONE through a linear scan
-// of its region table per value, which dominated insert CPU.
+// insertPlaceholder binds dates and timestamps as plain UTC TIMESTAMPs and attaches the
+// zone server-side: go-ora encodes time.Time as TIMESTAMP WITH TIME ZONE through a linear
+// scan of its region table per value, which dominated insert CPU. The zone is attached
+// to naive values too, because go-ora sets the session TIME_ZONE to the client's offset
+// and zoned columns would read a plain TIMESTAMP as client-local time.
 func insertPlaceholder(dt arrow.DataType, pos int) string {
-	if ts, ok := underlyingType(dt).(*arrow.TimestampType); ok && ts.TimeZone != "" {
+	switch underlyingType(dt).(type) {
+	case *arrow.TimestampType, *arrow.Date32Type, *arrow.Date64Type:
 		return fmt.Sprintf("FROM_TZ(CAST(:%d AS TIMESTAMP(9)), 'UTC')", pos)
 	}
 	return fmt.Sprintf(":%d", pos)

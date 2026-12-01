@@ -59,6 +59,7 @@ func (p *rowPipe) scan(ctx context.Context, rows *sql.Rows) {
 			chunk = rowChunk{}
 			return true
 		case <-ctx.Done():
+			p.err = ctx.Err()
 			return false
 		}
 	}
