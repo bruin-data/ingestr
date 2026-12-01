@@ -3,6 +3,8 @@ package outreach
 import (
 	"bytes"
 	"context"
+	"crypto/rsa"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -18,12 +20,14 @@ import (
 	httpclient "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
+	"github.com/golang-jwt/jwt/v5"
 	"resty.dev/v3"
 )
 
 const (
 	defaultBaseURL     = "https://api.outreach.io/api/v2"
 	defaultTokenURL    = "https://api.outreach.io/oauth/token"
+	defaultS2SURL      = "https://api.outreach.io/api/app/installs/%s/actions/accessToken"
 	jsonAPIContentType = "application/vnd.api+json"
 
 	// Outreach allows 10,000 requests per hour per user; 80% of that is 8,000/3,600 ≈ 2.22 req/s.
@@ -41,6 +45,7 @@ const (
 	retryAfterHeader     = "X-Ingestr-Retry-After"
 
 	defaultTokenTTL  = 2 * time.Hour
+	s2sTokenTTL      = time.Hour
 	tokenRefreshSkew = 5 * time.Minute
 
 	incrementalKey = "updatedAt"
@@ -59,6 +64,13 @@ var tableEndpoints = map[string]string{
 	"stages":             "/stages",
 	"tasks":              "/tasks",
 	"users":              "/users",
+}
+
+// S2S tokens don't cover these endpoints: they're missing from the S2S scopes and the spec allows only OAuth.
+var oauthOnlyTables = map[string]bool{
+	"opportunity_stages": true,
+	"sequence_steps":     true,
+	"stages":             true,
 }
 
 var supportedTables = []string{
@@ -108,6 +120,8 @@ func (s *OutreachSource) Connect(ctx context.Context, uri string) error {
 		clientSecret: creds.clientSecret,
 		refreshToken: creds.refreshToken,
 		accessToken:  creds.accessToken,
+		s2sAppID:     creds.s2sAppID,
+		privateKey:   creds.privateKey,
 	}
 	if _, err := s.tokens.get(ctx); err != nil {
 		return fmt.Errorf("failed to obtain outreach access token: %w", err)
@@ -154,6 +168,8 @@ type outreachCredentials struct {
 	clientID     string
 	clientSecret string
 	refreshToken string
+	s2sAppID     string
+	privateKey   *rsa.PrivateKey
 	baseURL      string
 	tokenURL     string
 }
@@ -182,8 +198,25 @@ func parseURI(uri string) (*outreachCredentials, error) {
 	if hasRefresh && (creds.clientID == "" || creds.clientSecret == "" || creds.refreshToken == "") {
 		return nil, fmt.Errorf("outreach requires client_id, client_secret and refresh_token together")
 	}
-	if creds.accessToken == "" && !hasRefresh {
-		return nil, fmt.Errorf("outreach requires either access_token, or client_id + client_secret + refresh_token")
+
+	installID, privateKey := values.Get("install_id"), values.Get("private_key")
+	creds.s2sAppID = values.Get("s2s_app_id")
+	hasS2S := creds.s2sAppID != "" || installID != "" || privateKey != ""
+	if hasS2S && (creds.s2sAppID == "" || installID == "" || privateKey == "") {
+		return nil, fmt.Errorf("outreach requires s2s_app_id, install_id and private_key together")
+	}
+	if hasS2S && (hasRefresh || creds.accessToken != "") {
+		return nil, fmt.Errorf("outreach accepts either S2S credentials (s2s_app_id, install_id, private_key) or OAuth credentials, not both")
+	}
+	if creds.accessToken == "" && !hasRefresh && !hasS2S {
+		return nil, fmt.Errorf("outreach requires access_token, client_id + client_secret + refresh_token, or s2s_app_id + install_id + private_key")
+	}
+	if hasS2S {
+		key, err := parsePrivateKey(privateKey)
+		if err != nil {
+			return nil, err
+		}
+		creds.privateKey = key
 	}
 
 	if creds.baseURL == "" {
@@ -191,6 +224,9 @@ func parseURI(uri string) (*outreachCredentials, error) {
 	}
 	if creds.tokenURL == "" {
 		creds.tokenURL = defaultTokenURL
+		if hasS2S {
+			creds.tokenURL = fmt.Sprintf(defaultS2SURL, url.PathEscape(installID))
+		}
 	}
 	if err := validateHTTPURL("base_url", creds.baseURL); err != nil {
 		return nil, err
@@ -203,6 +239,20 @@ func parseURI(uri string) (*outreachCredentials, error) {
 	return creds, nil
 }
 
+// parsePrivateKey reads a base64-encoded PEM RSA key. An unescaped "+" in the URI query decodes
+// to a space, so spaces are turned back into "+".
+func parsePrivateKey(b64 string) (*rsa.PrivateKey, error) {
+	pem, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(strings.TrimSpace(b64), " ", "+"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid outreach private_key: must be a base64-encoded PEM: %w", err)
+	}
+	key, err := jwt.ParseRSAPrivateKeyFromPEM(pem)
+	if err != nil {
+		return nil, fmt.Errorf("invalid outreach private_key: %w", err)
+	}
+	return key, nil
+}
+
 func validateHTTPURL(param, raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -212,7 +262,8 @@ func validateHTTPURL(param, raw string) error {
 }
 
 // tokenSource hands out the current access token, refreshing it shortly before it expires or
-// after the API rejects it. A token passed as access_token has no known expiry.
+// after the API rejects it. A token passed as access_token has no known expiry. With S2S
+// credentials it mints a new token from the private key instead of refreshing one.
 type tokenSource struct {
 	mu           sync.Mutex
 	client       *httpclient.Client
@@ -222,10 +273,16 @@ type tokenSource struct {
 	refreshToken string
 	accessToken  string
 	expiry       time.Time
+	s2sAppID     string
+	privateKey   *rsa.PrivateKey
 }
 
 func (t *tokenSource) canRefresh() bool {
-	return t.refreshToken != ""
+	return t.refreshToken != "" || t.privateKey != nil
+}
+
+func (t *tokenSource) isS2S() bool {
+	return t.privateKey != nil
 }
 
 func (t *tokenSource) get(ctx context.Context) (string, error) {
@@ -257,6 +314,60 @@ func (t *tokenSource) invalidate(stale string) bool {
 }
 
 func (t *tokenSource) refreshLocked(ctx context.Context) (string, error) {
+	request := t.requestOAuthToken
+	if t.isS2S() {
+		request = t.requestS2SToken
+	}
+	token, ttl, err := request(ctx)
+	if err != nil {
+		return "", err
+	}
+	t.accessToken = token
+	t.expiry = time.Now().Add(ttl)
+	config.Debug("[OUTREACH] Refreshed access token, expires in %s", ttl)
+	return token, nil
+}
+
+// requestS2SToken signs an app token with the private key and exchanges it for an S2S token,
+// which Outreach issues for one hour with no refresh token.
+func (t *tokenSource) requestS2SToken(ctx context.Context) (string, time.Duration, error) {
+	now := time.Now()
+	appToken, err := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.RegisteredClaims{
+		Issuer:    t.s2sAppID,
+		IssuedAt:  jwt.NewNumericDate(now),
+		ExpiresAt: jwt.NewNumericDate(now.Add(time.Hour)),
+	}).SignedString(t.privateKey)
+	if err != nil {
+		return "", 0, fmt.Errorf("failed to sign outreach S2S app token: %w", err)
+	}
+
+	resp, err := t.client.R(ctx).
+		SetHeader("Authorization", "Bearer "+appToken).
+		Post(t.tokenURL)
+	if err != nil {
+		return "", 0, fmt.Errorf("failed to request outreach S2S token: %w", err)
+	}
+	if !resp.IsSuccess() {
+		return "", 0, fmt.Errorf("outreach S2S token endpoint returned status %d: %s", resp.StatusCode(), resp.String())
+	}
+
+	var body struct {
+		Data struct {
+			Meta struct {
+				AccessToken string `json:"accessToken"`
+			} `json:"meta"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(resp.Body(), &body); err != nil {
+		return "", 0, fmt.Errorf("failed to parse outreach S2S token response: %w", err)
+	}
+	if body.Data.Meta.AccessToken == "" {
+		return "", 0, fmt.Errorf("data.meta.accessToken missing in outreach S2S token response")
+	}
+	return body.Data.Meta.AccessToken, s2sTokenTTL, nil
+}
+
+func (t *tokenSource) requestOAuthToken(ctx context.Context) (string, time.Duration, error) {
 	resp, err := t.client.R(ctx).
 		SetFormData(map[string]string{
 			"client_id":     t.clientID,
@@ -266,10 +377,10 @@ func (t *tokenSource) refreshLocked(ctx context.Context) (string, error) {
 		}).
 		Post(t.tokenURL)
 	if err != nil {
-		return "", fmt.Errorf("failed to request outreach access token: %w", err)
+		return "", 0, fmt.Errorf("failed to request outreach access token: %w", err)
 	}
 	if !resp.IsSuccess() {
-		return "", fmt.Errorf("outreach token endpoint returned status %d: %s", resp.StatusCode(), resp.String())
+		return "", 0, fmt.Errorf("outreach token endpoint returned status %d: %s", resp.StatusCode(), resp.String())
 	}
 
 	var body struct {
@@ -278,24 +389,21 @@ func (t *tokenSource) refreshLocked(ctx context.Context) (string, error) {
 		ExpiresIn    int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(resp.Body(), &body); err != nil {
-		return "", fmt.Errorf("failed to parse outreach token response: %w", err)
+		return "", 0, fmt.Errorf("failed to parse outreach token response: %w", err)
 	}
 	if body.AccessToken == "" {
-		return "", fmt.Errorf("access_token missing in outreach token response")
+		return "", 0, fmt.Errorf("access_token missing in outreach token response")
 	}
 
 	ttl := time.Duration(body.ExpiresIn) * time.Second
 	if ttl <= 0 {
 		ttl = defaultTokenTTL
 	}
-	t.accessToken = body.AccessToken
-	t.expiry = time.Now().Add(ttl)
 	// The token response carries a refresh_token too; keep the newest in case Outreach rotates it.
 	if body.RefreshToken != "" {
 		t.refreshToken = body.RefreshToken
 	}
-	config.Debug("[OUTREACH] Refreshed access token, expires in %s", ttl)
-	return t.accessToken, nil
+	return body.AccessToken, ttl, nil
 }
 
 // moveRetryAfter hides Retry-After from resty, which would otherwise wait it out unclamped and
@@ -374,6 +482,9 @@ func (s *OutreachSource) GetTable(ctx context.Context, req source.TableRequest) 
 	tableName := req.Name
 	if !isValidTable(tableName) {
 		return nil, fmt.Errorf("unsupported table: %s (supported: %s)", tableName, strings.Join(supportedTables, ", "))
+	}
+	if oauthOnlyTables[tableName] && s.tokens != nil && s.tokens.isS2S() {
+		return nil, fmt.Errorf("outreach table %s is not available with S2S credentials; use OAuth credentials (client_id, client_secret, refresh_token) or access_token", tableName)
 	}
 
 	return &source.DynamicSourceTable{

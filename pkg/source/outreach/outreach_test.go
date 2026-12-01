@@ -2,7 +2,12 @@ package outreach
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +21,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/source"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -43,7 +49,7 @@ func TestParseURI(t *testing.T) {
 			want: &outreachCredentials{clientID: "cid", clientSecret: "sec", refreshToken: "r+t", baseURL: "http://127.0.0.1:8089/api/v2", tokenURL: "http://127.0.0.1:8089/oauth/token"},
 		},
 		{name: "wrong scheme", uri: "outreachio://?access_token=at", wantError: "invalid outreach URI: must start with outreach://"},
-		{name: "no credentials", uri: "outreach://", wantError: "outreach requires either access_token, or client_id + client_secret + refresh_token"},
+		{name: "no credentials", uri: "outreach://", wantError: "outreach requires access_token, client_id + client_secret + refresh_token, or s2s_app_id + install_id + private_key"},
 		{name: "missing client_secret", uri: "outreach://?client_id=cid&refresh_token=rt", wantError: "outreach requires client_id, client_secret and refresh_token together"},
 		{name: "missing refresh_token", uri: "outreach://?client_id=cid&client_secret=sec&access_token=at", wantError: "outreach requires client_id, client_secret and refresh_token together"},
 		{name: "relative base_url", uri: "outreach://?access_token=at&base_url=/api/v2", wantError: `invalid outreach base_url "/api/v2": must be an absolute http(s) URL`},
@@ -641,4 +647,79 @@ func TestReadBoundsBatchesByBytes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []float64{1, 2, 3, 4, 5}, ids(rows))
 	assert.Equal(t, 5, batches)
+}
+
+func testS2SKey(t *testing.T) (*rsa.PrivateKey, string) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	return key, base64.StdEncoding.EncodeToString(pemBytes)
+}
+
+func TestParseURIS2S(t *testing.T) {
+	key, keyB64 := testS2SKey(t)
+
+	creds, err := parseURI("outreach://?s2s_app_id=app-guid&install_id=inst/1&private_key=" + url.QueryEscape(keyB64))
+	require.NoError(t, err)
+	assert.Equal(t, "app-guid", creds.s2sAppID)
+	assert.True(t, key.Equal(creds.privateKey))
+	assert.Equal(t, "https://api.outreach.io/api/app/installs/inst%2F1/actions/accessToken", creds.tokenURL)
+	assert.Equal(t, defaultBaseURL, creds.baseURL)
+
+	unescaped, err := parseURI("outreach://?s2s_app_id=a&install_id=i&private_key=" + keyB64)
+	require.NoError(t, err, "a raw base64 key whose + decoded to spaces still parses")
+	assert.True(t, key.Equal(unescaped.privateKey))
+
+	for _, tt := range []struct{ uri, wantError string }{
+		{"outreach://?s2s_app_id=a&install_id=i", "outreach requires s2s_app_id, install_id and private_key together"},
+		{"outreach://?install_id=i&private_key=" + url.QueryEscape(keyB64), "outreach requires s2s_app_id, install_id and private_key together"},
+		{"outreach://?s2s_app_id=a&install_id=i&private_key=" + url.QueryEscape(keyB64) + "&access_token=at", "outreach accepts either S2S credentials (s2s_app_id, install_id, private_key) or OAuth credentials, not both"},
+		{"outreach://?s2s_app_id=a&install_id=i&private_key=" + url.QueryEscape(keyB64) + "&client_id=c&client_secret=s&refresh_token=r", "outreach accepts either S2S credentials (s2s_app_id, install_id, private_key) or OAuth credentials, not both"},
+		{"outreach://?s2s_app_id=a&install_id=i&private_key=" + base64.StdEncoding.EncodeToString([]byte("not a pem")), "invalid outreach private_key: invalid key: Key must be a PEM encoded PKCS1 or PKCS8 key"},
+	} {
+		_, err := parseURI(tt.uri)
+		require.EqualError(t, err, tt.wantError, tt.uri)
+	}
+}
+
+func TestS2SMintsTokenFromPrivateKey(t *testing.T) {
+	key, keyB64 := testS2SKey(t)
+	var mints int
+	var apiAuth []string
+	f := newFakeOutreach(t, nil)
+	f.api = func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/app/installs/inst-1/actions/accessToken" {
+			assert.Equal(t, http.MethodPost, r.Method)
+			claims := jwt.RegisteredClaims{}
+			_, err := jwt.ParseWithClaims(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), &claims,
+				func(*jwt.Token) (any, error) { return &key.PublicKey, nil }, jwt.WithValidMethods([]string{"RS256"}))
+			require.NoError(t, err)
+			assert.Equal(t, "app-guid", claims.Issuer)
+			assert.InDelta(t, time.Hour.Seconds(), claims.ExpiresAt.Sub(claims.IssuedAt.Time).Seconds(), 1)
+			mints++
+			writeJSONAPI(w, http.StatusOK, fmt.Sprintf(`{"data":{"type":"install","meta":{"accessToken":"s2s-%d"}}}`, mints))
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		apiAuth = append(apiAuth, auth)
+		if auth == "Bearer s2s-1" {
+			writeJSONAPI(w, http.StatusUnauthorized, `{"errors":[{"id":"unauthorized"}]}`)
+			return
+		}
+		writeJSONAPI(w, http.StatusOK, `{"data":[`+resourceJSON("prospect", 1, "2025-01-01T00:00:00.000Z")+`]}`)
+	}
+	s := connect(t, "outreach://?s2s_app_id=app-guid&install_id=inst-1&private_key="+url.QueryEscape(keyB64)+
+		"&base_url="+url.QueryEscape(f.srv.URL+"/api/v2")+"&token_url="+url.QueryEscape(f.srv.URL+"/api/app/installs/inst-1/actions/accessToken"))
+
+	rows, _, err := readTable(t, s, "prospects", source.ReadOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []float64{1}, ids(rows))
+	assert.Equal(t, []string{"Bearer s2s-1", "Bearer s2s-2"}, apiAuth, "a rejected S2S token is minted again")
+	assert.Empty(t, f.tokenCalls(), "S2S never calls the OAuth token endpoint")
+
+	for table := range oauthOnlyTables {
+		_, err := s.GetTable(context.Background(), source.TableRequest{Name: table})
+		require.ErrorContains(t, err, "outreach table "+table+" is not available with S2S credentials", table)
+	}
 }

@@ -6,21 +6,36 @@ ingestr supports Outreach as a source.
 ## URI format
 
 ```plaintext
-# Recommended: OAuth refresh-token credentials
+# S2S (server-to-server) credentials, best for scheduled loads
+outreach://?s2s_app_id=<s2s_guid>&install_id=<install_id>&private_key=<base64_pem>
+
+# OAuth refresh-token credentials
 outreach://?client_id=<client_id>&client_secret=<client_secret>&refresh_token=<refresh_token>
 
-# Alternative: a pre-obtained access token (expires after ~2 hours)
+# A pre-obtained access token (expires after ~2 hours)
 outreach://?access_token=<access_token>
 ```
 
 URI parameters:
 
-- `client_id`, `client_secret`, `refresh_token`: the credentials of your Outreach OAuth application and a refresh token issued to it. ingestr exchanges them for an access token when it connects and refreshes the token again before it expires, so long loads keep working. Provide all three together.
+- `s2s_app_id`, `install_id`, `private_key`: [S2S](https://developers.outreach.io/api/s2s-access) credentials. `s2s_app_id` is your app's S2S GUID, `install_id` identifies the app's installation in your organization, and `private_key` is the base64-encoded PEM of the RSA key whose public half you uploaded to the app. ingestr signs a new one-hour token with the key whenever it needs one, so nothing expires. Provide all three together. S2S can't read `stages`, `sequence_steps`, or `opportunity_stages`; use OAuth credentials for those.
+- `client_id`, `client_secret`, `refresh_token`: the credentials of your Outreach OAuth application and a refresh token issued to it. ingestr exchanges them for an access token when it connects and refreshes the token again before it expires, so long loads keep working. Provide all three together. Outreach refresh tokens [last 14 days](https://developers.outreach.io/api/getting-started) and are replaced on every refresh, and ingestr can't save the new one, so a refresh token works for a limited time only. Prefer S2S for scheduled loads.
 - `access_token`: a ready OAuth access token. Outreach access tokens expire after about two hours, so prefer the refresh-token credentials.
 - `base_url` (optional): the API base URL. Defaults to `https://api.outreach.io/api/v2`.
 - `token_url` (optional): the OAuth token URL. Defaults to `https://api.outreach.io/oauth/token`.
 
-You must provide either `access_token`, or `client_id` + `client_secret` + `refresh_token`.
+Provide one of: `s2s_app_id` + `install_id` + `private_key`, `client_id` + `client_secret` + `refresh_token`, or `access_token`.
+
+### Getting S2S credentials
+
+1. In the [Outreach Developer Portal](https://developers.outreach.io/), add the "API Access (S2S)" feature to your app and select the read scope of each resource you want to load (for example `prospects.read`). Note the app's S2S GUID.
+2. Generate an RSA key pair and upload the public key to the app:
+   ```sh
+   openssl genrsa -out outreach.pem 2048
+   openssl rsa -in outreach.pem -pubout -out outreach.pub
+   ```
+3. Have an Outreach org admin install the app. Outreach passes the installation ID to the app's setup URL or lifecycle webhook; see [Obtaining installation ID](https://developers.outreach.io/api/s2s-access).
+4. Use `base64 -w0 outreach.pem` as `private_key`, URL-encoded, in the ingestr URI.
 
 ### Getting OAuth credentials
 
