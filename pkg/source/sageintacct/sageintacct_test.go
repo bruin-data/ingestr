@@ -667,8 +667,9 @@ func TestReadAccountActivity(t *testing.T) {
 	}
 	s := connect(t, f.clientCredentialsURI(""))
 
-	start := time.Date(2025, 1, 15, 10, 0, 0, 0, time.UTC)
-	end := time.Date(2025, 2, 1, 0, 0, 0, 0, time.UTC)
+	// In UTC these are January 14 and February 1; delete+insert deletes January 15 to 31.
+	start := time.Date(2025, 1, 15, 1, 0, 0, 0, time.FixedZone("+03", 3*3600))
+	end := time.Date(2025, 1, 31, 22, 0, 0, 0, time.FixedZone("-05", -5*3600))
 	rows, _, err := readTable(t, s, "gl_account_activity?dimensions=location,project", source.ReadOptions{IntervalStart: &start, IntervalEnd: &end})
 	require.NoError(t, err)
 	require.Len(t, rows, 2)
@@ -687,8 +688,8 @@ func TestReadAccountActivity(t *testing.T) {
 	assert.Equal(t, []map[string]map[string]any{
 		{"$in": {"state": []any{"posted", "reversalPending", "reversed", "reversal"}}},
 		{"$gte": {"entryDate": "2025-01-15"}},
-		{"$lte": {"entryDate": "2025-02-01"}},
-	}, q.Filters, "whole days, both ends inclusive, as delete+insert deletes them")
+		{"$lte": {"entryDate": "2025-01-31"}},
+	}, q.Filters, "whole days in the bounds' own zone, both ends inclusive, as delete+insert deletes them")
 	assert.Equal(t, map[string]string{"entryDate": "asc"}, q.OrderBy[0])
 	assert.Len(t, q.OrderBy, 7)
 }

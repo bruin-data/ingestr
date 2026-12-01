@@ -614,11 +614,12 @@ func (s *SageIntacctSource) readAccountActivity(ctx context.Context, dims []stri
 		Filters: []map[string]map[string]any{{"$in": {"state": postedLineStates}}},
 		OrderBy: orderBy,
 	}
+	// Dates are taken in the bounds' own zone, as delete+insert does when it deletes the days.
 	if opts.IntervalStart != nil {
-		q.Filters = append(q.Filters, map[string]map[string]any{"$gte": {"entryDate": opts.IntervalStart.UTC().Format(time.DateOnly)}})
+		q.Filters = append(q.Filters, map[string]map[string]any{"$gte": {"entryDate": opts.IntervalStart.Format(time.DateOnly)}})
 	}
 	if opts.IntervalEnd != nil {
-		q.Filters = append(q.Filters, map[string]map[string]any{"$lte": {"entryDate": opts.IntervalEnd.UTC().Format(time.DateOnly)}})
+		q.Filters = append(q.Filters, map[string]map[string]any{"$lte": {"entryDate": opts.IntervalEnd.Format(time.DateOnly)}})
 	}
 
 	return s.paginateAndSend(ctx, activityTable, q, func(item map[string]any) map[string]any {
