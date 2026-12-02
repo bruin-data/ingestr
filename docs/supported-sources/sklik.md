@@ -80,7 +80,11 @@ Sklik rate-limits per account per minute, and when you exceed the limit **the re
 {"status":200,"statusMessage":"OK","report":[]}
 ```
 
-There is no `429` or error message, so throttling and a genuinely empty report are indistinguishable. When `createReport` returns a positive `totalCount` but `readReport` has no rows, ingestr retries with linear backoff for about seven minutes before returning an error.
+There is no `429` or error message, so throttling and a genuinely empty report are indistinguishable. When `createReport` returns a positive `totalCount` but no page of `readReport` has rows, ingestr re-reads the whole report with linear backoff for about seven minutes before returning an error.
+
+### Reports are paged over entities, not rows
+
+`readReport`'s `offset` and `limit` page over the report's entities (keywords for `search_queries`, campaigns for `campaign_stats_daily`), and `totalCount` from `createReport` is that entity count, not the number of rows in the window. A page whose entities had no traffic comes back empty while later pages carry data, and one page can return more rows than `limit`. ingestr therefore reads every page up to `totalCount` and never stops on an empty or short page. Measured on one account: 697 keywords, pages of 50 returned `[0 7 4 65 124 128 0 ...]` rows, 328 in total.
 
 ### Search-term reports must be scoped to campaigns
 
