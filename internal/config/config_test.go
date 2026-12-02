@@ -932,30 +932,3 @@ func TestChangeTrackingStreamingRefreshRequiresMerge(t *testing.T) {
 		t.Fatalf("batch refresh should still allow replace: %v", err)
 	}
 }
-
-func TestEffectivePageSize(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.DestURI = "oracle://u:p@h:1521/svc"
-	if got := cfg.EffectivePageSize(); got != defaultOraclePageSize {
-		t.Fatalf("oracle default page size = %d", got)
-	}
-	cfg.DestURI = "exadata://u:p@h:1521/svc"
-	if got := cfg.EffectivePageSize(); got != defaultOraclePageSize {
-		t.Fatalf("exadata default page size = %d", got)
-	}
-	cfg.PageSize = 1234
-	if got := cfg.EffectivePageSize(); got != 1234 {
-		t.Fatalf("explicit page size = %d", got)
-	}
-	cfg.PageSize = DefaultPageSize
-	cfg.PageSizeExplicit = true
-	if got := cfg.EffectivePageSize(); got != DefaultPageSize {
-		t.Fatalf("explicit default page size = %d", got)
-	}
-	cfg.PageSizeExplicit = false
-	cfg.PageSize = DefaultPageSize
-	cfg.DestURI = "postgres://h/db"
-	if got := cfg.EffectivePageSize(); got != DefaultPageSize {
-		t.Fatalf("postgres page size = %d", got)
-	}
-}

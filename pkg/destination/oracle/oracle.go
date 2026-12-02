@@ -105,6 +105,11 @@ func (d *OracleDestination) queryIdentifierLimit(ctx context.Context) int {
 
 func (d *OracleDestination) IdentifierLimit() int { return d.identifierLimit }
 
+// DefaultPageSize keeps direct-path loads, which stream through one session,
+// fed in small steps: the load starts sooner and no backlog of large batches
+// queues behind it.
+func (d *OracleDestination) DefaultPageSize() int { return 5000 }
+
 func buildConnStrings(uri string) ([]string, error) {
 	normalized := uri
 	if scheme, rest, ok := strings.Cut(uri, "://"); ok {

@@ -94,7 +94,6 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 	}
 	ctx = annotation.WithPayload(ctx, annotations)
 	cleanupBaseCtx := context.WithoutCancel(ctx)
-	p.config.PageSize = p.config.EffectivePageSize()
 
 	if err := validateManagedChangeConfig(p.config); err != nil {
 		return err
@@ -168,6 +167,10 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 		return fmt.Errorf("failed to get destination: %w", err)
 	}
 	p.dest = dest
+	if provider, ok := dest.(destination.PageSizeProvider); ok &&
+		!p.config.PageSizeExplicit && p.config.PageSize == config.DefaultPageSize {
+		p.config.PageSize = provider.DefaultPageSize()
+	}
 
 	if err := dest.Connect(ctx, p.config.DestURI); err != nil {
 		return fmt.Errorf("failed to connect to destination: %w", err)
