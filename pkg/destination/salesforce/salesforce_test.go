@@ -1497,9 +1497,9 @@ func newBulkDest(t *testing.T, cap *capture, fb *fakeBulk, extra handlerFunc) *S
 func TestLoadMethodIsADestTableParam(t *testing.T) {
 	d := NewSalesforceDestination()
 	for table, want := range map[string]string{
-		"Contact":                                     loadMethodBulk,
-		"Contact?load_method=bulk":                    loadMethodBulk,
-		"Contact?load_method=rest":                    loadMethodREST,
+		"Contact":                  loadMethodBulk,
+		"Contact?load_method=bulk": loadMethodBulk,
+		"Contact?load_method=rest": loadMethodREST,
 		"Contact?external_id=Ext__c&load_method=rest": loadMethodREST,
 	} {
 		sh, err := d.shaperFor(table, "update", nil, "", false)

@@ -392,6 +392,7 @@ func GetConnectors() []ConnectorType {
 		genericURIConnector("notion", "Notion", []string{"notion"}, true, false),
 		genericURIConnector("odoo", "Odoo", []string{"odoo"}, true, false),
 		genericURIConnector("okta", "Okta", []string{"okta"}, true, false),
+		genericURIConnector("omnigraph", "Omnigraph", []string{"omnigraph"}, true, true),
 		genericURIConnector("onelake", "OneLake", []string{"onelake"}, false, true),
 		genericURIConnector("openai", "OpenAI", []string{"openai"}, true, false),
 		genericURIConnector("oracle", "Oracle", []string{"oracle", "oracle+cx_oracle"}, true, true),
