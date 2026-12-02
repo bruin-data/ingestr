@@ -272,26 +272,22 @@ func TestLostAppendResponseIsReconciledNotDuplicated(t *testing.T) {
 
 func TestLostResponseThenLateLandingIsDetectedByKeyConflict(t *testing.T) {
 	f := newFake()
-	d := setup(t, f, "")
-	srv := f
-	_ = srv
-	// first response lost and its commit invisible to the history check
 	f.dropResponse[0] = true
-	orig := f.handler(t)
-	hide := true
-	srvr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if hide && strings.HasSuffix(r.URL.Path, "/commits") {
+	inner := f.handler(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/commits") {
 			_, _ = w.Write([]byte(`{"commits":[{"graph_commit_id":"c0"}]}`))
 			return
 		}
-		orig.ServeHTTP(w, r)
+		inner.ServeHTTP(w, r)
 	}))
-	defer srvr.Close()
-	d = New()
-	require.NoError(t, d.Connect(context.Background(), "omnigraph://"+strings.TrimPrefix(srvr.URL, "http://")+"/g?secure=false&token=tok"))
-	hide = true
+	defer srv.Close()
+	d := New()
+	require.NoError(t, d.Connect(context.Background(), "omnigraph://"+strings.TrimPrefix(srv.URL, "http://")+"/g?secure=false&token=tok"))
+
 	err := write(d, "append", feed(contactBatch(0, 4)))
-	require.ErrorContains(t, err, "key_conflict")
+	require.ErrorContains(t, err, "key_conflict", "the history hides the first copy, so the second append meets key_conflict and the run stops instead of guessing")
+	require.Len(t, f.loads, 2)
 }
 
 func TestUnkeyedAppendIsNeverRetried(t *testing.T) {

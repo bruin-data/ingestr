@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/bruin-data/ingestr/internal/config"
@@ -418,6 +419,7 @@ func (w *writer) openStage(ctx context.Context) error {
 func (w *writer) publishStage(ctx context.Context) error {
 	c := w.d.client
 	var err error
+	mergeStart := time.Now()
 	for i := 0; i < maxReplays; i++ {
 		err = c.MergeBranch(ctx, w.branch, w.d.cfg.Branch)
 		if err == nil || !og.IsOutcomeUnknown(err) {
@@ -427,6 +429,7 @@ func (w *writer) publishStage(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to merge staging branch %s into %s: %w", w.branch, w.d.cfg.Branch, err)
 	}
+	config.Debug("[OMNIGRAPH DEST] merged staging branch %s into %s in %v", w.branch, w.d.cfg.Branch, time.Since(mergeStart))
 	stage := w.branch
 	w.staged = false
 	if err := c.DeleteBranch(ctx, stage); err != nil {
@@ -531,8 +534,8 @@ func (c *chunk) add(line []byte, key, mode string) error {
 			c.byKey = map[string]int{}
 		}
 		if i, dup := c.byKey[key]; dup {
-			if mode != "merge" {
-				return fmt.Errorf("duplicate key %s in the source; %s requires unique keys (use merge to keep the last row)", key, mode)
+			if mode == "append" {
+				return fmt.Errorf("duplicate key %s in the source; append requires unique keys (use merge to keep the last row)", key)
 			}
 			c.bytes += len(line) - len(c.lines[i])
 			c.lines[i] = line
@@ -553,6 +556,7 @@ func (w *writer) flush(ctx context.Context) error {
 	body := append(bytes.Join(w.chunk.lines, []byte("\n")), '\n')
 	n := len(w.chunk.lines)
 	mode := w.mode
+	commitStart := time.Now()
 	res, err := w.load(ctx, mode, body)
 	if err != nil {
 		return fmt.Errorf("commit %d (%d %s rows, mode %s) failed: %w", w.commits+1, n, w.p.typ.Name, mode, err)
@@ -562,6 +566,7 @@ func (w *writer) flush(ctx context.Context) error {
 	}
 	w.commits++
 	w.rows += int64(n)
+	config.Debug("[OMNIGRAPH DEST] commit %d: %d %s rows, mode %s, %v", w.commits, n, w.p.typ.Name, mode, time.Since(commitStart))
 	w.chunk.reset()
 	w.mode = w.followMode()
 	return nil

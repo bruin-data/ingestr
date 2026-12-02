@@ -171,6 +171,7 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
                   { text: "CDC to DuckDB Tutorial", link: "/tutorials/cdc-mysql-duckdb.md" },
                 ],
               },
+              { text: "Omnigraph", link: "/supported-sources/omnigraph.md" },
               { text: "Oracle", link: "/supported-sources/oracle.md" },
               { text: "PlanetScale", link: "/supported-sources/planetscale.md" },
               {

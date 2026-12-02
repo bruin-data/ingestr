@@ -413,7 +413,7 @@ func annotation(st string) (string, []string) {
 
 func annotationPrefix(s string) (name string, args []string, rest string) {
 	i := 1
-	for i < len(s) && (isIdent(s[i])) {
+	for i < len(s) && isIdent(s[i]) {
 		i++
 	}
 	name = s[1:i]

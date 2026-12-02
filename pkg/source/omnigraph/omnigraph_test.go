@@ -54,7 +54,7 @@ func TestSchemaAndFullExport(t *testing.T) {
 	s := connect(t, func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/graphs/g/export", r.URL.Path)
 		for i := 0; i < 5; i++ {
-			fmt.Fprintf(w, `{"type":"Contact","id":"c%d","data":{"contact_id":"c%d","tags":["a"],"v":[0.5,1],"updated_at":"2026-01-01T00:00:0%d.000Z"}}`+"\n", i, i, i)
+			_, _ = fmt.Fprintf(w, `{"type":"Contact","id":"c%d","data":{"contact_id":"c%d","tags":["a"],"v":[0.5,1],"updated_at":"2026-01-01T00:00:0%d.000Z"}}`+"\n", i, i, i)
 		}
 	}, "")
 	tbl, err := s.GetTable(context.Background(), source.TableRequest{Name: "Contact"})
@@ -73,7 +73,7 @@ func TestSchemaAndFullExport(t *testing.T) {
 
 func TestEdgeTableHasEndpointColumns(t *testing.T) {
 	s := connect(t, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, `{"edge":"WorksAt","id":"[\"a\",\"b\"]","from":"a","to":"b","data":{"role":"x"}}`)
+		_, _ = fmt.Fprintln(w, `{"edge":"WorksAt","id":"[\"a\",\"b\"]","from":"a","to":"b","data":{"role":"x"}}`)
 	}, "")
 	tbl, err := s.GetTable(context.Background(), source.TableRequest{Name: "WorksAt"})
 	require.NoError(t, err)
@@ -109,7 +109,7 @@ func TestKeysetPagingPinsOneCommitAndResumesAfterTheLastRow(t *testing.T) {
 			id := fmt.Sprintf("c%d%d", page, i)
 			rows = append(rows, fmt.Sprintf(`{"n.contact_id":%q,"n.updated_at":"2026-01-01T00:00:0%d","__ingestr_id":%q}`, id, page, id))
 		}
-		fmt.Fprintf(w, `{"columns":[],"rows":[%s],"graph_commit_id":"commit-1"}`, strings.Join(rows, ","))
+		_, _ = fmt.Fprintf(w, `{"columns":[],"rows":[%s],"graph_commit_id":"commit-1"}`, strings.Join(rows, ","))
 	}, "")
 	tbl, err := s.GetTable(context.Background(), source.TableRequest{Name: "Contact", IncrementalKey: "updated_at"})
 	require.NoError(t, err)

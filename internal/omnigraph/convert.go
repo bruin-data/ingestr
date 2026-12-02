@@ -271,6 +271,9 @@ func timeValue(arr arrow.Array, i int) (time.Time, error) {
 }
 
 func listValue(arr arrow.Array, i int, pt PropType) (any, error) {
+	if ext, ok := arr.(array.ExtensionArray); ok && ext.ExtensionType().ExtensionName() == schema.JSONExtensionName {
+		return jsonList(ext.Storage(), i, pt)
+	}
 	var (
 		values arrow.Array
 		start  int
@@ -396,4 +399,44 @@ func FormatBound(t time.Time, k Kind) string {
 		return t.UTC().Format("2006-01-02")
 	}
 	return t.UTC().Truncate(time.Millisecond).Format(dateTimeLayout)
+}
+
+// jsonList reads a list written as a JSON array by a schema-less source.
+func jsonList(arr arrow.Array, i int, pt PropType) (any, error) {
+	text, err := stringValue(arr, i)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(strings.NewReader(text.(string)))
+	dec.UseNumber()
+	var items []any
+	if err := dec.Decode(&items); err != nil {
+		return nil, fmt.Errorf("value is not a JSON array: %w", err)
+	}
+	if pt.Kind == KVector && len(items) != pt.Dim {
+		return nil, fmt.Errorf("vector has %d values, the property is Vector(%d)", len(items), pt.Dim)
+	}
+	elem := PropType{Kind: KF32}
+	if pt.Kind == KList {
+		elem = *pt.Elem
+	}
+	for _, it := range items {
+		switch it.(type) {
+		case json.Number:
+			if elem.Kind == KString || elem.Kind == KBool || elem.Kind == KEnum {
+				return nil, fmt.Errorf("list element %v is a number, the property is %s", it, pt)
+			}
+		case string:
+			if elem.Kind != KString && elem.Kind != KEnum && elem.Kind != KDate && elem.Kind != KDateTime {
+				return nil, fmt.Errorf("list element %v is a string, the property is %s", it, pt)
+			}
+		case bool:
+			if elem.Kind != KBool {
+				return nil, fmt.Errorf("list element %v is a bool, the property is %s", it, pt)
+			}
+		default:
+			return nil, fmt.Errorf("lists cannot hold %T elements", it)
+		}
+	}
+	return items, nil
 }

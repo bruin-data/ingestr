@@ -12,6 +12,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/stretchr/testify/require"
 )
 
@@ -235,4 +236,23 @@ func TestOAuthExchangeAndRefresh(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"Bearer tok1", "Bearer tok2"}, seen, "a 401 re-acquires the credential once")
 	require.Equal(t, int32(2), exchanges.Load())
+}
+
+func TestEncodeJSONArrayFromSchemalessSource(t *testing.T) {
+	b := array.NewStringBuilder(memory.NewGoAllocator())
+	b.AppendValues([]string{`[1, 2.5]`, `["a"]`, `[1]`}, nil)
+	arr := b.NewArray()
+	defer arr.Release()
+	ext := array.NewExtensionArrayWithStorage(schema.JSONArrowType, arr)
+	defer ext.Release()
+
+	v, err := Encode(ext, 0, PropType{Kind: KVector, Dim: 2})
+	require.NoError(t, err)
+	require.Len(t, v, 2)
+	_, err = Encode(ext, 0, PropType{Kind: KVector, Dim: 3})
+	require.ErrorContains(t, err, "Vector(3)")
+	_, err = Encode(ext, 1, PropType{Kind: KVector, Dim: 1})
+	require.ErrorContains(t, err, "is a string")
+	_, err = Encode(ext, 2, PropType{Kind: KList, Elem: &PropType{Kind: KString}})
+	require.ErrorContains(t, err, "is a number")
 }
