@@ -46,6 +46,8 @@ sources:
     table: "BENCH_USER.BENCH_DATA_{size}"
     docker: bench-oracle-source
     seed: true
+    # Airbyte writes Oracle streams to this (upper-case) schema.
+    database: BENCH_USER
 
 destinations:
   local_postgres:
@@ -149,6 +151,21 @@ scenarios:
   - source: local_oracle
     destination: local_oracle
 
+  - source: local_oracle
+    destination: local_duckdb
+
+  - source: local_oracle
+    destination: local_postgres
+
+  - source: local_oracle
+    destination: local_sqlserver
+
+  - source: local_duckdb
+    destination: local_oracle
+
+  - source: local_postgres
+    destination: local_oracle
+
   # Remote Postgres (requires BENCH_REMOTE_PG_URI env var)
   - source: local_postgres
     destination: remote_postgres
@@ -220,6 +237,12 @@ tools:
       # Load straight into the target: the default temp table plus INSERT ..
       # SELECT holds two copies, which exceeds Oracle Free's 12 GB cap at 10m.
       oracle: "--tgt-options '{direct_insert: true}'"
+    extra_args:
+      # sqlldr sizes its buffers from the declared column length; Postgres
+      # TEXT/JSONB are unbounded and make it fail with SQL*Loader-700.
+      - source_type: postgres
+        destination_type: oracle
+        args: "--columns '{json_val: \"string(4000)\", extra_text: \"string(4000)\"}'"
     skip:
       - source_type: kafka
       - destination_type: mssql
@@ -256,6 +279,9 @@ tools:
       - destination_type: mssql
       # destination-oracle only writes raw JSON records (no typed table).
       - destination_type: oracle
+      # PyAirbyte's cache lower-cases Oracle's upper-case column names, so the
+      # typed destination table ends up with a single all-NULL row.
+      - source_type: oracle
       - sizes: ["10m"]
 
   spark:

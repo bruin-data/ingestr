@@ -5,6 +5,7 @@
 #     "clickhouse-connect>=0.7.7,<1",
 #     "dlt-verified-sources @ git+https://github.com/dlt-hub/verified-sources.git@75b3ec17eab99d0079d9f61b7f47fc8b899a5738",
 #     "duckdb-engine>=0.17.0",
+#     "duckdb>=1.5,<1.6",
 #     "pendulum>=3.0.0",
 #     "pyarrow>=17.0,<17.1",
 #     "pymongo>=4.4",
@@ -12,7 +13,7 @@
 #     "confluent-kafka==2.11.1",
 #     "pymysql",
 #     "oracledb>=2",
-#     "sqlalchemy>=1.4,<3",
+#     "sqlalchemy>=1.4,<2.0.36",
 # ]
 # ///
 """Benchmark script for dlt-hub."""

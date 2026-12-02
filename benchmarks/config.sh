@@ -11,6 +11,7 @@ BENCH_WARMUP="${BENCH_WARMUP:-1}"
 bench_size_suffix() {
     case "$1" in
         1000)       echo "1k" ;;
+        10000)      echo "10k" ;;
         100000)     echo "100k" ;;
         1000000)    echo "1m" ;;
         10000000)   echo "10m" ;;

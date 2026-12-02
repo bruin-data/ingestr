@@ -295,6 +295,12 @@ def write_destination(df, args):
     options["batchsize"] = os.environ.get("BENCH_SPARK_BATCH_SIZE", "10000")
 
     output = df
+    # Oracle folds unquoted names to upper case while the other databases use
+    # lower case; Spark quotes names as they are, so match the destination.
+    if args.dest_type == "oracle":
+        output = output.toDF(*[c.upper() for c in output.columns])
+    elif args.source_type == "oracle":
+        output = output.toDF(*[c.lower() for c in output.columns])
     if args.dest_type == "duckdb":
         options["createTableColumnTypes"] = "data STRING" if args.source_type == "kafka" else DUCKDB_COLUMN_TYPES
         output = df.coalesce(1)

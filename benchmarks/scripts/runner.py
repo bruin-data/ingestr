@@ -56,7 +56,7 @@ EXPECTED_COLS = [
 
 def size_suffix(rows: int) -> str:
     mapping = {
-        1000: "1k", 100000: "100k", 1000000: "1m",
+        1000: "1k", 10000: "10k", 100000: "100k", 1000000: "1m",
         10000000: "10m", 100000000: "100m", 1000000000: "1b",
     }
     return mapping.get(rows, str(rows))
@@ -351,6 +351,12 @@ def oracle_identifier(name: str) -> str:
     return '"' + name.upper().replace('"', '""') + '"'
 
 
+def pg_ident(name: str) -> str:
+    """Quote a Postgres name only when it is not already lower case, so tables
+    a tool created with upper-case names (Airbyte from Oracle) resolve."""
+    return name if name == name.lower() else '"' + name.replace('"', '""') + '"'
+
+
 def load_config(config_path: Path | None = None) -> dict:
     if config_path is None:
         config_path = BENCH_DIR / "scenarios.yaml"
@@ -612,6 +618,9 @@ def build_tool_command(
         extra = tool_cfg.get("extra_args_by_destination", {}).get(dst_type, "")
         if extra:
             parts.append(f" {extra}")
+        for rule in tool_cfg.get("extra_args", []):
+            if scenario_rule_matches(rule, src_type, dst_type, src_cfg_name, dst_cfg_name):
+                parts.append(f" {rule['args']}")
         return "".join(parts)
 
     if tool_name == "dlt":
@@ -678,7 +687,7 @@ def build_prepare_command(
             "DROP SCHEMA IF EXISTS airbyte_internal CASCADE",
         ]
         if src_db:
-            drops.append(f"DROP SCHEMA IF EXISTS {src_db} CASCADE")
+            drops.append(f"DROP SCHEMA IF EXISTS {pg_ident(src_db)} CASCADE")
         sql = "; ".join(drops)
         return f"psql '{dst_uri}' -c '{sql}' -q"
 
@@ -887,7 +896,7 @@ def query_destination(dst_type: str, dst_uri: str, table: str, schema: str, quer
         if dst_type == "postgres":
             schema = schema or "public"
             if query_type == "count":
-                sql = f'SELECT count(*) FROM "{schema}".{table}'
+                sql = f'SELECT count(*) FROM "{schema}".{pg_ident(table)}'
                 result = subprocess.run(
                     ["psql", dst_uri, "-t", "-A", "-c", sql],
                     capture_output=True, text=True, timeout=30,
@@ -897,10 +906,11 @@ def query_destination(dst_type: str, dst_uri: str, table: str, schema: str, quer
                 return result.stdout.strip()
             elif query_type == "sum_id":
                 queries = [
-                    f'SELECT COALESCE(SUM(id), 0) FROM "{schema}".{table}',
-                    f"""SELECT COALESCE(SUM((data::jsonb->>'id')::bigint), 0) FROM "{schema}".{table}""",
-                    f"""SELECT COALESCE(SUM((value::jsonb->>'id')::bigint), 0) FROM "{schema}".{table}""",
-                    f"""SELECT COALESCE(SUM(((_kafka->>'data')::jsonb->>'id')::bigint), 0) FROM "{schema}".{table}""",
+                    f'SELECT COALESCE(SUM(id), 0) FROM "{schema}".{pg_ident(table)}',
+                    f'SELECT COALESCE(SUM("ID"), 0) FROM "{schema}".{pg_ident(table)}',
+                    f"""SELECT COALESCE(SUM((data::jsonb->>'id')::bigint), 0) FROM "{schema}".{pg_ident(table)}""",
+                    f"""SELECT COALESCE(SUM((value::jsonb->>'id')::bigint), 0) FROM "{schema}".{pg_ident(table)}""",
+                    f"""SELECT COALESCE(SUM(((_kafka->>'data')::jsonb->>'id')::bigint), 0) FROM "{schema}".{pg_ident(table)}""",
                 ]
                 for sql in queries:
                     result = subprocess.run(
@@ -926,7 +936,7 @@ def query_destination(dst_type: str, dst_uri: str, table: str, schema: str, quer
                         "data::jsonb" if "data" in columns else "value::jsonb"
                     )
                     json_sql = (
-                        f"""SELECT DISTINCT key FROM "{schema}".{table}, """
+                        f"""SELECT DISTINCT key FROM "{schema}".{pg_ident(table)}, """
                         f"""LATERAL jsonb_object_keys({payload}) AS key ORDER BY key"""
                     )
                     json_result = subprocess.run(
@@ -1212,8 +1222,9 @@ def check_result(
         console.print(f"  [red]FAIL: SUM(id) = {id_sum}, expected {expected_id_sum}[/red]")
         ok = False
 
+    present = {c.lower() for c in columns}
     for col in expected_columns:
-        if col not in columns:
+        if col.lower() not in present:
             console.print(f"  [red]FAIL: missing column '{col}'[/red]")
             ok = False
 
@@ -1327,7 +1338,7 @@ def run_validation(
                 check_schema = clickhouse_connection_from_uri(dst["uri"])["database"]
             elif tool_name == "airbyte":
                 check_table = src_table_bare
-                check_schema = src.get("database", "") if src["type"] in ("mysql", "mongodb") else dst_schema
+                check_schema = src.get("database", "") if src["type"] in ("mysql", "mongodb", "oracle") else dst_schema
             else:
                 check_table = dst_table_name
                 check_schema = dst_schema
