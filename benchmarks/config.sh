@@ -67,6 +67,15 @@ CLICKHOUSE_DST_PASS="bench_pass"
 CLICKHOUSE_DST_DB="bench_dest"
 CLICKHOUSE_DST_URI="clickhouse://${CLICKHOUSE_DST_USER}:${CLICKHOUSE_DST_PASS}@${CLICKHOUSE_DST_HOST}:${CLICKHOUSE_DST_NATIVE_PORT}/${CLICKHOUSE_DST_DB}?http_port=${CLICKHOUSE_DST_HTTP_PORT}&secure=0"
 
+# --- Oracle Source / Destination (compose profile "oracle") ---
+ORACLE_USER="bench_user"
+ORACLE_PASS="bench_pass"
+ORACLE_SERVICE="FREEPDB1"
+ORACLE_SRC_CONTAINER="bench-oracle-source"
+ORACLE_DST_CONTAINER="bench-oracle-dest"
+ORACLE_SRC_URI="oracle://${ORACLE_USER}:${ORACLE_PASS}@localhost:1531/${ORACLE_SERVICE}"
+ORACLE_DST_URI="oracle://${ORACLE_USER}:${ORACLE_PASS}@localhost:1532/${ORACLE_SERVICE}"
+
 # --- MySQL Source ---
 MYSQL_SRC_HOST="localhost"
 MYSQL_SRC_PORT="3307"

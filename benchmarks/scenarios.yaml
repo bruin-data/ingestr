@@ -40,6 +40,13 @@ sources:
     table: "main.bench_data_{size}"
     seed: true
 
+  local_oracle:
+    type: oracle
+    uri: "oracle://bench_user:bench_pass@localhost:1531/FREEPDB1"
+    table: "BENCH_USER.BENCH_DATA_{size}"
+    docker: bench-oracle-source
+    seed: true
+
 destinations:
   local_postgres:
     type: postgres
@@ -51,6 +58,12 @@ destinations:
     type: duckdb
     uri: "duckdb:///{bench_dir}/duckdb_files/bench_dest.duckdb"
     table: "main.bench_data"
+
+  local_oracle:
+    type: oracle
+    uri: "oracle://bench_user:bench_pass@localhost:1532/FREEPDB1"
+    table: "BENCH_USER.BENCH_DATA"
+    docker: bench-oracle-dest
 
   local_sqlserver:
     type: mssql
@@ -132,6 +145,10 @@ scenarios:
   - source: local_duckdb
     destination: local_clickhouse
 
+  # Oracle (compose profile "oracle"; two gvenzl/oracle-free 23 containers)
+  - source: local_oracle
+    destination: local_oracle
+
   # Remote Postgres (requires BENCH_REMOTE_PG_URI env var)
   - source: local_postgres
     destination: remote_postgres
@@ -188,6 +205,8 @@ tools:
       mssql: "--columns json_val:text"
     skip:
       - source_type: kafka
+      # ingestr v0 has no Oracle destination.
+      - destination_type: oracle
       - source_type: mongodb
         destination_type: mssql
       - source_type: mongodb
@@ -197,6 +216,10 @@ tools:
 
   sling:
     requires: sling
+    extra_args_by_destination:
+      # Load straight into the target: the default temp table plus INSERT ..
+      # SELECT holds two copies, which exceeds Oracle Free's 12 GB cap at 10m.
+      oracle: "--tgt-options '{direct_insert: true}'"
     skip:
       - source_type: kafka
       - destination_type: mssql
@@ -231,6 +254,8 @@ tools:
       - destination_type: bigquery
       - destination_type: snowflake
       - destination_type: mssql
+      # destination-oracle only writes raw JSON records (no typed table).
+      - destination_type: oracle
       - sizes: ["10m"]
 
   spark:

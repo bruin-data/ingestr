@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.12,<3.13"
 # dependencies = [
-#     "dlt[postgres,duckdb,bigquery,snowflake,mssql,clickhouse]==1.27.2",
+#     "dlt[postgres,duckdb,bigquery,snowflake,mssql,clickhouse,sqlalchemy]==1.27.2",
 #     "clickhouse-connect>=0.7.7,<1",
 #     "dlt-verified-sources @ git+https://github.com/dlt-hub/verified-sources.git@75b3ec17eab99d0079d9f61b7f47fc8b899a5738",
 #     "duckdb-engine>=0.17.0",
@@ -11,6 +11,7 @@
 #     "pymongoarrow==1.5.2",
 #     "confluent-kafka==2.11.1",
 #     "pymysql",
+#     "oracledb>=2",
 #     "sqlalchemy>=1.4,<3",
 # ]
 # ///
@@ -37,7 +38,16 @@ def normalize_source_uri(uri: str) -> str:
         return uri.replace("mysql://", "mysql+pymysql://", 1)
     if uri.startswith(("mssql://", "sqlserver://")):
         return normalize_mssql_uri(uri)
+    if uri.startswith("oracle://"):
+        return oracle_sqlalchemy_uri(uri)
     return uri
+
+
+def oracle_sqlalchemy_uri(uri: str) -> str:
+    parsed = urlparse(uri)
+    service = parsed.path.lstrip("/")
+    netloc = parsed.netloc
+    return f"oracle+oracledb://{netloc}/?service_name={service}"
 
 
 def normalize_mssql_uri(uri: str) -> str:
@@ -163,6 +173,13 @@ def main():
         dest_schema, dest_table = None, args.dest_table
 
     source_uri = normalize_source_uri(args.source_uri)
+    if args.source_uri.startswith("oracle://"):
+        # SQLAlchemy's Oracle dialect spells case-insensitive names in lower case.
+        src_table = src_table.lower()
+        src_schema = src_schema.lower() if src_schema else None
+    if args.dest_uri and args.dest_uri.startswith("oracle://"):
+        dest_table = dest_table.lower()
+        dest_schema = dest_schema.lower() if dest_schema else None
 
     if source_uri.startswith("kafka://"):
         from confluent_kafka import Consumer
@@ -231,6 +248,10 @@ def main():
         destination = dlt.destinations.clickhouse(
             credentials=clickhouse_credentials_from_uri(dest_uri),
         )
+    elif dest_uri.startswith("oracle://"):
+        # dlt has no Oracle destination; its generic SQLAlchemy destination is
+        # the supported way to load into Oracle.
+        destination = dlt.destinations.sqlalchemy(credentials=oracle_sqlalchemy_uri(dest_uri))
     else:
         raise ValueError(f"Unsupported destination: {dest_uri}")
 

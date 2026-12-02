@@ -89,6 +89,52 @@ services:
       retries: 10
     shm_size: '6g'
 
+  bench-oracle-source:
+    profiles: [oracle]
+    image: gvenzl/oracle-free:23-slim
+    container_name: bench-oracle-source
+    environment:
+      ORACLE_PASSWORD: bench_pass
+      APP_USER: bench_user
+      APP_USER_PASSWORD: bench_pass
+    ports:
+      - "1531:1521"
+    volumes:
+      - ./sql/oracle_tune.sql:/container-entrypoint-initdb.d/01_tune.sql:ro
+      - ./sql/oracle_listener.sh:/container-entrypoint-initdb.d/02_listener.sh:ro
+      - ./sql/oracle_grants.sql:/container-entrypoint-initdb.d/03_grants.sql:ro
+      - ./sql:/bench-sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 10s
+      timeout: 10s
+      retries: 60
+      start_period: 30s
+    shm_size: '1g'
+
+  bench-oracle-dest:
+    profiles: [oracle]
+    image: gvenzl/oracle-free:23-slim
+    container_name: bench-oracle-dest
+    environment:
+      ORACLE_PASSWORD: bench_pass
+      APP_USER: bench_user
+      APP_USER_PASSWORD: bench_pass
+    ports:
+      - "1532:1521"
+    volumes:
+      - ./sql/oracle_tune.sql:/container-entrypoint-initdb.d/01_tune.sql:ro
+      - ./sql/oracle_listener.sh:/container-entrypoint-initdb.d/02_listener.sh:ro
+      - ./sql/oracle_grants.sql:/container-entrypoint-initdb.d/03_grants.sql:ro
+      - ./sql:/bench-sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 10s
+      timeout: 10s
+      retries: 60
+      start_period: 30s
+    shm_size: '1g'
+
   bench-mssql-dest:
     image: mcr.microsoft.com/mssql/server:2022-latest
     container_name: bench-mssql-dest

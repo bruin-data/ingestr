@@ -311,6 +311,46 @@ def run_mssql_sql(uri: str, sql: str, mode: str) -> subprocess.CompletedProcess:
 # Config loading
 # ---------------------------------------------------------------------------
 
+# Oracle destinations are reached through `docker exec ... sqlplus` in their
+# container (no host client needed); filled from scenarios.yaml in main().
+ORACLE_CONTAINERS: dict[str, str] = {}
+
+
+def oracle_parts_from_uri(uri: str) -> dict:
+    parsed = urlparse(uri)
+    params = dict(parse_qsl(parsed.query))
+    service = params.get("service_name") or parsed.path.lstrip("/")
+    return {
+        "user": unquote(parsed.username or ""),
+        "password": unquote(parsed.password or ""),
+        "host": parsed.hostname or "localhost",
+        "port": parsed.port or 1521,
+        "service": service,
+    }
+
+
+def oracle_sqlplus_command(uri: str, script: str | None = None) -> str:
+    container = ORACLE_CONTAINERS.get(uri)
+    if not container:
+        raise ValueError(f"No docker container configured for Oracle URI {uri}")
+    parts = oracle_parts_from_uri(uri)
+    login = f"{parts['user']}/{parts['password']}@localhost:1521/{parts['service']}"
+    target = f" @{script}" if script else ""
+    return f"docker exec -i {shlex.quote(container)} sqlplus -s -L {shlex.quote(login)}{target}"
+
+
+def run_oracle_sql(uri: str, sql: str) -> subprocess.CompletedProcess:
+    script = "SET HEADING OFF FEEDBACK OFF PAGES 0 LINES 32767 NUMWIDTH 40\n" + sql + "\nEXIT\n"
+    return subprocess.run(
+        ["bash", "-c", oracle_sqlplus_command(uri)],
+        input=script, capture_output=True, text=True, timeout=120,
+    )
+
+
+def oracle_identifier(name: str) -> str:
+    return '"' + name.upper().replace('"', '""') + '"'
+
+
 def load_config(config_path: Path | None = None) -> dict:
     if config_path is None:
         config_path = BENCH_DIR / "scenarios.yaml"
@@ -325,10 +365,14 @@ def resolve_sources(config: dict, size: str) -> dict:
         uri = resolve_uri(src)
         if uri is None:
             continue
+        table = resolve_table(src["table"], size)
+        if src.get("type") == "oracle":
+            # Oracle stores unquoted names in upper case.
+            table = table.upper()
         resolved[name] = {
             **src,
             "uri": uri,
-            "table": resolve_table(src["table"], size),
+            "table": table,
         }
     return resolved
 
@@ -481,6 +525,13 @@ def sling_connection_value(uri: str, db_type: str) -> str:
         return json.dumps(snowflake_connection_from_uri(uri))
     if db_type in ("mssql", "sqlserver"):
         return uri.replace("mssql://", "sqlserver://", 1)
+    if db_type == "oracle":
+        # sling reads a URI path as a SID; the benchmark containers expose a service.
+        parts = oracle_parts_from_uri(uri)
+        return (
+            f"oracle://{parts['user']}:{parts['password']}@{parts['host']}:{parts['port']}"
+            f"?service_name={parts['service']}"
+        )
     if db_type == "clickhouse":
         cfg = clickhouse_connection_from_uri(uri)
         return json.dumps({
@@ -558,6 +609,9 @@ def build_tool_command(
             f" --tgt-object '{dst_table}'",
             f" --mode full-refresh",
         ]
+        extra = tool_cfg.get("extra_args_by_destination", {}).get(dst_type, "")
+        if extra:
+            parts.append(f" {extra}")
         return "".join(parts)
 
     if tool_name == "dlt":
@@ -664,6 +718,11 @@ def build_prepare_command(
         ]
         return mssql_sql_command(dst_uri, "; ".join(drops), mode="exec")
 
+    if dst_type == "oracle":
+        # The destination schema is dedicated to the benchmark: drop every table,
+        # including staging leftovers from interrupted runs.
+        return oracle_sqlplus_command(dst_uri, "/bench-sql/oracle_drop_all.sql") + " >/dev/null"
+
     if dst_type == "clickhouse":
         schema, table = parse_table_parts(dst_table)
         database = schema or clickhouse_connection_from_uri(dst_uri)["database"]
@@ -689,11 +748,15 @@ def build_prepare_command(
 # Setup & seed (delegate to existing bash scripts)
 # ---------------------------------------------------------------------------
 
-def run_setup(uses_kafka: bool = False):
+def run_setup(uses_kafka: bool = False, uses_oracle: bool = False):
     console.print("[bold]==> Running setup...[/bold]")
     subprocess.run(
         ["bash", str(BENCH_DIR / "scripts" / "setup.sh")],
-        env={**os.environ, "BENCH_KAFKA": "1" if uses_kafka else "0"},
+        env={
+            **os.environ,
+            "BENCH_KAFKA": "1" if uses_kafka else "0",
+            "BENCH_ORACLE": "1" if uses_oracle else "0",
+        },
         check=True,
     )
 
@@ -988,6 +1051,24 @@ def query_destination(dst_type: str, dst_uri: str, table: str, schema: str, quer
             if query_type == "columns":
                 return lines
             return lines[-1] if lines else None
+
+        elif dst_type == "oracle":
+            owner = (schema or oracle_parts_from_uri(dst_uri)["user"]).upper()
+            full_table = f"{oracle_identifier(owner)}.{oracle_identifier(table)}"
+            if query_type == "count":
+                sql = f"SELECT COUNT(*) FROM {full_table};"
+            elif query_type == "sum_id":
+                sql = f'SELECT SUM("ID") FROM {full_table};'
+            else:
+                sql = (
+                    "SELECT LOWER(COLUMN_NAME) FROM ALL_TAB_COLUMNS "
+                    f"WHERE OWNER = '{owner}' AND TABLE_NAME = '{table.upper()}' ORDER BY COLUMN_ID;"
+                )
+            result = run_oracle_sql(dst_uri, sql)
+            lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+            if query_type == "columns":
+                return lines
+            return lines[0] if lines else None
 
         elif dst_type in ("mssql", "sqlserver"):
             schema = schema or "dbo"
@@ -1496,6 +1577,9 @@ def main():
     # Resolve sources and destinations
     sources = resolve_sources(config, size)
     destinations = resolve_destinations(config)
+    for endpoint in [*sources.values(), *destinations.values()]:
+        if endpoint.get("type") == "oracle" and endpoint.get("docker"):
+            ORACLE_CONTAINERS[endpoint["uri"]] = endpoint["docker"]
 
     tool_configs = config.get("tools", {})
     tool_filter = args.tools or os.environ.get("BENCH_TOOLS", "").split() or None
@@ -1534,7 +1618,11 @@ def main():
     # Setup and seed
     if not args.skip_setup:
         uses_kafka = any(sources[s["source"]]["type"] == "kafka" for s in active_scenarios)
-        run_setup(uses_kafka)
+        uses_oracle = any(
+            sources[s["source"]]["type"] == "oracle" or destinations[s["destination"]]["type"] == "oracle"
+            for s in active_scenarios
+        )
+        run_setup(uses_kafka, uses_oracle)
         run_seed(rows, uses_kafka)
 
     # Determine available tools after setup so a clean build can create bin/ingestr.

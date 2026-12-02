@@ -230,6 +230,19 @@ def parse_clickhouse_uri(uri: str) -> dict:
     }
 
 
+def parse_oracle_uri(uri: str) -> dict:
+    parsed = urlparse(uri)
+    params = parse_qs(parsed.query)
+    service = params.get("service_name", [parsed.path.lstrip("/")])[0]
+    return {
+        "host": docker_host(parsed.hostname or "localhost"),
+        "port": parsed.port or 1521,
+        "service": service,
+        "username": unquote(parsed.username or ""),
+        "password": unquote(parsed.password or ""),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-uri", required=True)
@@ -286,6 +299,18 @@ def main():
         source = ab.get_source("source-mysql", config=parse_mysql_uri(args.source_uri))
     elif args.source_uri.startswith(("mongodb://", "mongodb+srv://")):
         source = ab.get_source("source-mongodb-v2", config=parse_mongodb_uri(args.source_uri, args.source_table))
+    elif args.source_uri.startswith("oracle://"):
+        ora = parse_oracle_uri(args.source_uri)
+        source = ab.get_source("source-oracle", config={
+            "host": ora["host"],
+            "port": ora["port"],
+            "connection_data": {"connection_type": "service_name", "service_name": ora["service"]},
+            "username": ora["username"],
+            "password": ora["password"],
+            "schemas": [args.source_table.split(".", 1)[0].upper()],
+            "encryption": {"encryption_method": "unencrypted"},
+            "tunnel_method": {"tunnel_method": "NO_TUNNEL"},
+        })
     else:
         print(f"Unsupported source: {args.source_uri}", file=sys.stderr)
         sys.exit(1)
@@ -324,6 +349,25 @@ def main():
         destination = ab.get_destination(
             "destination-duckdb",
             config={"destination_path": db_path},
+        )
+    elif dest_uri.startswith("oracle://"):
+        ora = parse_oracle_uri(dest_uri)
+        # destination-oracle connects by SID; the benchmark listener maps SIDs
+        # to services (USE_SID_AS_SERVICE_LISTENER). Like destination-clickhouse,
+        # it rejects TRACE messages.
+        os.environ["BENCH_AIRBYTE_OMIT_TRACE"] = "1"
+        destination = ab.get_destination(
+            "destination-oracle",
+            config={
+                "host": ora["host"],
+                "port": ora["port"],
+                "sid": ora["service"],
+                "username": ora["username"],
+                "password": ora["password"],
+                "schema": ora["username"].upper(),
+                "encryption": {"encryption_method": "unencrypted"},
+                "tunnel_method": {"tunnel_method": "NO_TUNNEL"},
+            },
         )
     elif dest_uri.startswith("clickhouse://"):
         os.environ["BENCH_AIRBYTE_OMIT_TRACE"] = "1"
