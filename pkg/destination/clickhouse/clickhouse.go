@@ -306,6 +306,16 @@ func (d *ClickHouseDestination) SwapTable(ctx context.Context, opts destination.
 			dropOldSQL := fmt.Sprintf("DROP TABLE IF EXISTS %s.%s%s", quoteIdentifier(targetDB), quoteIdentifier(oldName), onClusterClause(d.cluster))
 			_ = d.conn.Exec(context.WithoutCancel(ctx), dropOldSQL)
 		}
+	} else {
+		// EXCHANGE succeeded, so the staging name now holds the previous target table.
+		// The replace strategy drops staging only when the swap fails, so without this
+		// every successful replace leaves a full copy of the old table behind in the
+		// staging database (on every replica when a cluster is configured). Best effort,
+		// like dropOldSQL above: the swap itself has already succeeded.
+		dropDisplacedSQL := fmt.Sprintf("DROP TABLE IF EXISTS %s.%s%s", quoteIdentifier(stagingDB), quoteIdentifier(stagingName), onClusterClause(d.cluster))
+		if err := d.conn.Exec(context.WithoutCancel(ctx), dropDisplacedSQL); err != nil {
+			config.Debug("[CLICKHOUSE] Warning: failed to drop displaced table %s.%s: %v", stagingDB, stagingName, err)
+		}
 	}
 
 	config.Debug("[CLICKHOUSE] Table swap completed in %v", time.Since(startSwap))

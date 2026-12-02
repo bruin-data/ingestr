@@ -218,3 +218,26 @@ func TestSCD2ReplicatedEngineOnExistingMergeTreeTarget(t *testing.T) {
 		require.NotContains(t, statement, "SETTINGS")
 	}
 }
+
+func TestSwapTableDropsDisplacedTableAfterExchange(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		cluster string
+		want    string
+	}{
+		{cluster: "", want: "DROP TABLE IF EXISTS `analytics`.`events_staging`"},
+		{cluster: "analytics_cluster", want: "DROP TABLE IF EXISTS `analytics`.`events_staging` ON CLUSTER `analytics_cluster`"},
+	} {
+		c := &strategySQLConn{t: t}
+		d := &ClickHouseDestination{conn: c, database: "default", cluster: tc.cluster}
+		require.NoError(t, d.SwapTable(t.Context(), destination.SwapOptions{
+			StagingTable: "analytics.events_staging",
+			TargetTable:  "analytics.events",
+		}))
+		require.Contains(t, c.statements, tc.want)
+		for _, statement := range c.statements {
+			require.False(t, strings.HasPrefix(statement, "RENAME TABLE "), "EXCHANGE succeeded, no RENAME fallback expected: %s", statement)
+		}
+	}
+}
