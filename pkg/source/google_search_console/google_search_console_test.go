@@ -199,3 +199,37 @@ func base64Creds(t *testing.T) string {
 	// validate the credential JSON contents.
 	return "eyJ0eXBlIjoic2VydmljZV9hY2NvdW50In0="
 }
+
+// The metadata tables default to replace, but sitemaps/searchAppearance are
+// PER-SITE calls whose primary keys include site_url. Ingesting several sites into
+// one destination therefore has to be able to ask for merge — otherwise each site
+// truncates the previous one and only the last survives (observed in production:
+// 4 of 5 sites silently discarded on every run).
+func TestMetadataTablesHonourExplicitStrategy(t *testing.T) {
+	s := &GoogleSearchConsoleSource{}
+	for _, name := range []string{"sites", "sitemaps", "searchAppearance"} {
+		// Default (nothing supplied) must stay replace.
+		tbl, err := s.GetTable(context.Background(), tableRequest(name))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := tbl.Strategy(); got != config.StrategyReplace {
+			t.Errorf("%s: default strategy = %v, want replace", name, got)
+		}
+
+		// Explicitly requested merge must win.
+		req := tableRequest(name)
+		req.Strategy = config.StrategyMerge
+		req.StrategySet = true
+		tbl, err = s.GetTable(context.Background(), req)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := tbl.Strategy(); got != config.StrategyMerge {
+			t.Errorf("%s: explicit strategy = %v, want merge", name, got)
+		}
+		if len(tbl.PrimaryKeys()) == 0 {
+			t.Errorf("%s: merge needs primary keys, got none", name)
+		}
+	}
+}
