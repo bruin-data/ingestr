@@ -685,6 +685,8 @@ def build_prepare_command(
             f"DROP TABLE IF EXISTS \"{schema}\"._dlt_version",
             f"DROP TABLE IF EXISTS \"{schema}\"._dlt_pipeline_state",
             "DROP SCHEMA IF EXISTS airbyte_internal CASCADE",
+            # Staging tables a failed ingestr run left behind.
+            "DROP SCHEMA IF EXISTS _bruin_staging CASCADE",
         ]
         if src_db:
             drops.append(f"DROP SCHEMA IF EXISTS {pg_ident(src_db)} CASCADE")

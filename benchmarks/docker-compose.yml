@@ -59,7 +59,8 @@ services:
     ports:
       - "5441:5432"
     tmpfs:
-      - /var/lib/postgresql/data:size=8g
+      # Replace briefly holds the staging copy and the target: 2 x ~5 GB at 10m.
+      - /var/lib/postgresql/data:size=16g
     volumes:
       - ./sql/postgres_fast_sink.sql:/docker-entrypoint-initdb.d/postgres_fast_sink.sql:ro
     command: >
