@@ -4,4 +4,3 @@ results/*_summary*
 !results/.gitkeep
 duckdb_files/
 *.csv
-!oracle/experiments.csv
