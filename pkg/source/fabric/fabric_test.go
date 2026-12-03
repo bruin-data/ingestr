@@ -1,9 +1,33 @@
 package fabric
 
 import (
+	"errors"
+	"fmt"
 	"net/url"
+	"strings"
 	"testing"
+
+	mssql "github.com/microsoft/go-mssqldb"
 )
+
+func TestWithObjectHint(t *testing.T) {
+	const hint = "The table or view may not exist, or it exists but the connection's login has no permission to read it, so check the name or that login's access to the lakehouse or warehouse"
+
+	missing := fmt.Errorf("failed to execute custom query: %w", mssql.Error{Number: 208, Message: "Invalid object name 'lh_bronze.raw'."})
+	got := withObjectHint(missing)
+	if !strings.Contains(got.Error(), "Invalid object name 'lh_bronze.raw'.") || !strings.Contains(got.Error(), hint) {
+		t.Fatalf("expected original error and hint, got %q", got)
+	}
+	var sqlErr mssql.Error
+	if !errors.As(got, &sqlErr) {
+		t.Fatalf("expected wrapped mssql.Error to survive")
+	}
+
+	badColumn := fmt.Errorf("failed to execute custom query: %w", mssql.Error{Number: 207, Message: "Invalid column name 'x'."})
+	if got := withObjectHint(badColumn); strings.Contains(got.Error(), hint) {
+		t.Fatalf("unexpected hint on non-208 error: %q", got)
+	}
+}
 
 func TestURIToConnString(t *testing.T) {
 	tests := []struct {
