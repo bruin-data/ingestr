@@ -33,6 +33,18 @@ mongo_bson_marker() {
         2>/dev/null || echo ""
 }
 
+oracle_running() {
+    [[ "$(docker inspect -f '{{.State.Running}}' "$ORACLE_SRC_CONTAINER" 2>/dev/null)" == "true" ]]
+}
+
+oracle_sql() {
+    docker exec -i "$ORACLE_SRC_CONTAINER" sqlplus -s -L "${ORACLE_USER}/${ORACLE_PASS}@localhost:1521/${ORACLE_SERVICE}"
+}
+
+oracle_count() {
+    printf "SET HEADING OFF FEEDBACK OFF PAGES 0\nSELECT COUNT(*) FROM %s;\nEXIT\n" "$1" | oracle_sql 2>/dev/null | tr -d '[:space:]' | grep -E '^[0-9]+$' || echo "0"
+}
+
 js_string() {
     local value="${1//\\/\\\\}"
     value="${value//\'/\\\'}"
@@ -56,6 +68,19 @@ for rows in $SEED_SIZES; do
         sed "s/BENCH_TABLE_PLACEHOLDER/${table_name}/g; s/BENCH_ROWS_PLACEHOLDER/${rows}/g" \
             "$BENCH_DIR/sql/duckdb_seed.sql" | duckdb "$DUCKDB_SRC_PATH"
         echo "  DuckDB: done ($(duckdb "$DUCKDB_SRC_PATH" -noheader -csv -c "SELECT count(*) FROM ${table_name}") rows)"
+    fi
+
+    # --- Oracle (generated in the database, same values as DuckDB) ---
+    if oracle_running; then
+        oracle_table="$(echo "$table_name" | tr '[:lower:]' '[:upper:]')"
+        if [[ "$(oracle_count "$oracle_table")" == "$rows" ]]; then
+            echo "  Oracle: already seeded, skipping"
+        else
+            echo "  Oracle: seeding..."
+            sed "s/BENCH_TABLE_PLACEHOLDER/${oracle_table}/g; s/BENCH_ROWS_PLACEHOLDER/${rows}/g" \
+                "$BENCH_DIR/sql/oracle_seed.sql" | oracle_sql >/dev/null
+            echo "  Oracle: done ($(oracle_count "$oracle_table") rows)"
+        fi
     fi
 
     if [[ "${BENCH_KAFKA:-0}" == "1" ]]; then

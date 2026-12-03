@@ -845,6 +845,12 @@ type ReplaceStagingPolicyProvider interface {
 	ReplaceStagingPolicy() ReplaceStagingPolicy
 }
 
+// PageSizeProvider lets a destination replace the default page size (rows per
+// source batch) when the user did not set one.
+type PageSizeProvider interface {
+	DefaultPageSize() int
+}
+
 // ReplaceStagingPrimaryKeyDeferrer lets a destination bulk-load a known-unique
 // replace staging table before creating its primary key during the swap.
 type ReplaceStagingPrimaryKeyDeferrer interface {

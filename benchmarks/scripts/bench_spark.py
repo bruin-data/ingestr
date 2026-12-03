@@ -30,6 +30,7 @@ JDBC_PACKAGES = {
     "sqlserver": "com.microsoft.sqlserver:mssql-jdbc:12.6.1.jre11",
     "duckdb": "org.duckdb:duckdb_jdbc:1.0.0",
     "clickhouse": "com.clickhouse:clickhouse-jdbc:0.6.5",
+    "oracle": "com.oracle.database.jdbc:ojdbc11:23.5.0.24.07",
 }
 
 DUCKDB_COLUMN_TYPES = (
@@ -183,6 +184,17 @@ def clickhouse_config(uri: str) -> dict:
     }
 
 
+def oracle_config(uri: str) -> dict:
+    parsed = urlparse(uri)
+    params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    service = params.get("service_name") or parsed.path.lstrip("/")
+    return {
+        "url": f"jdbc:oracle:thin:@//{parsed.hostname}:{parsed.port or 1521}/{service}",
+        "driver": "oracle.jdbc.OracleDriver",
+        "properties": parse_credentials(parsed),
+    }
+
+
 def jdbc_config(db_type: str, uri: str) -> dict:
     if db_type == "postgres":
         return postgres_config(uri)
@@ -194,6 +206,8 @@ def jdbc_config(db_type: str, uri: str) -> dict:
         return duckdb_config(uri)
     if db_type == "clickhouse":
         return clickhouse_config(uri)
+    if db_type == "oracle":
+        return oracle_config(uri)
     raise ValueError(f"Unsupported Spark benchmark database type: {db_type}")
 
 
@@ -281,6 +295,12 @@ def write_destination(df, args):
     options["batchsize"] = os.environ.get("BENCH_SPARK_BATCH_SIZE", "10000")
 
     output = df
+    # Oracle folds unquoted names to upper case while the other databases use
+    # lower case; Spark quotes names as they are, so match the destination.
+    if args.dest_type == "oracle":
+        output = output.toDF(*[c.upper() for c in output.columns])
+    elif args.source_type == "oracle":
+        output = output.toDF(*[c.lower() for c in output.columns])
     if args.dest_type == "duckdb":
         options["createTableColumnTypes"] = "data STRING" if args.source_type == "kafka" else DUCKDB_COLUMN_TYPES
         output = df.coalesce(1)

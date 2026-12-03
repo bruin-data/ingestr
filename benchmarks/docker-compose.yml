@@ -59,7 +59,8 @@ services:
     ports:
       - "5441:5432"
     tmpfs:
-      - /var/lib/postgresql/data:size=8g
+      # Replace briefly holds the staging copy and the target: 2 x ~5 GB at 10m.
+      - /var/lib/postgresql/data:size=16g
     volumes:
       - ./sql/postgres_fast_sink.sql:/docker-entrypoint-initdb.d/postgres_fast_sink.sql:ro
     command: >
@@ -88,6 +89,52 @@ services:
       timeout: 3s
       retries: 10
     shm_size: '6g'
+
+  bench-oracle-source:
+    profiles: [oracle]
+    image: gvenzl/oracle-free:23-slim
+    container_name: bench-oracle-source
+    environment:
+      ORACLE_PASSWORD: bench_pass
+      APP_USER: bench_user
+      APP_USER_PASSWORD: bench_pass
+    ports:
+      - "127.0.0.1:1531:1521"
+    volumes:
+      - ./sql/oracle_tune.sql:/container-entrypoint-initdb.d/01_tune.sql:ro
+      - ./sql/oracle_listener.sh:/container-entrypoint-initdb.d/02_listener.sh:ro
+      - ./sql/oracle_grants.sql:/container-entrypoint-initdb.d/03_grants.sql:ro
+      - ./sql:/bench-sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 10s
+      timeout: 10s
+      retries: 60
+      start_period: 30s
+    shm_size: '1g'
+
+  bench-oracle-dest:
+    profiles: [oracle]
+    image: gvenzl/oracle-free:23-slim
+    container_name: bench-oracle-dest
+    environment:
+      ORACLE_PASSWORD: bench_pass
+      APP_USER: bench_user
+      APP_USER_PASSWORD: bench_pass
+    ports:
+      - "127.0.0.1:1532:1521"
+    volumes:
+      - ./sql/oracle_tune.sql:/container-entrypoint-initdb.d/01_tune.sql:ro
+      - ./sql/oracle_listener.sh:/container-entrypoint-initdb.d/02_listener.sh:ro
+      - ./sql/oracle_grants.sql:/container-entrypoint-initdb.d/03_grants.sql:ro
+      - ./sql:/bench-sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 10s
+      timeout: 10s
+      retries: 60
+      start_period: 30s
+    shm_size: '1g'
 
   bench-mssql-dest:
     image: mcr.microsoft.com/mssql/server:2022-latest

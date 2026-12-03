@@ -1024,3 +1024,8 @@ func TestArrayBindGroupsSplitsBySizeClass(t *testing.T) {
 		}
 	}
 }
+
+func TestOracleDestinationDefaultPageSize(t *testing.T) {
+	var provider destination.PageSizeProvider = NewOracleDestination()
+	assert.Equal(t, 5000, provider.DefaultPageSize())
+}

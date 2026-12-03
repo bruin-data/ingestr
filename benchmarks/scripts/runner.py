@@ -56,7 +56,7 @@ EXPECTED_COLS = [
 
 def size_suffix(rows: int) -> str:
     mapping = {
-        1000: "1k", 100000: "100k", 1000000: "1m",
+        1000: "1k", 10000: "10k", 100000: "100k", 1000000: "1m",
         10000000: "10m", 100000000: "100m", 1000000000: "1b",
     }
     return mapping.get(rows, str(rows))
@@ -311,6 +311,52 @@ def run_mssql_sql(uri: str, sql: str, mode: str) -> subprocess.CompletedProcess:
 # Config loading
 # ---------------------------------------------------------------------------
 
+# Oracle destinations are reached through `docker exec ... sqlplus` in their
+# container (no host client needed); filled from scenarios.yaml in main().
+ORACLE_CONTAINERS: dict[str, str] = {}
+
+
+def oracle_parts_from_uri(uri: str) -> dict:
+    parsed = urlparse(uri)
+    params = dict(parse_qsl(parsed.query))
+    service = params.get("service_name") or parsed.path.lstrip("/")
+    return {
+        "user": unquote(parsed.username or ""),
+        "password": unquote(parsed.password or ""),
+        "host": parsed.hostname or "localhost",
+        "port": parsed.port or 1521,
+        "service": service,
+    }
+
+
+def oracle_sqlplus_command(uri: str, script: str | None = None) -> str:
+    container = ORACLE_CONTAINERS.get(uri)
+    if not container:
+        raise ValueError(f"No docker container configured for Oracle URI {uri}")
+    parts = oracle_parts_from_uri(uri)
+    login = f"{parts['user']}/{parts['password']}@localhost:1521/{parts['service']}"
+    target = f" @{script}" if script else ""
+    return f"docker exec -i {shlex.quote(container)} sqlplus -s -L {shlex.quote(login)}{target}"
+
+
+def run_oracle_sql(uri: str, sql: str) -> subprocess.CompletedProcess:
+    script = "SET HEADING OFF FEEDBACK OFF PAGES 0 LINES 32767 NUMWIDTH 40\n" + sql + "\nEXIT\n"
+    return subprocess.run(
+        ["bash", "-c", oracle_sqlplus_command(uri)],
+        input=script, capture_output=True, text=True, timeout=120,
+    )
+
+
+def oracle_identifier(name: str) -> str:
+    return '"' + name.upper().replace('"', '""') + '"'
+
+
+def pg_ident(name: str) -> str:
+    """Quote a Postgres name only when it is not already lower case, so tables
+    a tool created with upper-case names (Airbyte from Oracle) resolve."""
+    return name if name == name.lower() else '"' + name.replace('"', '""') + '"'
+
+
 def load_config(config_path: Path | None = None) -> dict:
     if config_path is None:
         config_path = BENCH_DIR / "scenarios.yaml"
@@ -325,10 +371,14 @@ def resolve_sources(config: dict, size: str) -> dict:
         uri = resolve_uri(src)
         if uri is None:
             continue
+        table = resolve_table(src["table"], size)
+        if src.get("type") == "oracle":
+            # Oracle stores unquoted names in upper case.
+            table = table.upper()
         resolved[name] = {
             **src,
             "uri": uri,
-            "table": resolve_table(src["table"], size),
+            "table": table,
         }
     return resolved
 
@@ -481,6 +531,13 @@ def sling_connection_value(uri: str, db_type: str) -> str:
         return json.dumps(snowflake_connection_from_uri(uri))
     if db_type in ("mssql", "sqlserver"):
         return uri.replace("mssql://", "sqlserver://", 1)
+    if db_type == "oracle":
+        # sling reads a URI path as a SID; the benchmark containers expose a service.
+        parts = oracle_parts_from_uri(uri)
+        return (
+            f"oracle://{parts['user']}:{parts['password']}@{parts['host']}:{parts['port']}"
+            f"?service_name={parts['service']}"
+        )
     if db_type == "clickhouse":
         cfg = clickhouse_connection_from_uri(uri)
         return json.dumps({
@@ -558,6 +615,12 @@ def build_tool_command(
             f" --tgt-object '{dst_table}'",
             f" --mode full-refresh",
         ]
+        extra = tool_cfg.get("extra_args_by_destination", {}).get(dst_type, "")
+        if extra:
+            parts.append(f" {extra}")
+        for rule in tool_cfg.get("extra_args", []):
+            if scenario_rule_matches(rule, src_type, dst_type, src_cfg_name, dst_cfg_name):
+                parts.append(f" {rule['args']}")
         return "".join(parts)
 
     if tool_name == "dlt":
@@ -622,9 +685,14 @@ def build_prepare_command(
             f"DROP TABLE IF EXISTS \"{schema}\"._dlt_version",
             f"DROP TABLE IF EXISTS \"{schema}\"._dlt_pipeline_state",
             "DROP SCHEMA IF EXISTS airbyte_internal CASCADE",
+            # Staging tables a failed ingestr run left behind for this table.
+            "DO $d$ DECLARE t text; BEGIN FOR t IN SELECT tablename FROM pg_tables "
+            "WHERE schemaname = $s$_bruin_staging$s$ "
+            f"AND starts_with(tablename, $p${schema}__{table.strip(chr(34))}_staging_$p$) "
+            "LOOP EXECUTE format($f$DROP TABLE _bruin_staging.%I$f$, t); END LOOP; END $d$",
         ]
         if src_db:
-            drops.append(f"DROP SCHEMA IF EXISTS {src_db} CASCADE")
+            drops.append(f"DROP SCHEMA IF EXISTS {pg_ident(src_db)} CASCADE")
         sql = "; ".join(drops)
         return f"psql '{dst_uri}' -c '{sql}' -q"
 
@@ -664,6 +732,11 @@ def build_prepare_command(
         ]
         return mssql_sql_command(dst_uri, "; ".join(drops), mode="exec")
 
+    if dst_type == "oracle":
+        # The destination schema is dedicated to the benchmark: drop every table,
+        # including staging leftovers from interrupted runs.
+        return oracle_sqlplus_command(dst_uri, "/bench-sql/oracle_drop_all.sql") + " >/dev/null"
+
     if dst_type == "clickhouse":
         schema, table = parse_table_parts(dst_table)
         database = schema or clickhouse_connection_from_uri(dst_uri)["database"]
@@ -689,11 +762,15 @@ def build_prepare_command(
 # Setup & seed (delegate to existing bash scripts)
 # ---------------------------------------------------------------------------
 
-def run_setup(uses_kafka: bool = False):
+def run_setup(uses_kafka: bool = False, uses_oracle: bool = False):
     console.print("[bold]==> Running setup...[/bold]")
     subprocess.run(
         ["bash", str(BENCH_DIR / "scripts" / "setup.sh")],
-        env={**os.environ, "BENCH_KAFKA": "1" if uses_kafka else "0"},
+        env={
+            **os.environ,
+            "BENCH_KAFKA": "1" if uses_kafka else "0",
+            "BENCH_ORACLE": "1" if uses_oracle else "0",
+        },
         check=True,
     )
 
@@ -824,7 +901,7 @@ def query_destination(dst_type: str, dst_uri: str, table: str, schema: str, quer
         if dst_type == "postgres":
             schema = schema or "public"
             if query_type == "count":
-                sql = f'SELECT count(*) FROM "{schema}".{table}'
+                sql = f'SELECT count(*) FROM "{schema}".{pg_ident(table)}'
                 result = subprocess.run(
                     ["psql", dst_uri, "-t", "-A", "-c", sql],
                     capture_output=True, text=True, timeout=30,
@@ -834,10 +911,11 @@ def query_destination(dst_type: str, dst_uri: str, table: str, schema: str, quer
                 return result.stdout.strip()
             elif query_type == "sum_id":
                 queries = [
-                    f'SELECT COALESCE(SUM(id), 0) FROM "{schema}".{table}',
-                    f"""SELECT COALESCE(SUM((data::jsonb->>'id')::bigint), 0) FROM "{schema}".{table}""",
-                    f"""SELECT COALESCE(SUM((value::jsonb->>'id')::bigint), 0) FROM "{schema}".{table}""",
-                    f"""SELECT COALESCE(SUM(((_kafka->>'data')::jsonb->>'id')::bigint), 0) FROM "{schema}".{table}""",
+                    f'SELECT COALESCE(SUM(id), 0) FROM "{schema}".{pg_ident(table)}',
+                    f'SELECT COALESCE(SUM("ID"), 0) FROM "{schema}".{pg_ident(table)}',
+                    f"""SELECT COALESCE(SUM((data::jsonb->>'id')::bigint), 0) FROM "{schema}".{pg_ident(table)}""",
+                    f"""SELECT COALESCE(SUM((value::jsonb->>'id')::bigint), 0) FROM "{schema}".{pg_ident(table)}""",
+                    f"""SELECT COALESCE(SUM(((_kafka->>'data')::jsonb->>'id')::bigint), 0) FROM "{schema}".{pg_ident(table)}""",
                 ]
                 for sql in queries:
                     result = subprocess.run(
@@ -863,7 +941,7 @@ def query_destination(dst_type: str, dst_uri: str, table: str, schema: str, quer
                         "data::jsonb" if "data" in columns else "value::jsonb"
                     )
                     json_sql = (
-                        f"""SELECT DISTINCT key FROM "{schema}".{table}, """
+                        f"""SELECT DISTINCT key FROM "{schema}".{pg_ident(table)}, """
                         f"""LATERAL jsonb_object_keys({payload}) AS key ORDER BY key"""
                     )
                     json_result = subprocess.run(
@@ -988,6 +1066,24 @@ def query_destination(dst_type: str, dst_uri: str, table: str, schema: str, quer
             if query_type == "columns":
                 return lines
             return lines[-1] if lines else None
+
+        elif dst_type == "oracle":
+            owner = (schema or oracle_parts_from_uri(dst_uri)["user"]).upper()
+            full_table = f"{oracle_identifier(owner)}.{oracle_identifier(table)}"
+            if query_type == "count":
+                sql = f"SELECT COUNT(*) FROM {full_table};"
+            elif query_type == "sum_id":
+                sql = f'SELECT SUM("ID") FROM {full_table};'
+            else:
+                sql = (
+                    "SELECT LOWER(COLUMN_NAME) FROM ALL_TAB_COLUMNS "
+                    f"WHERE OWNER = '{owner}' AND TABLE_NAME = '{table.upper()}' ORDER BY COLUMN_ID;"
+                )
+            result = run_oracle_sql(dst_uri, sql)
+            lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+            if query_type == "columns":
+                return lines
+            return lines[0] if lines else None
 
         elif dst_type in ("mssql", "sqlserver"):
             schema = schema or "dbo"
@@ -1131,8 +1227,9 @@ def check_result(
         console.print(f"  [red]FAIL: SUM(id) = {id_sum}, expected {expected_id_sum}[/red]")
         ok = False
 
+    present = {c.lower() for c in columns}
     for col in expected_columns:
-        if col not in columns:
+        if col.lower() not in present:
             console.print(f"  [red]FAIL: missing column '{col}'[/red]")
             ok = False
 
@@ -1246,7 +1343,7 @@ def run_validation(
                 check_schema = clickhouse_connection_from_uri(dst["uri"])["database"]
             elif tool_name == "airbyte":
                 check_table = src_table_bare
-                check_schema = src.get("database", "") if src["type"] in ("mysql", "mongodb") else dst_schema
+                check_schema = src.get("database", "") if src["type"] in ("mysql", "mongodb", "oracle") else dst_schema
             else:
                 check_table = dst_table_name
                 check_schema = dst_schema
@@ -1496,6 +1593,9 @@ def main():
     # Resolve sources and destinations
     sources = resolve_sources(config, size)
     destinations = resolve_destinations(config)
+    for endpoint in [*sources.values(), *destinations.values()]:
+        if endpoint.get("type") == "oracle" and endpoint.get("docker"):
+            ORACLE_CONTAINERS[endpoint["uri"]] = endpoint["docker"]
 
     tool_configs = config.get("tools", {})
     tool_filter = args.tools or os.environ.get("BENCH_TOOLS", "").split() or None
@@ -1534,7 +1634,11 @@ def main():
     # Setup and seed
     if not args.skip_setup:
         uses_kafka = any(sources[s["source"]]["type"] == "kafka" for s in active_scenarios)
-        run_setup(uses_kafka)
+        uses_oracle = any(
+            sources[s["source"]]["type"] == "oracle" or destinations[s["destination"]]["type"] == "oracle"
+            for s in active_scenarios
+        )
+        run_setup(uses_kafka, uses_oracle)
         run_seed(rows, uses_kafka)
 
     # Determine available tools after setup so a clean build can create bin/ingestr.

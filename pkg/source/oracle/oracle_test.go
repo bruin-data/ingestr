@@ -236,7 +236,19 @@ func TestBuildSelectQuery(t *testing.T) {
 	t.Run("with tz columns", func(t *testing.T) {
 		tzCols := map[string]bool{"CREATED_AT": true}
 		query := buildSelectQuery("EMPLOYEES", columns, source.ReadOptions{}, tzCols)
-		expected := `SELECT "ID", "NAME", SYS_EXTRACT_UTC("CREATED_AT") AS "CREATED_AT" FROM "EMPLOYEES"`
+		expected := `SELECT "ID", "NAME", FROM_TZ(SYS_EXTRACT_UTC("CREATED_AT"), '+00:00') AS "CREATED_AT" FROM "EMPLOYEES"`
+		if query != expected {
+			t.Errorf("got %q, want %q", query, expected)
+		}
+	})
+
+	t.Run("dates and timestamps", func(t *testing.T) {
+		temporal := []schema.Column{
+			{Name: "D", DataType: schema.TypeTimestampTZ},
+			{Name: "TS", DataType: schema.TypeTimestamp},
+		}
+		query := buildSelectQuery("EMPLOYEES", temporal, source.ReadOptions{}, nil)
+		expected := `SELECT FROM_TZ(CAST("D" AS TIMESTAMP(0)), '+00:00') AS "D", FROM_TZ("TS", '+00:00') AS "TS" FROM "EMPLOYEES"`
 		if query != expected {
 			t.Errorf("got %q, want %q", query, expected)
 		}
@@ -257,6 +269,79 @@ func TestQuoteTable(t *testing.T) {
 		got := quoteTable(tt.input)
 		if got != tt.want {
 			t.Errorf("quoteTable(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
+}
+
+func TestBuildSelectQueryNumericExtractPartition(t *testing.T) {
+	start, end := int64(10), int64(20)
+	columns := []schema.Column{{Name: "ID", DataType: schema.TypeInt64}}
+	query := buildSelectQuery("bench.t", columns, source.ReadOptions{
+		ExtractPartitionBy:           "ID",
+		ExtractPartitionKind:         source.ExtractPartitionKindNumeric,
+		ExtractPartitionNumericStart: &start,
+		ExtractPartitionNumericEnd:   &end,
+	}, nil)
+	if want := `SELECT "ID" FROM "BENCH"."T" WHERE "ID" >= 10 AND "ID" < 20`; query != want {
+		t.Fatalf("query = %s, want %s", query, want)
+	}
+	query = buildSelectQuery("bench.t", columns, source.ReadOptions{ExtractPartitionBy: "ID", ExtractPartitionIsNull: true}, nil)
+	if want := `SELECT "ID" FROM "BENCH"."T" WHERE "ID" IS NULL`; query != want {
+		t.Fatalf("query = %s, want %s", query, want)
+	}
+}
+
+func TestBuildSelectQueryAsOfSnapshot(t *testing.T) {
+	start, end := int64(1), int64(5)
+	columns := []schema.Column{{Name: "ID", DataType: schema.TypeInt64}}
+	query := buildSelectQueryAsOf("bench.t", columns, source.ReadOptions{
+		ExtractPartitionBy:           "ID",
+		ExtractPartitionKind:         source.ExtractPartitionKindNumeric,
+		ExtractPartitionNumericStart: &start,
+		ExtractPartitionNumericEnd:   &end,
+	}, nil, "2878223")
+	if want := `SELECT "ID" FROM "BENCH"."T" AS OF SCN 2878223 WHERE "ID" >= 1 AND "ID" < 5`; query != want {
+		t.Fatalf("query = %s, want %s", query, want)
+	}
+}
+
+func TestBuildSelectQueryRawMode(t *testing.T) {
+	columns := []schema.Column{
+		{Name: "D", DataType: schema.TypeTimestampTZ},
+		{Name: "TS", DataType: schema.TypeTimestamp},
+		{Name: "TZ", DataType: schema.TypeTimestampTZ},
+	}
+	query := buildSelectQueryFor("EMPLOYEES", columns, source.ReadOptions{}, map[string]bool{"TZ": true}, "", true)
+	expected := `SELECT "D", "TS", SYS_EXTRACT_UTC("TZ") AS "TZ" FROM "EMPLOYEES"`
+	if query != expected {
+		t.Errorf("got %q, want %q", query, expected)
+	}
+}
+
+func TestPrimaryKeysConvertLosslessly(t *testing.T) {
+	columns := []schema.Column{
+		{Name: "ID", DataType: schema.TypeInt64},
+		{Name: "CODE", DataType: schema.TypeString},
+		{Name: "AMOUNT", DataType: schema.TypeDecimal, Precision: 18, Scale: 4},
+		{Name: "FREE_NUMBER", DataType: schema.TypeDecimal, Precision: 38, Scale: 9},
+		{Name: "AT_MICROS", DataType: schema.TypeTimestamp, Scale: 6},
+		{Name: "AT_NANOS", DataType: schema.TypeTimestamp, Scale: 9},
+		{Name: "DAY", DataType: schema.TypeTimestampTZ},
+		{Name: "RATIO", DataType: schema.TypeFloat64},
+	}
+	declared := map[string]bool{"AMOUNT": true}
+	for keys, want := range map[string]bool{
+		"ID":          true,
+		"CODE":        true,
+		"AMOUNT":      true,
+		"AT_MICROS":   true,
+		"DAY":         true,
+		"FREE_NUMBER": false,
+		"AT_NANOS":    false,
+		"RATIO":       false,
+	} {
+		if got := primaryKeysConvertLosslessly(columns, []string{"ID", keys}, declared); got != want {
+			t.Errorf("%s: got %v, want %v", keys, got, want)
 		}
 	}
 }

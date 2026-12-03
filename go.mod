@@ -434,3 +434,5 @@ require (
 	sigs.k8s.io/structured-merge-diff/v6 v6.3.0 // indirect
 	software.sslmate.com/src/go-pkcs12 v0.7.2 // indirect
 )
+
+replace github.com/sijms/go-ora/v2 => github.com/karakanb/go-ora/v2 v2.9.1-ingestr.2

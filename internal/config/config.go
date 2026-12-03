@@ -132,6 +132,7 @@ type IngestConfig struct {
 	Debug             bool
 
 	PageSize                        int
+	PageSizeExplicit                bool // set by cmd when --page-size or its env var was supplied
 	MaxBatchBytes                   int64
 	LoaderFileSize                  int
 	LoaderFileFormat                string
@@ -203,6 +204,9 @@ const (
 
 const defaultPostgresWriteParallelism = 8
 
+// DefaultPageSize is the default of the --page-size CLI flag.
+const DefaultPageSize = 25000
+
 func (c *IngestConfig) EffectiveDestinationParallelism() int {
 	if c.DestinationParallelism > 0 {
 		return c.DestinationParallelism
@@ -235,7 +239,7 @@ func DefaultConfig() *IngestConfig {
 		CDCWALStaging:           "inmemory",
 		CDCWALBufferBytes:       DefaultCDCWALBufferBytes,
 		Progress:                ProgressInteractive,
-		PageSize:                25000,
+		PageSize:                DefaultPageSize,
 		MaxBatchBytes:           512 << 20, // 512 MiB
 		LoaderFileSize:          25000,
 		ExtractParallelism:      5,

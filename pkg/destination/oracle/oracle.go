@@ -20,7 +20,7 @@ import (
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/bruin-data/ingestr/pkg/tablename"
-	_ "github.com/sijms/go-ora/v2"
+	goora "github.com/sijms/go-ora/v2"
 )
 
 const (
@@ -34,12 +34,20 @@ type OracleDestination struct {
 	uri             string
 	currentUser     string
 	identifierLimit int
+
+	createdMu       sync.Mutex
+	createdTables   map[string]bool
+	charsetOnce     sync.Once
+	charsetAL32UTF8 bool
+	directPathSlots chan struct{}
 }
 
 type oracleCDCInternalAliases struct {
 	activeRowNumber      string
 	equalLSNDeleteMarker string
 }
+
+const oracleMaxOpenConns = 10
 
 func NewOracleDestination() *OracleDestination {
 	return &OracleDestination{}
@@ -55,37 +63,32 @@ func (d *OracleDestination) Connect(ctx context.Context, uri string) error {
 		return fmt.Errorf("failed to parse Oracle URI: %w", err)
 	}
 
-	var lastErr error
-	for _, connStr := range connStrs {
+	db, _, err := oracleutil.OpenFirst(ctx, connStrs, func(connStr string) (*sql.DB, error) {
 		db, err := sql.Open("oracle", connStr)
 		if err != nil {
-			lastErr = err
-			continue
+			return nil, err
 		}
-
-		db.SetMaxOpenConns(10)
+		db.SetMaxOpenConns(oracleMaxOpenConns)
 		db.SetMaxIdleConns(5)
 		db.SetConnMaxLifetime(5 * time.Minute)
-
-		if err := db.PingContext(ctx); err != nil {
-			_ = db.Close()
-			lastErr = err
-			config.Debug("[ORACLE] Connection attempt failed: %v", err)
-			continue
-		}
-
-		d.db = db
-		d.uri = uri
-		if err := d.db.QueryRowContext(ctx, "SELECT USER FROM DUAL").Scan(&d.currentUser); err != nil {
-			_ = db.Close()
-			return fmt.Errorf("failed to get current Oracle user: %w", err)
-		}
-		config.Debug("[ORACLE] Connected as: %s", d.currentUser)
-		d.identifierLimit = d.queryIdentifierLimit(ctx)
-		return nil
+		return db, nil
+	}, func(_ string, err error) {
+		config.Debug("[ORACLE] Connection attempt failed: %v", err)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to connect to Oracle: %w", err)
 	}
 
-	return fmt.Errorf("failed to connect to Oracle: %w", lastErr)
+	d.db = db
+	d.uri = uri
+	d.directPathSlots = make(chan struct{}, oracleMaxOpenConns/2)
+	if err := d.db.QueryRowContext(ctx, "SELECT USER FROM DUAL").Scan(&d.currentUser); err != nil {
+		_ = db.Close()
+		return fmt.Errorf("failed to get current Oracle user: %w", err)
+	}
+	config.Debug("[ORACLE] Connected as: %s", d.currentUser)
+	d.identifierLimit = d.queryIdentifierLimit(ctx)
+	return nil
 }
 
 // queryIdentifierLimit returns 30 or 128 by COMPATIBLE on 12.2+; servers
@@ -101,6 +104,11 @@ func (d *OracleDestination) queryIdentifierLimit(ctx context.Context) int {
 }
 
 func (d *OracleDestination) IdentifierLimit() int { return d.identifierLimit }
+
+// DefaultPageSize keeps direct-path loads, which stream through one session,
+// fed in small steps: the load starts sooner and no backlog of large batches
+// queues behind it.
+func (d *OracleDestination) DefaultPageSize() int { return 5000 }
 
 func buildConnStrings(uri string) ([]string, error) {
 	normalized := uri
@@ -225,6 +233,7 @@ func (d *OracleDestination) PrepareTable(ctx context.Context, opts destination.P
 			}
 		} else {
 			config.Debug("[ORACLE] CREATE TABLE took %v", time.Since(startCreate))
+			d.markCreatedTable(opts.Table)
 		}
 	}
 	if opts.RequirePrimaryKeyMatch {
@@ -325,6 +334,22 @@ func (d *OracleDestination) WriteParallel(ctx context.Context, records <-chan so
 	startTime := time.Now()
 	config.Debug("[ORACLE] Starting write to %s with %d worker(s)", opts.Table, workers)
 
+	if opts.StagingTable {
+		schemaName, tableName, columns, ok, err := d.directPathTable(ctx, opts.Table)
+		if err != nil {
+			return err
+		}
+		if ok && d.tryAcquireDirectPathSlot(opts.Table) {
+			rows, err := d.writeDirectPath(ctx, records, opts.Table, max(workers, 1), schemaName, tableName, columns)
+			<-d.directPathSlots
+			if err != nil {
+				return err
+			}
+			config.Debug("[ORACLE] Total: %d rows written in %v", rows, time.Since(startTime))
+			return nil
+		}
+	}
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -414,8 +439,9 @@ func (d *OracleDestination) writeRecordBatch(ctx context.Context, record arrow.R
 	colNames := make([]string, numCols)
 	placeholders := make([]string, numCols)
 	for i := 0; i < numCols; i++ {
-		colNames[i] = quoteColumn(record.Schema().Field(i).Name)
-		placeholders[i] = fmt.Sprintf(":%d", i+1)
+		field := record.Schema().Field(i)
+		colNames[i] = quoteColumn(field.Name)
+		placeholders[i] = insertPlaceholder(field.Type, i+1)
 	}
 
 	insertSQL := fmt.Sprintf(
@@ -1698,6 +1724,26 @@ func oracleColumnUsesLOB(col schema.Column) bool {
 	}
 }
 
+// insertPlaceholder binds dates and timestamps as plain UTC TIMESTAMPs and attaches the
+// zone server-side: go-ora encodes time.Time as TIMESTAMP WITH TIME ZONE through a linear
+// scan of its region table per value, which dominated insert CPU. The zone is attached
+// to naive values too, because go-ora sets the session TIME_ZONE to the client's offset
+// and zoned columns would read a plain TIMESTAMP as client-local time.
+func insertPlaceholder(dt arrow.DataType, pos int) string {
+	switch underlyingType(dt).(type) {
+	case *arrow.TimestampType, *arrow.Date32Type, *arrow.Date64Type:
+		return fmt.Sprintf("FROM_TZ(CAST(:%d AS TIMESTAMP(9)), 'UTC')", pos)
+	}
+	return fmt.Sprintf(":%d", pos)
+}
+
+func underlyingType(dt arrow.DataType) arrow.DataType {
+	if ext, ok := dt.(arrow.ExtensionType); ok {
+		return underlyingType(ext.StorageType())
+	}
+	return dt
+}
+
 func extractValue(arr arrow.Array, idx int) interface{} {
 	if arr.IsNull(idx) {
 		return nil
@@ -1736,9 +1782,9 @@ func extractValue(arr arrow.Array, idx int) interface{} {
 	case *array.Binary:
 		return a.Value(idx)
 	case *array.Date32:
-		return a.Value(idx).ToTime()
+		return goora.TimeStamp(a.Value(idx).ToTime())
 	case *array.Date64:
-		return a.Value(idx).ToTime()
+		return goora.TimeStamp(a.Value(idx).ToTime())
 	case *array.Time32:
 		v := int64(a.Value(idx))
 		switch a.DataType().(*arrow.Time32Type).Unit {
@@ -1756,7 +1802,7 @@ func extractValue(arr arrow.Array, idx int) interface{} {
 		}
 		return formatTimeOfDay(micros)
 	case *array.Timestamp:
-		return a.Value(idx).ToTime(a.DataType().(*arrow.TimestampType).Unit)
+		return goora.TimeStamp(a.Value(idx).ToTime(a.DataType().(*arrow.TimestampType).Unit))
 	case *array.Decimal128:
 		return a.Value(idx).ToString(int32(a.DataType().(*arrow.Decimal128Type).Scale))
 	case *array.Decimal256:
