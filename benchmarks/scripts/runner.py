@@ -685,8 +685,11 @@ def build_prepare_command(
             f"DROP TABLE IF EXISTS \"{schema}\"._dlt_version",
             f"DROP TABLE IF EXISTS \"{schema}\"._dlt_pipeline_state",
             "DROP SCHEMA IF EXISTS airbyte_internal CASCADE",
-            # Staging tables a failed ingestr run left behind.
-            "DROP SCHEMA IF EXISTS _bruin_staging CASCADE",
+            # Staging tables a failed ingestr run left behind for this table.
+            "DO $d$ DECLARE t text; BEGIN FOR t IN SELECT tablename FROM pg_tables "
+            "WHERE schemaname = $s$_bruin_staging$s$ "
+            f"AND starts_with(tablename, $p${schema}__{table.strip(chr(34))}_staging_$p$) "
+            "LOOP EXECUTE format($f$DROP TABLE _bruin_staging.%I$f$, t); END LOOP; END $d$",
         ]
         if src_db:
             drops.append(f"DROP SCHEMA IF EXISTS {pg_ident(src_db)} CASCADE")
