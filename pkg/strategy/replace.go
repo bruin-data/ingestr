@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/internal/output"
 	"github.com/bruin-data/ingestr/pkg/destination"
@@ -120,7 +121,7 @@ func primaryKeyValuesMayChange(job *IngestionJob) bool {
 	if len(job.Config.PrimaryKeys) == 0 {
 		return false
 	}
-	if job.TypeCaster != nil {
+	if job.TypeCaster != nil && typeCasterChangesPrimaryKeys(job) {
 		return true
 	}
 	if job.ColumnMasker != nil && intersects(job.Config.PrimaryKeys, job.ColumnMasker.MaskedColumns()) {
@@ -130,6 +131,56 @@ func primaryKeyValuesMayChange(job *IngestionJob) bool {
 	mode, err := schemaevolution.ParseContractMode(job.Config.SchemaContract)
 	if err == nil && mode == schemaevolution.ContractDiscardValue && schemaChangesTouchPrimaryKeys(job.SchemaComparison, job.Config.PrimaryKeys) {
 		return true
+	}
+	return false
+}
+
+// typeCasterChangesPrimaryKeys reports whether the caster retypes any column
+// that feeds a destination primary key. The caster runs before renaming, so
+// its target fields carry source column names. Batches from a schema-less
+// source need not match SourceSchema, so any cast there may change key values.
+func typeCasterChangesPrimaryKeys(job *IngestionJob) bool {
+	if job.SourceSchema == nil || job.Table == nil || !job.Table.HasKnownSchema() {
+		return true
+	}
+	target := job.TypeCaster.OutputSchema(nil)
+	if target == nil {
+		return true
+	}
+
+	var mapping map[string]string
+	if job.ColumnRenamer != nil && job.ColumnRenamer.HasRenames() {
+		mapping = job.ColumnRenamer.Mapping()
+	}
+	sourcePrimaryKeys := make(map[string]bool, len(job.SourceSchema.PrimaryKeys))
+	for _, pk := range job.SourceSchema.PrimaryKeys {
+		sourcePrimaryKeys[pk] = true
+	}
+	destinationPrimaryKeys := make(map[string]bool, len(job.Config.PrimaryKeys))
+	for _, pk := range job.Config.PrimaryKeys {
+		destinationPrimaryKeys[pk] = true
+	}
+	resolved := make(map[string]bool, len(job.Config.PrimaryKeys))
+
+	for _, col := range job.SourceSchema.Columns {
+		destName := col.Name
+		if mapped, ok := mapping[col.Name]; ok {
+			destName = mapped
+		}
+		if !destinationPrimaryKeys[destName] && !sourcePrimaryKeys[col.Name] {
+			continue
+		}
+		resolved[destName] = true
+
+		indices := target.FieldIndices(col.Name)
+		if len(indices) != 1 || !arrow.TypeEqual(target.Field(indices[0]).Type, schema.DataTypeToArrowType(col)) {
+			return true
+		}
+	}
+	for pk := range destinationPrimaryKeys {
+		if !resolved[pk] {
+			return true
+		}
 	}
 	return false
 }

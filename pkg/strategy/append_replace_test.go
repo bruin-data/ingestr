@@ -1062,3 +1062,129 @@ func TestFinalizeReplace_SkipsAfterConnectorLeaseLoss(t *testing.T) {
 	require.ErrorIs(t, finalizeReplace(ctx, dest, "landing.orders"), source.ErrConnectorLeaseLost)
 	require.Empty(t, dest.finalized)
 }
+
+func TestReplaceStrategy_Execute_TypeCasterDedupDependsOnPrimaryKeyColumns(t *testing.T) {
+	field := func(name string, typ arrow.DataType) arrow.Field {
+		return arrow.Field{Name: name, Type: typ, Nullable: true}
+	}
+	tests := []struct {
+		name          string
+		sourceColumns []schema.Column
+		sourcePKs     []string
+		destPKs       []string
+		renames       map[string]string
+		casterFields  []arrow.Field
+		unknownSchema bool
+		wantDedup     bool
+	}{
+		{
+			name: "non-key cast",
+			sourceColumns: []schema.Column{
+				{Name: "id", DataType: schema.TypeInt64},
+				{Name: "payload", DataType: schema.TypeJSON},
+			},
+			sourcePKs:    []string{"id"},
+			destPKs:      []string{"id"},
+			casterFields: []arrow.Field{field("id", arrow.PrimitiveTypes.Int64), field("payload", arrow.BinaryTypes.String)},
+		},
+		{
+			name: "key cast",
+			sourceColumns: []schema.Column{
+				{Name: "id", DataType: schema.TypeInt64},
+				{Name: "payload", DataType: schema.TypeJSON},
+			},
+			sourcePKs:    []string{"id"},
+			destPKs:      []string{"id"},
+			casterFields: []arrow.Field{field("id", arrow.PrimitiveTypes.Int32), field("payload", schema.JSONArrowType)},
+			wantDedup:    true,
+		},
+		{
+			name: "renamed key with non-key cast",
+			sourceColumns: []schema.Column{
+				{Name: "userId", DataType: schema.TypeInt64},
+				{Name: "payloadText", DataType: schema.TypeJSON},
+			},
+			sourcePKs:    []string{"userId"},
+			destPKs:      []string{"user_id"},
+			renames:      map[string]string{"userId": "user_id", "payloadText": "payload_text"},
+			casterFields: []arrow.Field{field("userId", arrow.PrimitiveTypes.Int64), field("payloadText", arrow.BinaryTypes.String)},
+		},
+		{
+			name: "renamed key cast",
+			sourceColumns: []schema.Column{
+				{Name: "userId", DataType: schema.TypeInt64},
+				{Name: "payloadText", DataType: schema.TypeJSON},
+			},
+			sourcePKs:    []string{"userId"},
+			destPKs:      []string{"user_id"},
+			renames:      map[string]string{"userId": "user_id", "payloadText": "payload_text"},
+			casterFields: []arrow.Field{field("userId", arrow.BinaryTypes.String), field("payloadText", schema.JSONArrowType)},
+			wantDedup:    true,
+		},
+		{
+			name: "key missing from caster",
+			sourceColumns: []schema.Column{
+				{Name: "id", DataType: schema.TypeInt64},
+				{Name: "payload", DataType: schema.TypeJSON},
+			},
+			sourcePKs:    []string{"id"},
+			destPKs:      []string{"id"},
+			casterFields: []arrow.Field{field("payload", arrow.BinaryTypes.String)},
+			wantDedup:    true,
+		},
+		{
+			name: "schema-less source",
+			sourceColumns: []schema.Column{
+				{Name: "id", DataType: schema.TypeInt64},
+				{Name: "payload", DataType: schema.TypeJSON},
+			},
+			sourcePKs:     []string{"id"},
+			destPKs:       []string{"id"},
+			casterFields:  []arrow.Field{field("id", arrow.PrimitiveTypes.Int64), field("payload", arrow.BinaryTypes.String)},
+			unknownSchema: true,
+			wantDedup:     true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			job, src, base := minimalJob()
+			job.Config.ExtractParallelism = config.DefaultExtractParallelism
+			job.Config.IncrementalKey = ""
+			job.Config.PrimaryKeys = tt.destPKs
+			job.Destination = &fakeReplaceStagingPrimaryKeyDeferrer{fakeDestination: base}
+			src.primaryKeys = tt.sourcePKs
+			src.primaryKeysUnique = true
+			src.hasKnownSchema = !tt.unknownSchema
+			src.readCh = mustClosedRecords()
+
+			sourceSchema := &schema.TableSchema{Columns: tt.sourceColumns, PrimaryKeys: tt.sourcePKs}
+			job.SourceSchema = sourceSchema
+			job.Schema = sourceSchema
+			if tt.renames != nil {
+				destColumns := make([]schema.Column, len(tt.sourceColumns))
+				for i, col := range tt.sourceColumns {
+					col.Name = tt.renames[col.Name]
+					destColumns[i] = col
+				}
+				job.Schema = &schema.TableSchema{Columns: destColumns, PrimaryKeys: tt.destPKs}
+				job.ColumnRenamer = transformer.NewColumnRenamer(tt.renames)
+			}
+			job.TypeCaster = transformer.NewTypeCaster(arrow.NewSchema(tt.casterFields, nil))
+
+			require.NoError(t, (&ReplaceStrategy{}).Execute(t.Context(), job))
+
+			if tt.wantDedup {
+				require.Len(t, base.prepareCalls, 2)
+				require.Empty(t, base.prepareCalls[0].PrimaryKeys)
+				require.Empty(t, base.prepareCalls[0].DeferredPrimaryKeys)
+				require.Len(t, base.mergeCalls, 1)
+				return
+			}
+			require.Len(t, base.prepareCalls, 1)
+			require.Empty(t, base.prepareCalls[0].PrimaryKeys)
+			require.Equal(t, tt.destPKs, base.prepareCalls[0].DeferredPrimaryKeys)
+			require.Empty(t, base.mergeCalls)
+		})
+	}
+}
