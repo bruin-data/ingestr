@@ -1027,6 +1027,11 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 	if err := source.ConnectorLeaseLoss(ctx); err != nil {
 		return err
 	}
+	// A reader cancelled mid-stream ends its stream without an error, so a
+	// destination that ignores ctx can return success on partial data.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("ingestion cancelled: %w", err)
+	}
 	if cdcStateManager != nil {
 		stateProvider, ok := src.(source.CDCStateProvider)
 		if !ok {

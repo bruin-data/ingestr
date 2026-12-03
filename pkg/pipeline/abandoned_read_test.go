@@ -40,6 +40,8 @@ type connHoldingTable struct {
 	rowsPer     int
 	alloc       *memory.CheckedAllocator
 	conns       sync.WaitGroup
+	// onBatch, when set, runs before each batch is sent.
+	onBatch func(int)
 }
 
 func (t *connHoldingTable) Name() string                         { return t.tableSchema.Name }
@@ -62,6 +64,9 @@ func (t *connHoldingTable) Read(ctx context.Context, _ source.ReadOptions) (<-ch
 		defer t.conns.Done()
 		defer close(results)
 		for b := range t.batches {
+			if t.onBatch != nil {
+				t.onBatch(b)
+			}
 			builder := array.NewRecordBuilder(t.alloc, arrowSchema)
 			for i := range t.rowsPer {
 				builder.Field(0).(*array.Int64Builder).Append(int64(b*t.rowsPer + i + 1))
@@ -126,4 +131,42 @@ func TestRunReturnsWriteErrorWhenDestinationStopsReading(t *testing.T) {
 	}
 	require.Eventually(t, func() bool { return alloc.CurrentAlloc() == 0 }, 5*time.Second, 10*time.Millisecond,
 		"batches still in flight when the write failed must be released")
+}
+
+// A reader cancelled mid-stream closes its channel without an error. A
+// destination that ignores ctx (CSV) then sees a cleanly ended stream, so the
+// run itself must report the cancellation instead of an incomplete success.
+func TestRunReportsCancellationWhenReaderStopsQuietly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	table := &connHoldingTable{
+		tableSchema: &schema.TableSchema{
+			Name: "items",
+			Columns: []schema.Column{
+				{Name: "id", DataType: schema.TypeInt64},
+				{Name: "name", DataType: schema.TypeString, Nullable: true},
+			},
+		},
+		batches: 500,
+		rowsPer: 10,
+		alloc:   memory.NewCheckedAllocator(memory.NewGoAllocator()),
+		onBatch: func(b int) {
+			if b == 3 {
+				cancel()
+			}
+		},
+	}
+	internalregistry.RegisterSource([]string{"connholding"}, func() any { return &connHoldingSource{table: table} })
+
+	cfg := &config.IngestConfig{
+		SourceURI:                   "connholding://source",
+		SourceTable:                 "items",
+		DestURI:                     "csv://" + filepath.Join(t.TempDir(), "out.csv"),
+		DestTable:                   "items",
+		IncrementalStrategy:         config.StrategyAppend,
+		IncrementalStrategyExplicit: true,
+		NoLoadTimestamp:             true,
+		NoRunID:                     true,
+	}
+	require.ErrorIs(t, New(cfg).Run(ctx), context.Canceled)
 }
