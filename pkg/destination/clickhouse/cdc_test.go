@@ -378,6 +378,62 @@ func TestPrepareTable_RequirePrimaryKeyMatch(t *testing.T) {
 	}
 }
 
+func TestParseClickHouseKeyList(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		expr string
+		want []string
+	}{
+		{expr: "", want: nil},
+		{expr: "tuple()", want: nil},
+		{expr: "id", want: []string{"id"}},
+		{expr: "(id)", want: []string{"id"}},
+		{expr: " ( id ) ", want: []string{"id"}},
+		{expr: "(`id`)", want: []string{"id"}},
+		{expr: "tenant, id", want: []string{"tenant", "id"}},
+		{expr: "(tenant, id)", want: []string{"tenant", "id"}},
+		{expr: "intHash32(id, tenant), id", want: []string{"intHash32(id, tenant)", "id"}},
+		{expr: "(toDate(ts))", want: []string{"toDate(ts)"}},
+		{expr: "(a), (b)", want: []string{"(a)", "(b)"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.expr, func(t *testing.T) {
+			require.Equal(t, tt.want, parseClickHouseKeyList(tt.expr))
+		})
+	}
+}
+
+// ClickHouse reports a single-column ORDER BY as "(id)" in system.tables.sorting_key.
+func TestPrepareTable_RequirePrimaryKeyMatch_SingleColumnKey(t *testing.T) {
+	t.Parallel()
+
+	for _, engine := range []string{"ReplacingMergeTree", "SharedReplacingMergeTree"} {
+		t.Run(engine, func(t *testing.T) {
+			conn := &mockCDCConn{
+				queryRules: []mockQueryRule{
+					{
+						match: func(q string, _ []any) bool {
+							return strings.Contains(q, "SELECT engine, sorting_key FROM system.tables")
+						},
+						rows: [][]any{{engine, "(id)"}},
+					},
+				},
+			}
+			dest := &ClickHouseDestination{conn: conn, database: "warehouse"}
+			err := dest.PrepareTable(t.Context(), destination.PrepareOptions{
+				Table:                  "users",
+				PrimaryKeys:            []string{"id"},
+				CDCMode:                true,
+				CDCKeys:                []string{"id"},
+				RequirePrimaryKeyMatch: true,
+			})
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestGetMaxCDCLSN(t *testing.T) {
 	t.Parallel()
 

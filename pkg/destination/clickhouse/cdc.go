@@ -1079,7 +1079,7 @@ func (d *ClickHouseDestination) validatePrimaryKey(ctx context.Context, role, ta
 }
 
 func parseClickHouseKeyList(expr string) []string {
-	expr = strings.TrimSpace(expr)
+	expr = stripOuterParens(strings.TrimSpace(expr))
 	if expr == "" || expr == "tuple()" {
 		return nil
 	}
@@ -1116,6 +1116,32 @@ func parseClickHouseKeyList(expr string) []string {
 		out = append(out, part)
 	}
 	return out
+}
+
+// stripOuterParens removes one pair of parentheses that wraps the whole
+// expression. ClickHouse reports a single-column key as "(id)" in
+// system.tables.sorting_key/primary_key, while multi-column keys come
+// back unwrapped ("tenant, id").
+func stripOuterParens(expr string) string {
+	if len(expr) < 2 || expr[0] != '(' || expr[len(expr)-1] != ')' {
+		return expr
+	}
+	depth := 0
+	inBacktick := false
+	for i := 0; i < len(expr); i++ {
+		switch ch := expr[i]; {
+		case ch == '`':
+			inBacktick = !inBacktick
+		case ch == '(' && !inBacktick:
+			depth++
+		case ch == ')' && !inBacktick:
+			depth--
+			if depth == 0 && i != len(expr)-1 {
+				return expr
+			}
+		}
+	}
+	return strings.TrimSpace(expr[1 : len(expr)-1])
 }
 
 func isMissingTableOrDB(err error) bool {
