@@ -1063,7 +1063,7 @@ func TestFinalizeReplace_SkipsAfterConnectorLeaseLoss(t *testing.T) {
 	require.Empty(t, dest.finalized)
 }
 
-func TestReplaceStrategy_Execute_TypeCasterDedupDependsOnPrimaryKeyColumns(t *testing.T) {
+func TestReplaceStrategy_Execute_TransformerDedupDependsOnPrimaryKeyColumns(t *testing.T) {
 	field := func(name string, typ arrow.DataType) arrow.Field {
 		return arrow.Field{Name: name, Type: typ, Nullable: true}
 	}
@@ -1073,7 +1073,9 @@ func TestReplaceStrategy_Execute_TypeCasterDedupDependsOnPrimaryKeyColumns(t *te
 		sourcePKs     []string
 		destPKs       []string
 		renames       map[string]string
+		writeColumns  []schema.Column
 		casterFields  []arrow.Field
+		trim          bool
 		unknownSchema bool
 		wantDedup     bool
 	}{
@@ -1133,6 +1135,55 @@ func TestReplaceStrategy_Execute_TypeCasterDedupDependsOnPrimaryKeyColumns(t *te
 			wantDedup:    true,
 		},
 		{
+			name: "key write type changes alongside non-key cast",
+			sourceColumns: []schema.Column{
+				{Name: "id", DataType: schema.TypeDecimal, Precision: 10, Scale: 2},
+				{Name: "payload", DataType: schema.TypeJSON},
+			},
+			writeColumns: []schema.Column{
+				{Name: "id", DataType: schema.TypeDecimal, Precision: 10, Scale: 0},
+				{Name: "payload", DataType: schema.TypeString},
+			},
+			sourcePKs:    []string{"id"},
+			destPKs:      []string{"id"},
+			casterFields: []arrow.Field{field("id", &arrow.Decimal128Type{Precision: 10, Scale: 2}), field("payload", arrow.BinaryTypes.String)},
+			wantDedup:    true,
+		},
+		{
+			name: "trimmed string key",
+			sourceColumns: []schema.Column{
+				{Name: "code", DataType: schema.TypeString},
+				{Name: "payload", DataType: schema.TypeJSON},
+			},
+			sourcePKs:    []string{"code"},
+			destPKs:      []string{"code"},
+			casterFields: []arrow.Field{field("code", arrow.BinaryTypes.String), field("payload", arrow.BinaryTypes.String)},
+			trim:         true,
+			wantDedup:    true,
+		},
+		{
+			name: "trimmed string key without caster",
+			sourceColumns: []schema.Column{
+				{Name: "code", DataType: schema.TypeString},
+				{Name: "payload", DataType: schema.TypeJSON},
+			},
+			sourcePKs: []string{"code"},
+			destPKs:   []string{"code"},
+			trim:      true,
+			wantDedup: true,
+		},
+		{
+			name: "trimmed with integer key",
+			sourceColumns: []schema.Column{
+				{Name: "id", DataType: schema.TypeInt64},
+				{Name: "name", DataType: schema.TypeString},
+			},
+			sourcePKs:    []string{"id"},
+			destPKs:      []string{"id"},
+			casterFields: []arrow.Field{field("id", arrow.PrimitiveTypes.Int64), field("name", arrow.BinaryTypes.String)},
+			trim:         true,
+		},
+		{
 			name: "schema-less source",
 			sourceColumns: []schema.Column{
 				{Name: "id", DataType: schema.TypeInt64},
@@ -1170,7 +1221,15 @@ func TestReplaceStrategy_Execute_TypeCasterDedupDependsOnPrimaryKeyColumns(t *te
 				job.Schema = &schema.TableSchema{Columns: destColumns, PrimaryKeys: tt.destPKs}
 				job.ColumnRenamer = transformer.NewColumnRenamer(tt.renames)
 			}
-			job.TypeCaster = transformer.NewTypeCaster(arrow.NewSchema(tt.casterFields, nil))
+			if tt.writeColumns != nil {
+				job.Schema = &schema.TableSchema{Columns: tt.writeColumns, PrimaryKeys: tt.destPKs}
+			}
+			if tt.casterFields != nil {
+				job.TypeCaster = transformer.NewTypeCaster(arrow.NewSchema(tt.casterFields, nil))
+			}
+			if tt.trim {
+				job.WhitespaceTrimmer = transformer.NewWhitespaceTrimmer()
+			}
 
 			require.NoError(t, (&ReplaceStrategy{}).Execute(t.Context(), job))
 

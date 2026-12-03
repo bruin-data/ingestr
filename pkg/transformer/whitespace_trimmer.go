@@ -57,6 +57,11 @@ func (t *WhitespaceTrimmer) Transform(batch arrow.RecordBatch) (arrow.RecordBatc
 	return newBatch, nil
 }
 
+// Trims reports whether columns of the given type are trimmed.
+func (t *WhitespaceTrimmer) Trims(dt arrow.DataType) bool {
+	return isStringLikeType(dt)
+}
+
 func (t *WhitespaceTrimmer) OutputSchema(inputSchema *arrow.Schema) *arrow.Schema {
 	return inputSchema
 }

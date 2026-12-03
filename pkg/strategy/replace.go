@@ -121,7 +121,7 @@ func primaryKeyValuesMayChange(job *IngestionJob) bool {
 	if len(job.Config.PrimaryKeys) == 0 {
 		return false
 	}
-	if job.TypeCaster != nil && typeCasterChangesPrimaryKeys(job) {
+	if (job.TypeCaster != nil || job.WhitespaceTrimmer != nil) && transformersMayChangePrimaryKeys(job) {
 		return true
 	}
 	if job.ColumnMasker != nil && intersects(job.Config.PrimaryKeys, job.ColumnMasker.MaskedColumns()) {
@@ -135,17 +135,20 @@ func primaryKeyValuesMayChange(job *IngestionJob) bool {
 	return false
 }
 
-// typeCasterChangesPrimaryKeys reports whether the caster retypes any column
-// that feeds a destination primary key. The caster runs before renaming, so
-// its target fields carry source column names. Batches from a schema-less
-// source need not match SourceSchema, so any cast there may change key values.
-func typeCasterChangesPrimaryKeys(job *IngestionJob) bool {
+// transformersMayChangePrimaryKeys reports whether the type caster or the
+// whitespace trimmer can change the value of a column feeding a destination
+// primary key. The caster runs before renaming, so its target fields carry
+// source column names. Batches from a schema-less source need not match
+// SourceSchema, so their key values are never assumed to survive.
+func transformersMayChangePrimaryKeys(job *IngestionJob) bool {
 	if job.SourceSchema == nil || job.Table == nil || !job.Table.HasKnownSchema() {
 		return true
 	}
-	target := job.TypeCaster.OutputSchema(nil)
-	if target == nil {
-		return true
+	var target *arrow.Schema
+	if job.TypeCaster != nil {
+		if target = job.TypeCaster.OutputSchema(nil); target == nil {
+			return true
+		}
 	}
 
 	var mapping map[string]string
@@ -172,8 +175,18 @@ func typeCasterChangesPrimaryKeys(job *IngestionJob) bool {
 		}
 		resolved[destName] = true
 
-		indices := target.FieldIndices(col.Name)
-		if len(indices) != 1 || !arrow.TypeEqual(target.Field(indices[0]).Type, schema.DataTypeToArrowType(col)) {
+		keyType := schema.DataTypeToArrowType(col)
+		if target != nil {
+			indices := target.FieldIndices(col.Name)
+			if len(indices) != 1 || !arrow.TypeEqual(target.Field(indices[0]).Type, keyType) {
+				return true
+			}
+			writeCol, ok := lookupColumn(job.Schema, destName)
+			if !ok || !arrow.TypeEqual(schema.DataTypeToArrowType(writeCol), keyType) {
+				return true
+			}
+		}
+		if job.WhitespaceTrimmer != nil && job.WhitespaceTrimmer.Trims(keyType) {
 			return true
 		}
 	}
@@ -183,6 +196,18 @@ func typeCasterChangesPrimaryKeys(job *IngestionJob) bool {
 		}
 	}
 	return false
+}
+
+func lookupColumn(tableSchema *schema.TableSchema, name string) (schema.Column, bool) {
+	if tableSchema == nil {
+		return schema.Column{}, false
+	}
+	for _, col := range tableSchema.Columns {
+		if col.Name == name {
+			return col, true
+		}
+	}
+	return schema.Column{}, false
 }
 
 func schemaChangesTouchPrimaryKeys(comparison *schemaevolution.SchemaComparison, primaryKeys []string) bool {

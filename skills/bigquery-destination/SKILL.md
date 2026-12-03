@@ -57,8 +57,10 @@ The guaranteed-unique fast path is source-declared. Connectors only declare
 auto-detected, database-enforced primary keys unique; user-supplied keys,
 custom-query keys, and informational constraints remain untrusted and continue
 through deduplication. A `--columns` type override keeps the fast path unless
-it changes the type of a column feeding a primary key (or the source is
-schema-less); see `typeCasterChangesPrimaryKeys` in `pkg/strategy/replace.go`.
+it changes the cast or write type of a column feeding a primary key, and
+`--trim-whitespace` drops it for string keys (both always drop it for
+schema-less sources); see `transformersMayChangePrimaryKeys` in
+`pkg/strategy/replace.go`.
 
 Keyed CDC batch full refreshes with `--cdc-delete-behavior=hard` always use the
 normalised staging path, even when source keys are guaranteed unique. Its merge
