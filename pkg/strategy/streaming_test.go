@@ -1059,7 +1059,7 @@ func TestDrainAndReleaseUntilReturnsWhenProducerStalls(t *testing.T) {
 		releases:    &releases,
 	}}
 
-	closed := drainAndReleaseUntil(records, 20*time.Millisecond)
+	closed := source.DrainResults(records, 20*time.Millisecond)
 	require.False(t, closed)
 	require.Equal(t, int64(1), releases.Load())
 }

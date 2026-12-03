@@ -179,6 +179,9 @@ type fakeDestination struct {
 
 	prepareErrByTable map[string]error
 	writeErr          error
+	// writeAbortAfter makes WriteParallel return writeErr after reading that
+	// many results, leaving the rest of the stream unread.
+	writeAbortAfter   int
 	swapErr           error
 	mergeErr          error
 	deleteInsertErr   error
@@ -260,14 +263,20 @@ func (d *fakeDestination) WriteParallel(ctx context.Context, records <-chan sour
 	d.calls = append(d.calls, "WriteParallel")
 	d.writeCalls = append(d.writeCalls, opts)
 	writeErr := d.writeErr
+	abortAfter := d.writeAbortAfter
 	d.mu.Unlock()
 
+	read := 0
 	for result := range records {
 		if result.Batch != nil {
 			result.Batch.Release()
 		}
 		if result.Err != nil {
 			return result.Err
+		}
+		read++
+		if abortAfter > 0 && read >= abortAfter {
+			return writeErr
 		}
 	}
 	return writeErr

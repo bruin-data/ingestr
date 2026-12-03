@@ -38,7 +38,7 @@ func (w *cdcSnapshotBatchWriter) write(ctx context.Context, records <-chan sourc
 	defer func() {
 		if retErr != nil {
 			cancelInput()
-			drainAndReleaseUntil(records, streamAbortDrainTimeout)
+			source.DrainResults(records, streamAbortDrainTimeout)
 		}
 	}()
 	var pending *source.RecordBatchResult
@@ -472,7 +472,7 @@ func trackCDCSnapshotBatchContent(ctx context.Context, records <-chan source.Rec
 			case out <- res:
 			case <-ctx.Done():
 				releaseCDCSnapshotBatchResult(&res)
-				drainAndReleaseUntil(records, streamAbortDrainTimeout)
+				source.DrainResults(records, streamAbortDrainTimeout)
 				return
 			}
 		}

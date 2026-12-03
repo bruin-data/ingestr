@@ -329,7 +329,7 @@ func (s *PostgresSource) readQuery(ctx context.Context, table string, columns []
 		startConn := time.Now()
 		conn, release, err := s.acquireReadConnection(ctx)
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to acquire connection: %w", err)}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: fmt.Errorf("failed to acquire connection: %w", err)})
 			return
 		}
 		defer release()
@@ -340,7 +340,7 @@ func (s *PostgresSource) readQuery(ctx context.Context, table string, columns []
 		startQuery := time.Now()
 		rows, err := queryWithTextStrings(ctx, conn, query, columns)
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to query: %w", err)}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: fmt.Errorf("failed to query: %w", err)})
 			return
 		}
 		defer rows.Close()
@@ -353,7 +353,7 @@ func (s *PostgresSource) readQuery(ctx context.Context, table string, columns []
 			startBatch := time.Now()
 			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, batchSize, opts.MaxBatchBytes)
 			if err != nil {
-				results <- source.RecordBatchResult{Err: err}
+				source.SendResult(ctx, results, source.RecordBatchResult{Err: err})
 				return
 			}
 
@@ -365,7 +365,9 @@ func (s *PostgresSource) readQuery(ctx context.Context, table string, columns []
 			totalRows += count
 			config.Debug("[SOURCE] Batch %d: %d rows read in %v (total: %d)", batchNum, count, time.Since(startBatch), totalRows)
 
-			results <- source.RecordBatchResult{Batch: record}
+			if !source.SendResult(ctx, results, source.RecordBatchResult{Batch: record}) {
+				return
+			}
 		}
 
 		config.Debug("[SOURCE] Total: %d rows in %d batches, read time: %v", totalRows, batchNum, time.Since(startTotal))
@@ -457,7 +459,7 @@ func (s *PostgresSource) ExecuteCustomQuery(ctx context.Context, query string, o
 
 		conn, release, err := s.acquireReadConnection(ctx)
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to acquire connection: %w", err)}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: fmt.Errorf("failed to acquire connection: %w", err)})
 			return
 		}
 		defer release()
@@ -475,7 +477,7 @@ func (s *PostgresSource) ExecuteCustomQuery(ctx context.Context, query string, o
 			rows, err = conn.Query(ctx, query)
 		}
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to execute custom query: %w", err)}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: fmt.Errorf("failed to execute custom query: %w", err)})
 			return
 		}
 		defer rows.Close()
@@ -487,13 +489,15 @@ func (s *PostgresSource) ExecuteCustomQuery(ctx context.Context, query string, o
 		for {
 			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, batchSize, opts.MaxBatchBytes)
 			if err != nil {
-				results <- source.RecordBatchResult{Err: err}
+				source.SendResult(ctx, results, source.RecordBatchResult{Err: err})
 				return
 			}
 			if count == 0 {
 				break
 			}
-			results <- source.RecordBatchResult{Batch: record}
+			if !source.SendResult(ctx, results, source.RecordBatchResult{Batch: record}) {
+				return
+			}
 		}
 	}()
 

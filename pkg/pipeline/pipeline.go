@@ -41,6 +41,7 @@ const (
 	oracleComparableStringLen = 4000
 	hanaComparableStringLen   = 5000
 	resourceCloseTimeout      = 30 * time.Second
+	abandonedReadDrainTimeout = time.Second
 )
 
 type comparableColumnLimits struct {
@@ -115,6 +116,11 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 			retErr = errors.Join(retErr, fmt.Errorf("failed to close source: %w", err))
 		}
 	}()
+	// Runs before src.Close: a read abandoned by an early return must see its
+	// context cancelled, or a producer blocked on a send keeps its connection
+	// and Close waits for it forever.
+	ctx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 
 	var postgresCDCIdentity source.ConnectorIdentity
 	if isPostgresCDCSource(p.config.SourceURI) {
@@ -1314,7 +1320,9 @@ func (p *Pipeline) inferSchemaFromData(
 		ExtractPartitionSchema:          readSchema,
 	}
 
-	records, err := table.Read(ctx, readOpts)
+	readCtx, cancelRead := context.WithCancel(ctx)
+	defer cancelRead()
+	records, err := table.Read(readCtx, readOpts)
 	if err != nil {
 		_ = buffer.Close()
 		if preStage != nil {
@@ -1327,6 +1335,10 @@ func (p *Pipeline) inferSchemaFromData(
 	if tracker != nil {
 		records = tracker.Wrap(records)
 	}
+	defer func() {
+		cancelRead()
+		source.DrainResults(records, abandonedReadDrainTimeout)
+	}()
 
 	// Feed all records to the inferrer, the replay buffer, and (when active)
 	// the destination's pre-stage writer in parallel.
