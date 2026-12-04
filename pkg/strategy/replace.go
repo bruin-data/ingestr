@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/internal/output"
 	"github.com/bruin-data/ingestr/pkg/destination"
@@ -120,7 +121,7 @@ func primaryKeyValuesMayChange(job *IngestionJob) bool {
 	if len(job.Config.PrimaryKeys) == 0 {
 		return false
 	}
-	if job.TypeCaster != nil {
+	if (job.TypeCaster != nil || job.WhitespaceTrimmer != nil) && transformersMayChangePrimaryKeys(job) {
 		return true
 	}
 	if job.ColumnMasker != nil && intersects(job.Config.PrimaryKeys, job.ColumnMasker.MaskedColumns()) {
@@ -132,6 +133,81 @@ func primaryKeyValuesMayChange(job *IngestionJob) bool {
 		return true
 	}
 	return false
+}
+
+// transformersMayChangePrimaryKeys reports whether the type caster or the
+// whitespace trimmer can change the value of a column feeding a destination
+// primary key. The caster runs before renaming, so its target fields carry
+// source column names. Batches from a schema-less source need not match
+// SourceSchema, so their key values are never assumed to survive.
+func transformersMayChangePrimaryKeys(job *IngestionJob) bool {
+	if job.SourceSchema == nil || job.Table == nil || !job.Table.HasKnownSchema() {
+		return true
+	}
+	var target *arrow.Schema
+	if job.TypeCaster != nil {
+		if target = job.TypeCaster.OutputSchema(nil); target == nil {
+			return true
+		}
+	}
+
+	var mapping map[string]string
+	if job.ColumnRenamer != nil && job.ColumnRenamer.HasRenames() {
+		mapping = job.ColumnRenamer.Mapping()
+	}
+	sourcePrimaryKeys := make(map[string]bool, len(job.SourceSchema.PrimaryKeys))
+	for _, pk := range job.SourceSchema.PrimaryKeys {
+		sourcePrimaryKeys[pk] = true
+	}
+	destinationPrimaryKeys := make(map[string]bool, len(job.Config.PrimaryKeys))
+	for _, pk := range job.Config.PrimaryKeys {
+		destinationPrimaryKeys[pk] = true
+	}
+	resolved := make(map[string]bool, len(job.Config.PrimaryKeys))
+
+	for _, col := range job.SourceSchema.Columns {
+		destName := col.Name
+		if mapped, ok := mapping[col.Name]; ok {
+			destName = mapped
+		}
+		if !destinationPrimaryKeys[destName] && !sourcePrimaryKeys[col.Name] {
+			continue
+		}
+		resolved[destName] = true
+
+		keyType := schema.DataTypeToArrowType(col)
+		if target != nil {
+			indices := target.FieldIndices(col.Name)
+			if len(indices) != 1 || !arrow.TypeEqual(target.Field(indices[0]).Type, keyType) {
+				return true
+			}
+			writeCol, ok := lookupColumn(job.Schema, destName)
+			if !ok || !arrow.TypeEqual(schema.DataTypeToArrowType(writeCol), keyType) {
+				return true
+			}
+		}
+		if job.WhitespaceTrimmer != nil && job.WhitespaceTrimmer.Trims(keyType) {
+			return true
+		}
+	}
+	for pk := range destinationPrimaryKeys {
+		if !resolved[pk] {
+			return true
+		}
+	}
+	return false
+}
+
+func lookupColumn(tableSchema *schema.TableSchema, name string) (schema.Column, bool) {
+	if tableSchema == nil {
+		return schema.Column{}, false
+	}
+	for _, col := range tableSchema.Columns {
+		if col.Name == name {
+			return col, true
+		}
+	}
+	return schema.Column{}, false
 }
 
 func schemaChangesTouchPrimaryKeys(comparison *schemaevolution.SchemaComparison, primaryKeys []string) bool {
