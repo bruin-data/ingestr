@@ -116,14 +116,12 @@ func msqStressSourceContainer(t *testing.T, ctx context.Context) (testcontainers
 		tcmssql.WithPassword(msqStressPassword),
 		// SQL Server Agent runs the CDC capture/cleanup jobs.
 		testcontainers.WithEnv(map[string]string{"MSSQL_AGENT_ENABLED": "true"}),
-		testcontainers.WithWaitStrategy(
-			wait.ForAll(
-				wait.ForListeningPort("1433/tcp"),
-				wait.ForLog("Recovery is complete."),
-				wait.ForSQL("1433/tcp", "sqlserver", func(host string, port network.Port) string {
-					return fmt.Sprintf("server=%s;user id=sa;password=%s;port=%s;database=master;encrypt=disable", host, msqStressPassword, port.Port())
-				}),
-			).WithDeadline(4*time.Minute),
+		testcontainers.WithWaitStrategyAndDeadline(4*time.Minute,
+			wait.ForListeningPort("1433/tcp").WithStartupTimeout(4*time.Minute),
+			wait.ForLog("Recovery is complete.").WithStartupTimeout(4*time.Minute),
+			wait.ForSQL("1433/tcp", "sqlserver", func(host string, port network.Port) string {
+				return fmt.Sprintf("server=%s;user id=sa;password=%s;port=%s;database=master;encrypt=disable", host, msqStressPassword, port.Port())
+			}).WithStartupTimeout(4*time.Minute),
 		),
 	)
 	require.NoError(t, err)

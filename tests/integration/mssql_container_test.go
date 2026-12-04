@@ -27,17 +27,15 @@ func startMSSQLContainerRaw(ctx context.Context, name string) (testcontainers.Co
 		mssql.WithPassword(mssqlPassword),
 		// SQL Server Agent is required by the CDC capture/cleanup jobs.
 		testcontainers.WithEnv(map[string]string{"MSSQL_AGENT_ENABLED": "true"}),
-		testcontainers.WithWaitStrategy(
-			wait.ForAll(
-				wait.ForListeningPort("1433/tcp"),
-				wait.ForLog("Recovery is complete."),
-				// The "ready for client connections" log line precedes login
-				// availability by several seconds on slower hosts; probe with a
-				// real authenticated query so the first test cannot hit it.
-				wait.ForSQL("1433/tcp", "sqlserver", func(host string, port network.Port) string {
-					return fmt.Sprintf("server=%s;user id=sa;password=%s;port=%s;database=master;encrypt=disable", host, mssqlPassword, port.Port())
-				}),
-			).WithDeadline(3*time.Minute),
+		testcontainers.WithWaitStrategyAndDeadline(3*time.Minute,
+			wait.ForListeningPort("1433/tcp").WithStartupTimeout(3*time.Minute),
+			wait.ForLog("Recovery is complete.").WithStartupTimeout(3*time.Minute),
+			// The "ready for client connections" log line precedes login
+			// availability by several seconds on slower hosts; probe with a
+			// real authenticated query so the first test cannot hit it.
+			wait.ForSQL("1433/tcp", "sqlserver", func(host string, port network.Port) string {
+				return fmt.Sprintf("server=%s;user id=sa;password=%s;port=%s;database=master;encrypt=disable", host, mssqlPassword, port.Port())
+			}).WithStartupTimeout(3*time.Minute),
 		),
 	)
 	if err != nil {
