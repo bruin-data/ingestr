@@ -70,7 +70,7 @@ func executeReverseETL(ctx context.Context, job *IngestionJob, strategyName conf
 	// destination's own rate limiter still bounds the actual request rate.
 	if err := job.Destination.WriteParallel(ctx, records, writeOpts); err != nil {
 		cancelRead()
-		drainAndReleaseUntil(records, streamAbortDrainTimeout)
+		source.DrainResults(records, streamAbortDrainTimeout)
 		return fmt.Errorf("failed to write data: %w", err)
 	}
 	return nil

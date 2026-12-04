@@ -131,7 +131,9 @@ func (s *inPlaceReplaceStrategy) executeWithStaging(ctx context.Context, job *In
 		CDCManagedState:                 job.CDCStateManager != nil,
 	}
 
-	records, err := job.GetRecords(ctx, readOpts)
+	readCtx, cancelRead := context.WithCancel(ctx)
+	defer cancelRead()
+	records, err := job.GetRecords(readCtx, readOpts)
 	if err != nil {
 		return fmt.Errorf("failed to get records: %w", err)
 	}
@@ -150,6 +152,8 @@ func (s *inPlaceReplaceStrategy) executeWithStaging(ctx context.Context, job *In
 		LoaderFileFormat: job.Config.LoaderFileFormat,
 		PreStaged:        job.PreStaged,
 	}); err != nil {
+		cancelRead()
+		source.DrainResults(records, streamAbortDrainTimeout)
 		return fmt.Errorf("failed to write to staging: %w", err)
 	}
 

@@ -279,7 +279,7 @@ func (s *MergeStrategy) Execute(ctx context.Context, job *IngestionJob) error {
 	if directSnapshot {
 		if err := job.ApplyEvolution(ctx); err != nil {
 			cancelRead()
-			drainAndReleaseUntil(records, streamAbortDrainTimeout)
+			source.DrainResults(records, streamAbortDrainTimeout)
 			return fmt.Errorf("failed to apply schema evolution: %w", err)
 		}
 		writer := cdcSnapshotBatchWriter{

@@ -147,7 +147,7 @@ func (e *StreamingExecutor) Execute(ctx context.Context, job *IngestionJob) erro
 	err = loop.run(ctx, records)
 	if err != nil {
 		cancelRead()
-		drainAndReleaseUntil(records, streamAbortDrainTimeout)
+		source.DrainResults(records, streamAbortDrainTimeout)
 	}
 	return err
 }
@@ -333,7 +333,7 @@ func (e *StreamingExecutor) ExecuteMultiTable(ctx context.Context, job *MultiTab
 	err = loop.run(ctx, records)
 	if err != nil {
 		cancelRead()
-		drainAndReleaseUntil(records, streamAbortDrainTimeout)
+		source.DrainResults(records, streamAbortDrainTimeout)
 	}
 	return err
 }
@@ -1844,24 +1844,6 @@ func drainAndRelease(ch <-chan source.RecordBatchResult) {
 	for res := range ch {
 		if res.Batch != nil {
 			res.Batch.Release()
-		}
-	}
-}
-
-func drainAndReleaseUntil(ch <-chan source.RecordBatchResult, timeout time.Duration) bool {
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	for {
-		select {
-		case res, ok := <-ch:
-			if !ok {
-				return true
-			}
-			if res.Batch != nil {
-				res.Batch.Release()
-			}
-		case <-timer.C:
-			return false
 		}
 	}
 }

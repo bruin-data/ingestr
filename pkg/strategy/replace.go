@@ -428,7 +428,7 @@ func (s *ReplaceStrategy) Execute(ctx context.Context, job *IngestionJob) error 
 
 	if err := job.Destination.WriteParallel(ctx, records, writeOpts); err != nil {
 		cancelRead()
-		drainAndReleaseUntil(records, streamAbortDrainTimeout)
+		source.DrainResults(records, streamAbortDrainTimeout)
 		if useStaging {
 			if dropErr := job.Destination.DropTable(ctx, writeTable); dropErr != nil {
 				config.Debug("[REPLACE] Warning: failed to drop staging table: %v", dropErr)

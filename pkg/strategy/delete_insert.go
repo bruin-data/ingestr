@@ -116,7 +116,9 @@ func (s *DeleteInsertStrategy) Execute(ctx context.Context, job *IngestionJob) e
 		job.RowFilter = filter
 	}
 
-	records, err := job.GetRecords(ctx, readOpts)
+	readCtx, cancelRead := context.WithCancel(ctx)
+	defer cancelRead()
+	records, err := job.GetRecords(readCtx, readOpts)
 	if err != nil {
 		return fmt.Errorf("failed to get records: %w", err)
 	}
@@ -137,6 +139,8 @@ func (s *DeleteInsertStrategy) Execute(ctx context.Context, job *IngestionJob) e
 		LoaderFileSize:   job.Config.LoaderFileSize,
 		LoaderFileFormat: job.Config.LoaderFileFormat,
 	}); err != nil {
+		cancelRead()
+		source.DrainResults(records, streamAbortDrainTimeout)
 		return fmt.Errorf("failed to write to staging: %w", err)
 	}
 	if n := filter.dropped.Load(); n > 0 {
