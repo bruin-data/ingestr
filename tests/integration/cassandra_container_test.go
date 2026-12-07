@@ -33,11 +33,9 @@ func startCassandraContainerRaw(ctx context.Context) (testcontainers.Container, 
 			"MAX_HEAP_SIZE": "512M",
 			"HEAP_NEWSIZE":  "128M",
 		}),
-		testcontainers.WithWaitStrategy(
-			wait.ForAll(
-				wait.ForLog("Startup complete"),
-				wait.ForListeningPort("9042/tcp"),
-			).WithDeadline(3*time.Minute),
+		testcontainers.WithWaitStrategyAndDeadline(3*time.Minute,
+			wait.ForLog("Startup complete").WithStartupTimeout(3*time.Minute),
+			wait.ForListeningPort("9042/tcp").WithStartupTimeout(3*time.Minute),
 		),
 	)
 	if err != nil {
