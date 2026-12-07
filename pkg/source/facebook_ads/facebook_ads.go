@@ -1273,7 +1273,7 @@ func (s *FacebookAdsSource) fetchAsyncResults(ctx context.Context, reportRunID, 
 			return fmt.Errorf("failed to fetch insights results with status %d: %s", r.StatusCode(), r.String())
 		}
 		if resp == nil {
-			return fmt.Errorf("failed to fetch insights results after %d attempts: %v", maxFetchAttempts, lastErr)
+			return fmt.Errorf("failed to fetch insights results after %d attempts: %w", maxFetchAttempts, lastErr)
 		}
 
 		var page facebookPageResponse

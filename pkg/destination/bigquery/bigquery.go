@@ -1619,7 +1619,7 @@ func (d *BigQueryDestination) renameAsideSwap(ctx context.Context, project, data
 			return fmt.Errorf("repartition swap reported an error but the new target exists and was kept; aside table %q expires in ~24h: %w", oldName, swapErr)
 		}
 		if restoreErr := d.restoreTargetFromAside(restoreCtx, project, dataset, oldName, target, originalExpiration); restoreErr != nil {
-			return fmt.Errorf("repartition swap failed (%w); restoring aside table %q also failed: %w", swapErr, oldName, restoreErr)
+			return fmt.Errorf("repartition swap failed (%w); restoring aside table %q also failed: %w", swapErr, oldName, restoreErr) //nolint:errorlint // wraps both the swap and restore errors
 		}
 		return swapErr
 	}

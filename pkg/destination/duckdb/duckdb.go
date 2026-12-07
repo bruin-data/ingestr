@@ -2797,5 +2797,5 @@ func errorsJoin(a, b error) error {
 	if b == nil {
 		return a
 	}
-	return fmt.Errorf("%v; %w", a, b)
+	return fmt.Errorf("%v; %w", a, b) //nolint:errorlint // a is context; only b is wrapped
 }

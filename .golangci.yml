@@ -1,1 +1,10 @@
 version: "2"
+linters:
+  enable:
+    - errorlint
+  settings:
+    errorlint:
+      errorf: true
+      errorf-multi: false
+      asserts: false
+      comparison: false
