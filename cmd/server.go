@@ -13,6 +13,12 @@ func ServerCommand() *cli.Command {
 		Name:  "server",
 		Usage: "Start the web UI server",
 		Flags: []cli.Flag{
+			&cli.StringFlag{
+				Name:    "host",
+				Usage:   "Address to listen on. The server has no authentication; only use a non-loopback address on a trusted network",
+				Value:   server.DefaultHost,
+				Sources: cli.EnvVars("INGESTR_HOST"),
+			},
 			&cli.IntFlag{
 				Name:    "port",
 				Usage:   "Port to listen on",
@@ -59,7 +65,7 @@ func runServer(ctx context.Context, c *cli.Command) (err error) {
 	dbPath := c.String("db")
 	binaryPath := c.String("ingestr-binary")
 
-	s, err := server.NewWithBinary(port, credsFile, logsDir, dbPath, binaryPath)
+	s, err := server.NewWithHost(c.String("host"), port, credsFile, logsDir, dbPath, binaryPath)
 	if err != nil {
 		return err
 	}

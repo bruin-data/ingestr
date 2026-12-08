@@ -11,7 +11,7 @@ ingestr server
 By default, the server starts on port `8080` and prints the URL:
 
 ```text
-Starting ingestr web UI on http://localhost:8080
+Starting ingestr web UI on http://127.0.0.1:8080
 ```
 
 Open that URL in your browser to use the UI.
@@ -20,6 +20,7 @@ Open that URL in your browser to use the UI.
 
 | Flag | Environment variable | Default | Description |
 | --- | --- | --- | --- |
+| `--host` | `INGESTR_HOST` | `127.0.0.1` | Address to listen on. Use a non-loopback address (e.g. `0.0.0.0`) only on a trusted network. |
 | `--port` | `INGESTR_PORT` | `8080` | Port to listen on. |
 | `--creds-file` | `INGESTR_CREDS_FILE` | `creds.json` | Path to the JSON file used to store saved UI connections. |
 | `--logs-dir` | `INGESTR_LOGS_DIR` | `logs` | Directory where per-run JSONL log files are written. |
@@ -112,6 +113,11 @@ The web UI uses these local API routes:
 | `GET /api/ws/logs/{id}` | Streams live logs for a running job over WebSocket. |
 
 ## Security
+
+By default the server listens on `127.0.0.1` only, rejects requests with a
+non-loopback `Host` header (DNS rebinding), and rejects cross-origin requests
+and non-JSON write requests, so web pages open in your browser cannot drive it.
+Passing `--host 0.0.0.0` exposes it to the network and disables the `Host` check.
 
 The server does not require authentication. Run it only on a trusted machine or
 trusted network, and do not expose it publicly. Saved connections can contain
