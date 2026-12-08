@@ -9,16 +9,23 @@ permissions:
 
 jobs:
   notify:
-    if: github.event.review.state == 'approved' && github.event.review.user.login == 'greptile-apps'
+    if: github.event.review.state == 'approved' && github.event.review.user.login == 'greptile-apps[bot]'
     runs-on: ubuntu-latest
     steps:
       - name: Post to Slack
-        uses: slackapi/slack-github-action@485a9d42d3a73031f12ec201c457e2162c45d02d # v2.0.0
-        with:
-          method: chat.postMessage
-          token: ${{ secrets.SLACK_TOKEN }}
-          payload: |
-            {
-              "channel": "C07SBCEK5NK",
-              "text": ${{ toJSON(format('✅ *Greptile Auto-Approved*\n{0}\n*Title:* {1}\n*Author:* {2}', github.event.pull_request.html_url, github.event.pull_request.title, github.event.pull_request.user.login)) }}
-            }
+        env:
+          SLACK_TOKEN: ${{ secrets.SLACK_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          jq -n \
+            --arg channel "C07SBCEK5NK" \
+            --arg url "$PR_URL" \
+            --arg title "$PR_TITLE" \
+            --arg author "$PR_AUTHOR" \
+            '{channel: $channel, text: "✅ *Greptile Auto-Approved*\n\($url)\n*Title:* \($title)\n*Author:* \($author)"}' | \
+          curl -sf -X POST "https://slack.com/api/chat.postMessage" \
+            -H "Authorization: Bearer $SLACK_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d @-
