@@ -1,0 +1,21 @@
+name: Notify Slack on Greptile Approval
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+jobs:
+  notify:
+    if: github.event.review.state == 'approved' && github.event.review.user.login == 'greptile-apps'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post to Slack
+        uses: slackapi/slack-github-action@v2.0.0
+        with:
+          method: chat.postMessage
+          token: ${{ secrets.SLACK_TOKEN }}
+          payload: |
+            {
+              "channel": "C07SBCEK5NK",
+              "text": "✅ *Greptile Auto-Approved*\n${{ github.event.pull_request.html_url }}\n*Title:* ${{ github.event.pull_request.title }}\n*Author:* ${{ github.event.pull_request.user.login }}"
+            }
