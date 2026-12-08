@@ -20,5 +20,5 @@ jobs:
           payload: |
             {
               "channel": "C07SBCEK5NK",
-              "text": ${{ toJSON(format('Greptile Auto-Approved\n{0}\nTitle: {1}\nAuthor: {2}', github.event.pull_request.html_url, github.event.pull_request.title, github.event.pull_request.user.login)) }}
+              "text": ${{ toJSON(format('✅ *Greptile Auto-Approved*\n{0}\n*Title:* {1}\n*Author:* {2}', github.event.pull_request.html_url, github.event.pull_request.title, github.event.pull_request.user.login)) }}
             }
