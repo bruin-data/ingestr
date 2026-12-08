@@ -4,18 +4,21 @@ on:
   pull_request_review:
     types: [submitted]
 
+permissions:
+  contents: read
+
 jobs:
   notify:
     if: github.event.review.state == 'approved' && github.event.review.user.login == 'greptile-apps'
     runs-on: ubuntu-latest
     steps:
       - name: Post to Slack
-        uses: slackapi/slack-github-action@v2.0.0
+        uses: slackapi/slack-github-action@485a9d42d3a73031f12ec201c457e2162c45d02d # v2.0.0
         with:
           method: chat.postMessage
           token: ${{ secrets.SLACK_TOKEN }}
           payload: |
             {
               "channel": "C07SBCEK5NK",
-              "text": ${{ toJSON(format('✅ *Greptile Auto-Approved*\n{0}\n*Title:* {1}\n*Author:* {2}', github.event.pull_request.html_url, github.event.pull_request.title, github.event.pull_request.user.login)) }}
+              "text": ${{ toJSON(format('Greptile Auto-Approved\n{0}\nTitle: {1}\nAuthor: {2}', github.event.pull_request.html_url, github.event.pull_request.title, github.event.pull_request.user.login)) }}
             }
