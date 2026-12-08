@@ -9,7 +9,11 @@ permissions:
 
 jobs:
   notify:
-    if: github.event.review.state == 'approved' && github.event.review.user.login == 'greptile-apps[bot]'
+    # Skip fork PRs (no secrets access) - Greptile auto-approve is configured to block external contributors anyway
+    if: |
+      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
+      github.event.review.state == 'approved' &&
+      github.event.review.user.login == 'greptile-apps[bot]'
     runs-on: ubuntu-latest
     steps:
       - name: Post to Slack
