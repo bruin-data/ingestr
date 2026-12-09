@@ -96,6 +96,15 @@ Use this option when you have a Salesforce security token from user settings. Th
 
 Use this option when you have a connected app configured for the OAuth 2.0 client credentials flow. ingestr exchanges `client_id` and `client_secret` for an access token automatically.
 
+Configure the connected app (or external client app) in Setup as follows:
+
+1. Under **Selected OAuth Scopes**, add **Manage user data via APIs (`api`)**. ingestr reads data through the REST and Bulk APIs, which need this scope. The **Access the Salesforce API Platform (`sfap_api`)** scope alone is not enough: it only covers the newer APIs on `api.salesforce.com`, such as the Models API.
+2. Turn on **Enable Client Credentials Flow**. In an external client app, turn it on in both the **Settings** and **Policies** tabs.
+3. Under the app's policies, set **Run As** to a user with **API Enabled** and read access to the objects you want to ingest. ingestr reads data as this user.
+4. Use your My Domain as `domain`, for example `your-domain.my`. Salesforce doesn't support the client credentials flow on `login.salesforce.com` or `test.salesforce.com`.
+
+Salesforce copies the app's scopes into every new token, so scope changes apply to the next run. They can take a few minutes to take effect.
+
 ## Example
 
 Let's say:
