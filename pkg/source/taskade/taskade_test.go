@@ -282,13 +282,9 @@ func TestReadTasksPaginatesAndKeysByProject(t *testing.T) {
 	}
 }
 
-func TestReadTasksFailsOnRepeatedCursor(t *testing.T) {
-	m := &mockTaskade{t: t, handle: func(path string, q url.Values) (int, any) {
-		if path == "/projects/p1/tasks" {
-			return 200, taskPage("t1", map[string]any{"id": "t1", "text": "Loop"})
-		}
-		return workspaceTree(path, q)
-	}}
+func readProjectTasksErr(t *testing.T, page map[string]any) error {
+	t.Helper()
+	m := &mockTaskade{t: t, handle: func(string, url.Values) (int, any) { return 200, page }}
 	s := m.start()
 
 	ch := make(chan source.RecordBatchResult, 8)
@@ -307,8 +303,22 @@ func TestReadTasksFailsOnRepeatedCursor(t *testing.T) {
 			err = res.Err
 		}
 	}
+	return err
+}
+
+func TestReadTasksFailsOnRepeatedCursor(t *testing.T) {
+	err := readProjectTasksErr(t, taskPage("t1", map[string]any{"id": "t1", "text": "Loop"}))
 	if err == nil || !strings.Contains(err.Error(), "same cursor") {
 		t.Fatalf("err = %v, want a repeated cursor error", err)
+	}
+}
+
+func TestReadTasksFailsWhenMorePagesHaveNoCursor(t *testing.T) {
+	page := taskPage("", map[string]any{"id": "t1", "text": "Only page"})
+	page["hasMore"] = true
+	err := readProjectTasksErr(t, page)
+	if err == nil || !strings.Contains(err.Error(), "no cursor") {
+		t.Fatalf("err = %v, want a missing cursor error", err)
 	}
 }
 

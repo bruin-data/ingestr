@@ -297,8 +297,11 @@ func (s *TaskadeSource) readProjectTasks(ctx context.Context, projectID string, 
 			return err
 		}
 
-		if !page.HasMore || page.NextCursor == nil || *page.NextCursor == "" {
+		if !page.HasMore {
 			return nil
+		}
+		if page.NextCursor == nil || *page.NextCursor == "" {
+			return fmt.Errorf("taskade API %s reported more tasks but returned no cursor", path)
 		}
 		if *page.NextCursor == params["after"] {
 			return fmt.Errorf("taskade API %s returned the same cursor %q twice", path, *page.NextCursor)
