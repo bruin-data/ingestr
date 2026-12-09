@@ -439,6 +439,7 @@ func GetConnectors() []ConnectorType {
 		genericURIConnector("sumble", "Sumble", []string{"sumble"}, true, false),
 		genericURIConnector("surveymonkey", "SurveyMonkey", []string{"surveymonkey"}, true, false),
 		genericURIConnector("synapse", "Azure Synapse", []string{"synapse"}, false, true),
+		genericURIConnector("taskade", "Taskade", []string{"taskade"}, true, false),
 		genericURIConnector("tiktok", "TikTok Ads", []string{"tiktok"}, true, false),
 		genericURIConnector("trello", "Trello", []string{"trello"}, true, false),
 		genericURIConnector("trino", "Trino", []string{"trino"}, true, true),

@@ -98,6 +98,7 @@ Use this page to browse platforms by category. The sidebar keeps the full alphab
 - [Personio](/supported-sources/personio.md)
 - [Slack](/supported-sources/slack.md)
 - [Smartsheet](/supported-sources/smartsheets.md)
+- [Taskade](/supported-sources/taskade.md)
 - [Zoom](/supported-sources/zoom.md)
 
 ## Developer, data, and infrastructure
