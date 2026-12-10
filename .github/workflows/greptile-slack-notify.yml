@@ -30,7 +30,7 @@ jobs:
             --arg title "$PR_TITLE" \
             --arg author "$PR_AUTHOR" \
             '{channel: $channel, text: "✅ *Greptile Auto-Approved*\n\($url)\n*Title:* \($title)\n*Author:* \($author)"}' | \
-          curl -sf -X POST "https://slack.com/api/chat.postMessage" \
+          curl -sSf -X POST "https://slack.com/api/chat.postMessage" \
             -H "Authorization: Bearer $SLACK_TOKEN" \
             -H "Content-Type: application/json" \
             -d @- | jq -e '., .ok'
