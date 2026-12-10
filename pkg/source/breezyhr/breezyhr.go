@@ -17,13 +17,15 @@ import (
 	httpclient "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
+	"resty.dev/v3"
 )
 
 const (
 	baseURL     = "https://api.breezy.hr/v3"
 	maxPageSize = 50
-	// Breezy allows 100 requests per minute per access token; 80% of that.
-	rateLimit      = 100 * 0.8 / 60.0
+	// Breezy allows 100 requests per minute per access token. After the first
+	// response, its X-RateLimit headers pace requests instead.
+	rateLimit      = 100 / 60.0
 	rateLimitBurst = 5
 )
 
@@ -116,19 +118,32 @@ func (s *BreezyHRSource) Connect(ctx context.Context, uri string) error {
 	}
 	s.companyID = companyID
 
-	s.client = httpclient.New(
+	s.client = newClient(baseURL, apiKey)
+
+	config.Debug("[BREEZYHR] Connected successfully")
+	return nil
+}
+
+func newClient(baseURL, apiKey string) *httpclient.Client {
+	client := httpclient.New(
 		httpclient.WithBaseURL(baseURL),
 		httpclient.WithTimeout(60*time.Second),
-		httpclient.WithRateLimiter(rateLimit, rateLimitBurst),
 		// The only POST is the read-only candidates bulk endpoint.
 		httpclient.WithAllowNonIdempotentRetry(),
 		httpclient.WithDebug(config.DebugMode),
 		httpclient.WithHeader("Accept", "application/json"),
 		httpclient.WithHeader("Authorization", apiKey),
 	)
-
-	config.Debug("[BREEZYHR] Connected successfully")
-	return nil
+	// Resty runs these on every attempt, so retries are paced too.
+	p := newPacer()
+	client.Resty().AddRequestMiddleware(func(_ *resty.Client, req *resty.Request) error {
+		return p.wait(req.Context())
+	})
+	client.Resty().AddResponseMiddleware(func(_ *resty.Client, resp *resty.Response) error {
+		p.observe(resp.Header())
+		return nil
+	})
+	return client
 }
 
 func (s *BreezyHRSource) Close(ctx context.Context) error {
