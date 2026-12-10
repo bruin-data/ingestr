@@ -134,3 +134,21 @@ func TestScopedSearchAnalyticsHTTPError(t *testing.T) {
 		t.Fatalf("expected an HTTP 400 error, got %v", err)
 	}
 }
+
+func TestGenerativeAIRejectsUnsupportedGrouping(t *testing.T) {
+	s := &GoogleSearchConsoleSource{sites: []string{"x"}, scope: scopeGenerativeAI}
+	for _, table := range []string{"daily:query", "daily:query,page,country", "searchAppearance", "sites", "sitemaps"} {
+		if _, err := s.GetTable(context.Background(), source.TableRequest{Name: table}); err == nil {
+			t.Errorf("table %q with scope=generativeAi should be rejected", table)
+		}
+	}
+	for _, table := range []string{"daily:", "daily:page,country", "daily:country,device", "hourly:page"} {
+		if _, err := s.GetTable(context.Background(), source.TableRequest{Name: table}); err != nil {
+			t.Errorf("table %q with scope=generativeAi should be accepted: %v", table, err)
+		}
+	}
+	overall := &GoogleSearchConsoleSource{sites: []string{"x"}}
+	if _, err := overall.GetTable(context.Background(), source.TableRequest{Name: "daily:query,page,country"}); err != nil {
+		t.Errorf("no scope must keep query grain working: %v", err)
+	}
+}

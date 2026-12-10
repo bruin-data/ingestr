@@ -165,6 +165,9 @@ func (s *GoogleSearchConsoleSource) GetTable(ctx context.Context, req source.Tab
 	if err != nil {
 		return nil, err
 	}
+	if err := validateScopeDimensions(s.scope, cfg); err != nil {
+		return nil, err
+	}
 
 	// `sites`, `sitemaps` and `searchAppearance` default to StrategyReplace because
 	// each is a full snapshot. But sitemaps and searchAppearance are PER-SITE API
@@ -683,6 +686,25 @@ func (s *GoogleSearchConsoleSource) querySearchAnalytics(ctx context.Context, si
 		return nil, fmt.Errorf("failed to decode search analytics response: %w", err)
 	}
 	return &out, nil
+}
+
+// validateScopeDimensions fails early on a grouping the API refuses for the
+// generativeAi scope. Measured 2026-12-10: grouping by query answers HTTP 400
+// "Request for scope GENERATIVE_AI cannot be grouped by QUERY", and
+// searchAppearance is refused too; date, page, country and device work.
+func validateScopeDimensions(scope string, cfg *tableConfig) error {
+	if scope != scopeGenerativeAI {
+		return nil
+	}
+	if cfg.name == "sites" || cfg.name == "sitemaps" {
+		return fmt.Errorf("scope=%s applies to search analytics tables only, not %q", scope, cfg.name)
+	}
+	for _, dim := range cfg.dimensions {
+		if dim == "query" || dim == "searchAppearance" {
+			return fmt.Errorf("scope=%s cannot be grouped by %s (the API refuses it); use page, country or device", scope, dim)
+		}
+	}
+	return nil
 }
 
 func parseConnectionURI(uri string) (credJSON []byte, sites []string, err error) {
