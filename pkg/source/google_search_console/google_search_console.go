@@ -1,9 +1,13 @@
 package google_search_console
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -16,6 +20,7 @@ import (
 	"github.com/bruin-data/ingestr/pkg/source"
 	"google.golang.org/api/option"
 	searchconsole "google.golang.org/api/searchconsole/v1"
+	htransport "google.golang.org/api/transport/http"
 )
 
 const (
@@ -23,6 +28,18 @@ const (
 	defaultParallelism  = 5
 	defaultLookbackDays = 30
 	timeColumn          = "date"
+)
+
+// Search Analytics `scope` values. The API's `scope` request field selects
+// overall performance (the default, which already includes generative AI
+// features) or generative AI features only (AI Overviews and AI Mode, data from
+// 2026-05-18, valid for type web/webMultimodal/discover, no position returned).
+// The Go client library (google.golang.org/api searchconsole/v1, checked up to
+// v0.317.0) has no Scope field, so a scoped query is sent as raw JSON.
+const (
+	scopeOverall      = "overall"
+	scopeGenerativeAI = "generativeAi"
+	defaultAPIBaseURL = "https://searchconsole.googleapis.com/webmasters/v3"
 )
 
 const (
@@ -76,6 +93,12 @@ func (cfg *tableConfig) dataState() string {
 type GoogleSearchConsoleSource struct {
 	client *searchconsole.Service
 	sites  []string
+
+	// scope is "" (SDK path, unchanged behaviour), "overall" or "generativeAi".
+	// A non-empty scope sends Search Analytics queries through httpClient.
+	scope      string
+	httpClient *http.Client
+	apiBaseURL string
 }
 
 func NewGoogleSearchConsoleSource() *GoogleSearchConsoleSource {
@@ -97,13 +120,29 @@ func (s *GoogleSearchConsoleSource) Connect(ctx context.Context, uri string) err
 		opts = append(opts, option.WithAuthCredentialsJSON(option.ServiceAccount, credJSON))
 	}
 
+	scope, err := parseScope(uri)
+	if err != nil {
+		return err
+	}
+
 	client, err := searchconsole.NewService(ctx, opts...)
 	if err != nil {
 		return fmt.Errorf("failed to create search console service: %w", err)
 	}
 
+	if scope != "" {
+		httpOpts := append([]option.ClientOption{option.WithScopes(searchconsole.WebmastersReadonlyScope)}, opts...)
+		hc, _, err := htransport.NewClient(ctx, httpOpts...)
+		if err != nil {
+			return fmt.Errorf("failed to create search console http client: %w", err)
+		}
+		s.httpClient = hc
+		s.apiBaseURL = defaultAPIBaseURL
+	}
+
 	s.client = client
 	s.sites = sites
+	s.scope = scope
 
 	config.Debug("[GOOGLE SEARCH CONSOLE] Connected to %d sites", len(sites))
 	return nil
@@ -377,7 +416,7 @@ func (s *GoogleSearchConsoleSource) fetchSearchAnalytics(ctx context.Context, cf
 			req.DataState = dataState
 		}
 
-		resp, err := s.client.Searchanalytics.Query(siteURL, req).Context(ctx).Do()
+		resp, err := s.querySearchAnalytics(ctx, siteURL, req)
 		if err != nil {
 			return fmt.Errorf("failed to query search analytics for site %q: %w", siteURL, err)
 		}
@@ -412,7 +451,11 @@ func (s *GoogleSearchConsoleSource) fetchSearchAnalytics(ctx context.Context, cf
 			item["clicks"] = int64(row.Clicks)
 			item["impressions"] = int64(row.Impressions)
 			item["ctr"] = row.Ctr
-			item["position"] = row.Position
+			// generativeAi responses carry no position; writing Go's zero value would
+			// read as "rank 0", so the column is left out for that scope.
+			if s.scope != scopeGenerativeAI {
+				item["position"] = row.Position
+			}
 
 			if opts.MaxBatchBytes > 0 {
 				rowBytes := arrowconv.RowBytes(item)
@@ -565,6 +608,81 @@ func parseTimestamp(raw string) any {
 		return t.UTC()
 	}
 	return raw
+}
+
+// parseScope reads the optional `scope` URI parameter. Matching is
+// case-insensitive; the canonical API spelling is returned.
+func parseScope(uri string) (string, error) {
+	parsed, err := url.Parse(uri)
+	if err != nil {
+		return "", fmt.Errorf("failed to parse google search console URI: %w", err)
+	}
+	raw := strings.TrimSpace(parsed.Query().Get("scope"))
+	switch strings.ToLower(raw) {
+	case "":
+		return "", nil
+	case strings.ToLower(scopeOverall):
+		return scopeOverall, nil
+	case strings.ToLower(scopeGenerativeAI), "generative_ai":
+		return scopeGenerativeAI, nil
+	default:
+		return "", fmt.Errorf("invalid scope %q; valid values are overall and generativeAi", raw)
+	}
+}
+
+// querySearchAnalytics runs one Search Analytics page. Without a scope it uses
+// the client library exactly as before; with one it POSTs the same request plus
+// `scope` and decodes the documented response shape.
+func (s *GoogleSearchConsoleSource) querySearchAnalytics(ctx context.Context, siteURL string, req *searchconsole.SearchAnalyticsQueryRequest) (*searchconsole.SearchAnalyticsQueryResponse, error) {
+	if s.scope == "" {
+		return s.client.Searchanalytics.Query(siteURL, req).Context(ctx).Do()
+	}
+
+	// Marshal the library's request, then add `scope`. Embedding the request in a
+	// wrapper struct does NOT work: SearchAnalyticsQueryRequest has its own
+	// MarshalJSON, which the wrapper inherits, so the extra field is dropped.
+	base, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode search analytics request: %w", err)
+	}
+	fields := map[string]json.RawMessage{}
+	if err := json.Unmarshal(base, &fields); err != nil {
+		return nil, fmt.Errorf("failed to encode search analytics request: %w", err)
+	}
+	fields["scope"], _ = json.Marshal(s.scope)
+	body, err := json.Marshal(fields)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode search analytics request: %w", err)
+	}
+	endpoint := fmt.Sprintf("%s/sites/%s/searchAnalytics/query", s.apiBaseURL, url.PathEscape(siteURL))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	httpResp, err := s.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer httpResp.Body.Close()
+	respBody, err := io.ReadAll(io.LimitReader(httpResp.Body, 256<<20))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read search analytics response: %w", err)
+	}
+	if httpResp.StatusCode != http.StatusOK {
+		msg := string(respBody)
+		if len(msg) > 500 {
+			msg = msg[:500]
+		}
+		return nil, fmt.Errorf("search analytics query (scope=%s) returned HTTP %d: %s", s.scope, httpResp.StatusCode, msg)
+	}
+
+	var out searchconsole.SearchAnalyticsQueryResponse
+	if err := json.Unmarshal(respBody, &out); err != nil {
+		return nil, fmt.Errorf("failed to decode search analytics response: %w", err)
+	}
+	return &out, nil
 }
 
 func parseConnectionURI(uri string) (credJSON []byte, sites []string, err error) {
