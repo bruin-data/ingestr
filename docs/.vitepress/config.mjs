@@ -318,6 +318,7 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
               { text: "Stripe", link: "/supported-sources/stripe.md" },
               { text: "Sumble", link: "/supported-sources/sumble.md" },
               { text: "SurveyMonkey", link: "/supported-sources/surveymonkey.md" },
+              { text: "Taskade", link: "/supported-sources/taskade.md" },
               { text: "TikTok Ads", link: "/supported-sources/tiktok-ads.md" },
               { text: "Trello", link: "/supported-sources/trello.md" },
               { text: "Twenty CRM", link: "/supported-sources/twenty.md" },
