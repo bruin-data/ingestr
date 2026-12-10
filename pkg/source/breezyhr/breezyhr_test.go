@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -346,4 +348,40 @@ func idList(prefix string, from, to int) []string {
 		out = append(out, fmt.Sprintf("%s%d", prefix, i))
 	}
 	return out
+}
+
+func TestClientHoldsRequestsUntilRateLimitResetsByServerClock(t *testing.T) {
+	serverNow := time.Now().Add(-time.Hour).Truncate(time.Second)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		remaining := "50"
+		if hits.Add(1) == 1 {
+			remaining = "0"
+		}
+		w.Header().Set("Date", serverNow.UTC().Format(http.TimeFormat))
+		w.Header().Set("X-RateLimit-Remaining", remaining)
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(serverNow.Add(time.Second).Unix(), 10))
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer srv.Close()
+
+	s := &BreezyHRSource{companyID: "c", client: newClient(srv.URL, "k")}
+	ctx := context.Background()
+	if _, err := s.getArray(ctx, "/a", nil); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := s.getArray(ctx, "/b", nil); err != nil {
+		t.Fatal(err)
+	}
+	if waited := time.Since(start); waited < 900*time.Millisecond {
+		t.Fatalf("request after a spent quota went out after %v, want it held about 1s until the reset", waited)
+	}
+	start = time.Now()
+	if _, err := s.getArray(ctx, "/c", nil); err != nil {
+		t.Fatal(err)
+	}
+	if waited := time.Since(start); waited > 500*time.Millisecond {
+		t.Fatalf("request with quota left waited %v", waited)
+	}
 }
