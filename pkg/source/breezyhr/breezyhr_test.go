@@ -385,3 +385,31 @@ func TestClientHoldsRequestsUntilRateLimitResetsByServerClock(t *testing.T) {
 		t.Fatalf("request with quota left waited %v", waited)
 	}
 }
+
+func TestClientSpreadsRemainingQuotaUntilReset(t *testing.T) {
+	serverNow := time.Now().Truncate(time.Second)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Date", serverNow.UTC().Format(http.TimeFormat))
+		w.Header().Set("X-RateLimit-Remaining", "2")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(serverNow.Add(2*time.Second).Unix(), 10))
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer srv.Close()
+
+	s := &BreezyHRSource{companyID: "c", client: newClient(srv.URL, "k")}
+	ctx := context.Background()
+	if _, err := s.getArray(ctx, "/a", nil); err != nil {
+		t.Fatal(err)
+	}
+	// 2 left over 2s is 1 request per second with a burst of 2, so the 3rd and
+	// 4th of these wait about a second each, instead of using the starting burst of 5.
+	start := time.Now()
+	for i := 0; i < 4; i++ {
+		if _, err := s.getArray(ctx, "/b", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if waited := time.Since(start); waited < 1500*time.Millisecond {
+		t.Fatalf("4 requests with 2 left over 2s took %v, want about 2s", waited)
+	}
+}
