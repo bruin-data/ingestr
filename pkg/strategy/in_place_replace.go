@@ -51,6 +51,16 @@ func (s *inPlaceReplaceStrategy) RequiresIncrementalKey() bool {
 }
 
 func (s *inPlaceReplaceStrategy) Execute(ctx context.Context, job *IngestionJob) error {
+	if job.Destination.SupportsAtomicSwap() {
+		existing, err := job.Destination.GetTableSchema(ctx, job.Config.DestTable)
+		if err != nil {
+			return fmt.Errorf("failed to inspect destination table: %w", err)
+		}
+		if existing == nil {
+			output.Statusf("[REPLACE] %s | Destination table does not exist; loading via staging swap\n", time.Now().Format("15:04:05"))
+			return (&ReplaceStrategy{}).Execute(ctx, job)
+		}
+	}
 	truncator, ok := job.Destination.(destination.TruncateCapable)
 	if !ok {
 		return fmt.Errorf("destination does not support in-place replace")

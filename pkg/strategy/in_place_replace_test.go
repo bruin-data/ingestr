@@ -10,6 +10,7 @@ import (
 
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/destination"
+	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/stretchr/testify/require"
 )
 
@@ -165,6 +166,26 @@ func TestInPlaceReplaceStrategy_Execute_KeylessFinalizesFromStaging(t *testing.T
 		"InsertFromStaging",
 		"DropTable",
 	}, dest.calls)
+}
+
+func TestInPlaceReplaceStrategy_Execute_MissingTargetSwapsStaging(t *testing.T) {
+	job, src, dest := minimalJob()
+	dest.tableSchemas = map[string]*schema.TableSchema{}
+	stagingDest := &stagingInsertDestination{truncateCapableDestination: &truncateCapableDestination{fakeDestination: dest}}
+	job.Destination = stagingDest
+	job.Config.IncrementalStrategy = config.StrategyReplace
+	src.primaryKeysUnique = true
+	src.readCh = mustClosedRecords()
+
+	require.NoError(t, (&inPlaceReplaceStrategy{}).Execute(t.Context(), job))
+	require.Len(t, dest.writeCalls, 1)
+	require.Equal(t, []string{"id"}, dest.prepareCalls[0].PrimaryKeys)
+	require.Len(t, dest.swapCalls, 1)
+	require.Equal(t, dest.writeCalls[0].Table, dest.swapCalls[0][0])
+	require.Equal(t, job.Config.DestTable, dest.swapCalls[0][1])
+	require.Empty(t, dest.truncateCalls)
+	require.Empty(t, stagingDest.insertCalls)
+	require.Empty(t, dest.mergeCalls)
 }
 
 func TestInPlaceReplaceStrategy_Execute_KeylessRequiresStagingInsert(t *testing.T) {
