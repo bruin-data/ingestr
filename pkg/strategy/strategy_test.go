@@ -333,6 +333,15 @@ type truncateCapableDestination struct {
 	*fakeDestination
 }
 
+// GetTableSchema reports the target as existing unless tableSchemas says
+// otherwise, since in-place replace only finalizes into an existing table.
+func (d *truncateCapableDestination) GetTableSchema(ctx context.Context, table string) (*schema.TableSchema, error) {
+	if d.tableSchemas != nil {
+		return d.tableSchemas[table], nil
+	}
+	return &schema.TableSchema{}, nil
+}
+
 func (d *truncateCapableDestination) TruncateTable(ctx context.Context, table string) error {
 	d.mu.Lock()
 	d.calls = append(d.calls, "TruncateTable")

@@ -10,6 +10,8 @@ import (
 
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/destination"
+	"github.com/bruin-data/ingestr/pkg/schema"
+	"github.com/bruin-data/ingestr/pkg/tablename"
 	"github.com/stretchr/testify/require"
 )
 
@@ -165,6 +167,58 @@ func TestInPlaceReplaceStrategy_Execute_KeylessFinalizesFromStaging(t *testing.T
 		"InsertFromStaging",
 		"DropTable",
 	}, dest.calls)
+}
+
+func TestInPlaceReplaceStrategy_Execute_MissingTargetSwapsStaging(t *testing.T) {
+	job, src, dest := minimalJob()
+	dest.tableSchemas = map[string]*schema.TableSchema{}
+	stagingDest := &stagingInsertDestination{truncateCapableDestination: &truncateCapableDestination{fakeDestination: dest}}
+	job.Destination = stagingDest
+	job.Config.IncrementalStrategy = config.StrategyReplace
+	src.primaryKeysUnique = true
+	src.readCh = mustClosedRecords()
+
+	require.NoError(t, (&inPlaceReplaceStrategy{}).Execute(t.Context(), job))
+	require.Len(t, dest.writeCalls, 1)
+	require.Equal(t, []string{"id"}, dest.prepareCalls[0].PrimaryKeys)
+	require.Len(t, dest.swapCalls, 1)
+	require.Equal(t, dest.writeCalls[0].Table, dest.swapCalls[0][0])
+	require.Equal(t, job.Config.DestTable, dest.swapCalls[0][1])
+	require.True(t, strings.HasPrefix(dest.writeCalls[0].Table, "ds."), "staging %q must live in the target schema", dest.writeCalls[0].Table)
+	require.Empty(t, dest.truncateCalls)
+	require.Empty(t, stagingDest.insertCalls)
+	require.Empty(t, dest.mergeCalls)
+	require.Empty(t, job.Config.StagingDataset)
+}
+
+func TestInPlaceReplaceStrategy_Execute_MissingTargetKeepsQuotedSchema(t *testing.T) {
+	job, src, dest := minimalJob()
+	dest.tableSchemas = map[string]*schema.TableSchema{}
+	job.Destination = &truncateCapableDestination{fakeDestination: dest}
+	job.Config.IncrementalStrategy = config.StrategyReplace
+	job.Config.DestTable = `"sales.eu".items`
+	src.primaryKeysUnique = true
+	src.readCh = mustClosedRecords()
+
+	require.NoError(t, (&inPlaceReplaceStrategy{}).Execute(t.Context(), job))
+	require.Len(t, dest.swapCalls, 1)
+	staging := dest.swapCalls[0][0]
+	require.Equal(t, []string{"sales.eu", strings.TrimPrefix(staging, `"sales.eu".`)}, tablename.Split(staging))
+}
+
+func TestInPlaceReplaceStrategy_Execute_MissingTargetWithUncertainKeysCopiesFromStaging(t *testing.T) {
+	job, src, dest := minimalJob()
+	dest.tableSchemas = map[string]*schema.TableSchema{}
+	job.Destination = &truncateCapableDestination{fakeDestination: dest}
+	job.Config.IncrementalStrategy = config.StrategyReplace
+	job.Config.IncrementalKey = "missing_column"
+	src.readCh = mustClosedRecords()
+
+	require.NoError(t, (&inPlaceReplaceStrategy{}).Execute(t.Context(), job))
+	require.Empty(t, dest.swapCalls)
+	require.Equal(t, []string{job.Config.DestTable}, dest.truncateCalls)
+	require.Len(t, dest.mergeCalls, 1)
+	require.Empty(t, dest.mergeCalls[0].IncrementalKey)
 }
 
 func TestInPlaceReplaceStrategy_Execute_KeylessRequiresStagingInsert(t *testing.T) {
