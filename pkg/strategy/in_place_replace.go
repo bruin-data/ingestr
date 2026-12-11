@@ -51,13 +51,20 @@ func (s *inPlaceReplaceStrategy) RequiresIncrementalKey() bool {
 }
 
 func (s *inPlaceReplaceStrategy) Execute(ctx context.Context, job *IngestionJob) error {
-	if job.Destination.SupportsAtomicSwap() {
+	if targetSchema, ok := missingTargetSwapSchema(job); ok {
 		existing, err := job.Destination.GetTableSchema(ctx, job.Config.DestTable)
 		if err != nil {
 			return fmt.Errorf("failed to inspect destination table: %w", err)
 		}
 		if existing == nil {
 			output.Statusf("[REPLACE] %s | Destination table does not exist; loading via staging swap\n", time.Now().Format("15:04:05"))
+			// Staging in the target schema makes the table pick up that
+			// schema's default privileges, which a later SET SCHEMA would not.
+			original := job.Config
+			swapConfig := *original
+			swapConfig.StagingDataset = targetSchema
+			job.Config = &swapConfig
+			defer func() { job.Config = original }()
 			return (&ReplaceStrategy{}).Execute(ctx, job)
 		}
 	}
@@ -66,6 +73,20 @@ func (s *inPlaceReplaceStrategy) Execute(ctx context.Context, job *IngestionJob)
 		return fmt.Errorf("destination does not support in-place replace")
 	}
 	return s.executeWithStaging(ctx, job, truncator)
+}
+
+// missingTargetSwapSchema reports whether a missing target can be loaded with
+// a staging swap instead of a second copy from staging, and the schema to stage
+// in. The swap path is limited to loads that need no deduplication.
+func missingTargetSwapSchema(job *IngestionJob) (string, bool) {
+	if !job.Destination.SupportsAtomicSwap() || job.Config.HardDeletesCDC() {
+		return "", false
+	}
+	if len(job.Config.PrimaryKeys) > 0 && !effectivePrimaryKeysGuaranteedUnique(job) {
+		return "", false
+	}
+	_, targetSchema, _ := splitCatalogSchemaTable(job.Config.DestTable)
+	return targetSchema, targetSchema != ""
 }
 
 func (s *inPlaceReplaceStrategy) executeWithStaging(ctx context.Context, job *IngestionJob, truncator destination.TruncateCapable) error {
