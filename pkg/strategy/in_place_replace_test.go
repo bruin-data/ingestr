@@ -11,6 +11,7 @@ import (
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
+	"github.com/bruin-data/ingestr/pkg/tablename"
 	"github.com/stretchr/testify/require"
 )
 
@@ -188,6 +189,21 @@ func TestInPlaceReplaceStrategy_Execute_MissingTargetSwapsStaging(t *testing.T) 
 	require.Empty(t, stagingDest.insertCalls)
 	require.Empty(t, dest.mergeCalls)
 	require.Empty(t, job.Config.StagingDataset)
+}
+
+func TestInPlaceReplaceStrategy_Execute_MissingTargetKeepsQuotedSchema(t *testing.T) {
+	job, src, dest := minimalJob()
+	dest.tableSchemas = map[string]*schema.TableSchema{}
+	job.Destination = &truncateCapableDestination{fakeDestination: dest}
+	job.Config.IncrementalStrategy = config.StrategyReplace
+	job.Config.DestTable = `"sales.eu".items`
+	src.primaryKeysUnique = true
+	src.readCh = mustClosedRecords()
+
+	require.NoError(t, (&inPlaceReplaceStrategy{}).Execute(t.Context(), job))
+	require.Len(t, dest.swapCalls, 1)
+	staging := dest.swapCalls[0][0]
+	require.Equal(t, []string{"sales.eu", strings.TrimPrefix(staging, `"sales.eu".`)}, tablename.Split(staging))
 }
 
 func TestInPlaceReplaceStrategy_Execute_MissingTargetWithUncertainKeysCopiesFromStaging(t *testing.T) {

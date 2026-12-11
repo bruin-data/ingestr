@@ -85,7 +85,7 @@ func missingTargetSwapSchema(job *IngestionJob) (string, bool) {
 	if len(job.Config.PrimaryKeys) > 0 && !effectivePrimaryKeysGuaranteedUnique(job) {
 		return "", false
 	}
-	_, targetSchema, _ := splitCatalogSchemaTable(job.Config.DestTable)
+	_, targetSchema, _ := splitCatalogSchemaTableRaw(job.Config.DestTable)
 	return targetSchema, targetSchema != ""
 }
 
