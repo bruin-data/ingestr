@@ -251,7 +251,7 @@ func TestCDCChunkStoreTableIdentitiesAndStartupEvolution(t *testing.T) {
 	require.Equal(t, compactSchemaFingerprint("fp-items-v1"), itemsID.LastCertifiedSchema)
 
 	// Simulate crash after startup evolution changed raw.items (v1 -> v2) and
-	// before checkpointResnapshot saved a new checkpoint. On restart, evolution
+	// before checkpointResnapshotStart saved a new checkpoint. On restart, evolution
 	// does not run again, yet TableIdentities recovers both the durable
 	// evolution intent (PreEvolutionIdentity == v1) AND LastCertifiedPhysical == v1
 	// across the interrupted BeginRun generation.

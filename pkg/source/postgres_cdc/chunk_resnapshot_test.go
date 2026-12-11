@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/jackc/pglogrepl"
@@ -485,7 +489,260 @@ func TestReconcileChunkStateAllowsStaleEvolutionIntentAfterCheckpointUpdated(t *
 	require.Empty(t, reconciled.resnapshot)
 }
 
-func TestChunkResnapshotEndToEndUpdatesCheckpointAndSkipsStaleWAL(t *testing.T) {
+func buildItemsTestBatch(t *testing.T, tableSchema *schema.TableSchema, ids []int64, notes []string, boundary pglogrepl.LSN) arrow.RecordBatch {
+	t.Helper()
+	arrowSchema := buildArrowSchema(tableSchema.Columns)
+	b := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	defer b.Release()
+	lsn := FormatLSN(boundary)
+	for i := range ids {
+		b.Field(0).(*array.Int64Builder).Append(ids[i])
+		b.Field(1).(*array.StringBuilder).Append(notes[i])
+		b.Field(2).(*array.StringBuilder).Append(lsn)
+		b.Field(3).(*array.BooleanBuilder).Append(false)
+		b.Field(4).(*array.TimestampBuilder).Append(arrow.Timestamp(1000))
+		b.Field(5).(*array.StringBuilder).Append("")
+	}
+	return b.NewRecordBatch()
+}
+
+type resnapshotRecordedEvents struct {
+	markers []source.RecordBatchResult
+	batches []struct {
+		table string
+		rows  int64
+	}
+	flushedTokens []source.CDCStateCommitToken
+}
+
+func startResnapshotConsumer(ctx context.Context, results <-chan source.RecordBatchResult) (*resnapshotRecordedEvents, <-chan error) {
+	rec := &resnapshotRecordedEvents{}
+	done := make(chan error, 1)
+	go func() {
+		for res := range results {
+			if res.Truncate {
+				rec.markers = append(rec.markers, res)
+			}
+			if res.Batch != nil {
+				rec.batches = append(rec.batches, struct {
+					table string
+					rows  int64
+				}{table: res.TableName, rows: res.Batch.NumRows()})
+				res.Batch.Release()
+			}
+			if res.CDCFlush {
+				tok, ok := res.CommitToken.(source.CDCStateCommitToken)
+				if !ok {
+					done <- nil
+					return
+				}
+				rec.flushedTokens = append(rec.flushedTokens, tok)
+				commit := tok.SourceCommitToken.(*chunkedCommit)
+				if err := commit.persist(ctx); err != nil {
+					done <- err
+					return
+				}
+				commit.ack.Do(func() { close(commit.done) })
+			}
+		}
+		done <- nil
+	}()
+	return rec, done
+}
+
+func TestChunkResnapshotSerialChunkedAndCrashResume(t *testing.T) {
+	ctx := t.Context()
+	store := &chunkIdentityTestStore{
+		chunkTestStore: newChunkTestStore(),
+		identities:     defaultTableIdentities(),
+	}
+	store.identity = "new-identity"
+	store.values[source.CDCChunkEvolutionIntentKey] = []byte(`{"version":1,"tables":{"public.items":{"dest_table":"raw.items","pre_identity":"dest-items-v1","post_identity":"dest-items-v1"}}}`)
+
+	initial := completedMultiTableChunkState("old-identity")
+	initial.Tables["public.anchor"].Initialized = true
+	initial.Tables["public.items"].Initialized = true
+	initialBytes, err := json.Marshal(initial)
+	require.NoError(t, err)
+	store.values[chunkStateKey] = initialBytes
+
+	tables := []source.SourceTableInfo{
+		makeChunkTestTable("public.anchor", "1001", "fp-anchor-v1"),
+		makeChunkTestTable("public.items", "2002", "fp-items-v2",
+			schema.Column{Name: "id", DataType: schema.TypeInt64},
+			schema.Column{Name: "note", DataType: schema.TypeString},
+		),
+	}
+	schemas := map[string]*schema.TableSchema{
+		"public.anchor": tables[0].Schema,
+		"public.items":  tables[1].Schema,
+	}
+
+	// Run 1: detects schema/OID change on public.items, initializes chunked
+	// resnapshot, copies Chunk 1 of 2, and crashes before Chunk 2.
+	reconciled, err := reconcileChunkState(initial, tables, store.identity, "serial", nil, store.identities)
+	require.NoError(t, err)
+	require.Len(t, reconciled.resnapshot, 1)
+	require.Equal(t, "public.items", reconciled.resnapshot[0].Name)
+
+	results1 := make(chan source.RecordBatchResult, 16)
+	rec1, done1 := startResnapshotConsumer(ctx, results1)
+	reader1 := &chunkReader{
+		tables:           tables,
+		options:          &source.CDCChunkedSnapshotOptions{Store: store, WALStaging: "inmemory", Execution: "serial", ChunkSize: 2, ChunkTimeout: 5 * time.Second, WALBufferBytes: 1 << 20},
+		state:            initial,
+		accum:            newBatchAccumulator(100, schemas),
+		results:          results1,
+		multi:            true,
+		targetIdentity:   store.identity,
+		tableIdentities:  store.identities,
+		resnapshotTables: reconciled.resnapshot,
+		floorLSNFn:       func(context.Context) (pglogrepl.LSN, error) { return 140, nil },
+	}
+	reader1.accum.durable = func() pglogrepl.LSN { return reader1.state.Applied }
+	defer func() { _ = reader1.accum.toast.close() }()
+
+	var run1ReadCalls int
+	reader1.readChunkFn = func(_ context.Context, table source.SourceTableInfo, _ string, after, upper []string, size, _ int, _ int64, _ time.Duration, consume func(arrow.RecordBatch) error) (snapshotChunk, error) {
+		run1ReadCalls++
+		require.Equal(t, "public.items", table.Name)
+		require.Empty(t, after)
+		require.Empty(t, upper)
+		require.Equal(t, 2, size)
+		batch := buildItemsTestBatch(t, table.Schema, []int64{1, 2}, []string{"a", "b"}, 145)
+		defer batch.Release()
+		require.NoError(t, consume(batch))
+		return snapshotChunk{LastKey: []string{"2"}, UpperKey: []string{"4"}, Boundary: 145, Done: false, Rows: 2}, nil
+	}
+
+	require.NoError(t, reader1.prepareResnapshot(ctx, true))
+	require.False(t, reader1.state.SnapshotComplete)
+	require.True(t, reader1.state.Tables["public.anchor"].Done)
+	require.False(t, reader1.state.Tables["public.anchor"].Initialized, "untouched completed tables must have Initialized cleared when re-entering serial copy")
+	require.False(t, reader1.state.Tables["public.items"].Done)
+	require.Equal(t, FormatLSN(140), reader1.state.Tables["public.items"].Boundary)
+	require.Equal(t, FormatLSN(140), reader1.state.Tables["public.items"].ReplayFrom)
+
+	require.NoError(t, reader1.emitInitializationMarkers(ctx, true))
+	require.NoError(t, reader1.checkpointResnapshotStart(ctx))
+	require.NoError(t, reader1.copySerialChunk(ctx, tables[1]))
+	close(results1)
+	require.NoError(t, <-done1)
+
+	require.Equal(t, 1, run1ReadCalls)
+	require.Len(t, rec1.markers, 1, "only the changed table must be truncated")
+	require.Equal(t, "public.items", rec1.markers[0].TableName)
+	require.False(t, rec1.markers[0].CDCSnapshotResumed)
+	rawIntent, err := store.Load(ctx, source.CDCChunkEvolutionIntentKey)
+	require.NoError(t, err)
+	require.Nil(t, rawIntent, "evolution intent must be cleared once resnapshot start checkpoint commits")
+
+	midState, err := loadChunkState(ctx, store)
+	require.NoError(t, err)
+	require.Equal(t, "new-identity", midState.Identity)
+	require.False(t, midState.SnapshotComplete)
+	require.Equal(t, pglogrepl.LSN(100), midState.Applied)
+	require.False(t, midState.Tables["public.items"].Done)
+	require.True(t, midState.Tables["public.items"].Initialized)
+	require.Equal(t, []string{"2"}, midState.Tables["public.items"].After)
+	require.Equal(t, []string{"4"}, midState.Tables["public.items"].Upper)
+	require.Equal(t, FormatLSN(140), midState.Tables["public.items"].ReplayFrom)
+	require.True(t, midState.Tables["public.anchor"].Done)
+	require.False(t, midState.Tables["public.anchor"].Initialized)
+
+	// Run 2 (crash recovery after Chunk 1): must NOT resnapshot from scratch or
+	// re-truncate public.items; must resume from After=["2"] and preserve ReplayFrom.
+	reconciled2, err := reconcileChunkState(midState, tables, store.identity, "serial", nil, store.identities)
+	require.NoError(t, err)
+	require.Empty(t, reconciled2.resnapshot)
+	require.Equal(t, map[string]string{"public.items": FormatLSN(140)}, midState.replayPositions())
+	require.Equal(t, map[string]pglogrepl.LSN{"public.items": 140}, midState.staleRelationsBefore())
+
+	results2 := make(chan source.RecordBatchResult, 16)
+	rec2, done2 := startResnapshotConsumer(ctx, results2)
+	reader2 := &chunkReader{
+		tables:          tables,
+		options:         &source.CDCChunkedSnapshotOptions{Store: store, WALStaging: "inmemory", Execution: "serial", ChunkSize: 2, ChunkTimeout: 5 * time.Second, WALBufferBytes: 1 << 20},
+		state:           midState,
+		accum:           newBatchAccumulator(100, schemas),
+		results:         results2,
+		multi:           true,
+		targetIdentity:  store.identity,
+		tableIdentities: store.identities,
+	}
+	reader2.accum.durable = func() pglogrepl.LSN { return reader2.state.Applied }
+	defer func() { _ = reader2.accum.toast.close() }()
+
+	var run2ReadCalls int
+	reader2.readChunkFn = func(_ context.Context, table source.SourceTableInfo, _ string, after, upper []string, size, _ int, _ int64, _ time.Duration, consume func(arrow.RecordBatch) error) (snapshotChunk, error) {
+		run2ReadCalls++
+		require.Equal(t, "public.items", table.Name)
+		require.Equal(t, []string{"2"}, after, "resumed chunk read must continue from saved cursor")
+		require.Equal(t, []string{"4"}, upper)
+		require.Equal(t, 2, size)
+		batch := buildItemsTestBatch(t, table.Schema, []int64{3, 4}, []string{"c", "d"}, 148)
+		defer batch.Release()
+		require.NoError(t, consume(batch))
+		return snapshotChunk{LastKey: []string{"4"}, UpperKey: []string{"4"}, Boundary: 148, Done: true, Rows: 2}, nil
+	}
+
+	require.NoError(t, reader2.emitInitializationMarkers(ctx, true))
+	require.NoError(t, reader2.copySerialChunk(ctx, tables[1]))
+	require.True(t, reader2.state.Tables["public.items"].Done)
+	require.False(t, reader2.state.SnapshotComplete)
+
+	// Replay WAL during serial catch-up:
+	// - pre-DDL TRUNCATE on public.items at LSN 120 (< 140) is skipped
+	// - untouched public.anchor TRUNCATE + INSERT at LSN 120 are allowed & applied
+	// - post-floor INSERT on public.items at LSN 150 (>= 140) is applied
+	require.NoError(t, reader2.apply(ctx, []DecodedChanges{
+		{TableName: "public.items", LSN: 120, Changes: []Change{{Operation: "TRUNCATE", LSN: 120}}},
+		{TableName: "public.anchor", LSN: 120, Changes: []Change{{Operation: "TRUNCATE", LSN: 120}, {Operation: "INSERT", LSN: 120, Values: []any{int64(99)}}}},
+		{TableName: "public.items", LSN: 150, Changes: []Change{{Operation: "INSERT", LSN: 150, Values: []any{int64(5), "after-ddl"}}}},
+	}))
+
+	// Final serial catch-up certification certifies ONLY public.items.
+	snapshots := make(map[string]string)
+	for name, tbl := range reader2.state.Tables {
+		if tbl.Initialized {
+			snapshots[name] = tbl.Boundary
+		}
+	}
+	reader2.state.SnapshotComplete = true
+	require.NoError(t, reader2.checkpoint(ctx, 160, snapshots))
+	close(results2)
+	require.NoError(t, <-done2)
+
+	require.Equal(t, 1, run2ReadCalls)
+	require.Len(t, rec2.markers, 2)
+	require.Equal(t, "public.items", rec2.markers[0].TableName)
+	require.True(t, rec2.markers[0].CDCSnapshotResumed, "resumed resnapshot must NOT re-truncate already-copied chunks")
+	require.False(t, rec2.markers[0].CDCWALTruncate)
+	require.Equal(t, FormatLSN(140), rec2.markers[0].CDCSnapshotPosition)
+	require.Equal(t, "new-identity", rec2.markers[0].CDCChunkedSnapshotIdentity)
+	require.Equal(t, "public.anchor", rec2.markers[1].TableName)
+	require.True(t, rec2.markers[1].CDCWALTruncate, "normal WAL truncate on untouched table must be preserved")
+
+	var certifiedToken *source.CDCStateCommitToken
+	for i := range rec2.flushedTokens {
+		if len(rec2.flushedTokens[i].SnapshotPositions) > 0 {
+			certifiedToken = &rec2.flushedTokens[i]
+			break
+		}
+	}
+	require.NotNil(t, certifiedToken, "serial completion must certify resnapshotted table in CDC_STATE")
+	require.Equal(t, map[string]string{"public.items": FormatLSN(140)}, certifiedToken.SnapshotPositions)
+	require.Equal(t, map[string]string{"public.items": "2002"}, certifiedToken.SnapshotIncarnations)
+	require.Equal(t, map[string]string{"public.items": "fp-items-v2"}, certifiedToken.SnapshotSchemas)
+
+	finalState, err := loadChunkState(ctx, store)
+	require.NoError(t, err)
+	require.True(t, finalState.SnapshotComplete)
+	require.Equal(t, pglogrepl.LSN(160), finalState.Applied)
+	require.Empty(t, finalState.Tables["public.items"].ReplayFrom)
+}
+
+func TestChunkResnapshotParallelJournalPreservationAndResume(t *testing.T) {
 	ctx := t.Context()
 	store := &chunkIdentityTestStore{
 		chunkTestStore: newChunkTestStore(),
@@ -502,7 +759,7 @@ func TestChunkResnapshotEndToEndUpdatesCheckpointAndSkipsStaleWAL(t *testing.T) 
 	store.values[chunkStateKey] = initialBytes
 
 	// Stage a pre-DDL WAL journal page that has not been replayed yet;
-	// checkpointResnapshot must NOT prune or advance Consumed past it.
+	// checkpointResnapshotStart must NOT prune or advance Consumed past it.
 	journal := &chunkJournal{store: store, epoch: initial.Epoch}
 	require.NoError(t, journal.load(ctx, 0))
 	require.NoError(t, journal.append(ctx, []DecodedChanges{
@@ -525,6 +782,10 @@ func TestChunkResnapshotEndToEndUpdatesCheckpointAndSkipsStaleWAL(t *testing.T) 
 			schema.Column{Name: "note", DataType: schema.TypeString},
 		),
 	}
+	schemas := map[string]*schema.TableSchema{
+		"public.anchor": tables[0].Schema,
+		"public.items":  tables[1].Schema,
+	}
 
 	reconciled, err := reconcileChunkState(initial, tables, store.identity, "parallel", nil, store.identities)
 	require.NoError(t, err)
@@ -532,13 +793,10 @@ func TestChunkResnapshotEndToEndUpdatesCheckpointAndSkipsStaleWAL(t *testing.T) 
 	require.Equal(t, "public.items", reconciled.resnapshot[0].Name)
 
 	results := make(chan source.RecordBatchResult, 16)
-	schemas := map[string]*schema.TableSchema{
-		"public.anchor": tables[0].Schema,
-		"public.items":  tables[1].Schema,
-	}
+	rec, consumerDone := startResnapshotConsumer(ctx, results)
 	reader := &chunkReader{
 		tables:           tables,
-		options:          &source.CDCChunkedSnapshotOptions{Store: store, WALStaging: "destination", Execution: "parallel", ChunkSize: 100, WALBufferBytes: 1 << 20},
+		options:          &source.CDCChunkedSnapshotOptions{Store: store, WALStaging: "destination", Execution: "parallel", ChunkSize: 2, ChunkTimeout: 5 * time.Second, WALBufferBytes: 1 << 20},
 		state:            initial,
 		journal:          journal,
 		accum:            newBatchAccumulator(100, schemas),
@@ -547,112 +805,252 @@ func TestChunkResnapshotEndToEndUpdatesCheckpointAndSkipsStaleWAL(t *testing.T) 
 		targetIdentity:   store.identity,
 		tableIdentities:  store.identities,
 		resnapshotTables: reconciled.resnapshot,
+		floorLSNFn:       func(context.Context) (pglogrepl.LSN, error) { return 140, nil },
 	}
 	reader.accum.durable = func() pglogrepl.LSN { return reader.state.Applied }
 	defer func() { _ = reader.accum.toast.close() }()
 
-	var resnapshotted []string
-	reader.resnapshotFn = func(_ context.Context, _ string, targets []source.SourceTableInfo) (map[string]pglogrepl.LSN, error) {
-		out := make(map[string]pglogrepl.LSN, len(targets))
-		for _, target := range targets {
-			resnapshotted = append(resnapshotted, target.Name)
-			out[target.Name] = 140
+	reader.readChunkFn = func(_ context.Context, table source.SourceTableInfo, _ string, after, _ []string, _ int, _ int, _ int64, _ time.Duration, consume func(arrow.RecordBatch) error) (snapshotChunk, error) {
+		if len(after) == 0 {
+			batch := buildItemsTestBatch(t, table.Schema, []int64{1, 2}, []string{"a", "b"}, 145)
+			defer batch.Release()
+			require.NoError(t, consume(batch))
+			return snapshotChunk{LastKey: []string{"2"}, UpperKey: []string{"4"}, Boundary: 145, Done: false, Rows: 2}, nil
 		}
-		return out, nil
+		batch := buildItemsTestBatch(t, table.Schema, []int64{3, 4}, []string{"c", "d"}, 165)
+		defer batch.Release()
+		require.NoError(t, consume(batch))
+		return snapshotChunk{LastKey: []string{"4"}, UpperKey: []string{"4"}, Boundary: 165, Done: true, Rows: 2}, nil
 	}
 
-	// Consumer goroutine acknowledges commit tokens and records emitted batches.
-	type emittedBatch struct {
-		table string
-		rows  int64
-	}
-	var flushedTokens []source.CDCStateCommitToken
-	var batches []emittedBatch
-	consumerDone := make(chan error, 1)
-	go func() {
-		for res := range results {
-			if res.Batch != nil {
-				batches = append(batches, emittedBatch{table: res.TableName, rows: res.Batch.NumRows()})
-				res.Batch.Release()
-			}
-			if res.CDCFlush {
-				tok, ok := res.CommitToken.(source.CDCStateCommitToken)
-				if !ok {
-					consumerDone <- nil
-					return
-				}
-				flushedTokens = append(flushedTokens, tok)
-				commit := tok.SourceCommitToken.(*chunkedCommit)
-				if err := commit.persist(ctx); err != nil {
-					consumerDone <- err
-					return
-				}
-				commit.ack.Do(func() { close(commit.done) })
-			}
-		}
-		consumerDone <- nil
-	}()
+	require.NoError(t, reader.prepareResnapshot(ctx, false))
+	require.NoError(t, reader.emitInitializationMarkers(ctx, false))
+	require.NoError(t, reader.checkpointResnapshotStart(ctx))
 
-	require.NoError(t, reader.resnapshotChangedTables(ctx, "slot"))
-	require.Equal(t, []string{"public.items"}, resnapshotted, "only the changed table should be resnapshotted")
-	require.Len(t, flushedTokens, 1)
-	require.Equal(t, FormatLSN(100), flushedTokens[0].Position, "shared Applied LSN must not advance before WAL replay")
-	require.Equal(t, map[string]string{"public.items": FormatLSN(140)}, flushedTokens[0].SnapshotPositions)
-	require.Equal(t, map[string]string{"public.items": "2002"}, flushedTokens[0].SnapshotIncarnations)
-	require.Equal(t, map[string]string{"public.items": "fp-items-v2"}, flushedTokens[0].SnapshotSchemas)
-
-	// Verify durable checkpoint right after resnapshot (simulates crash before WAL catch-up).
-	midState, err := loadChunkState(ctx, store)
+	// Verify durable checkpoint right after resnapshot initialization:
+	// Consumed must remain 0 so unplayed WAL journal pages are preserved.
+	startState, err := loadChunkState(ctx, store)
 	require.NoError(t, err)
-	require.Equal(t, "new-identity", midState.Identity)
-	require.Equal(t, pglogrepl.LSN(100), midState.Applied)
-	require.Equal(t, uint64(0), midState.Consumed, "unplayed journal pages must not be pruned during resnapshot checkpoint")
-	require.Equal(t, FormatLSN(140), midState.Tables["public.items"].ReplayFrom)
-	require.True(t, midState.Tables["public.items"].Done)
-	require.False(t, midState.Tables["public.items"].Initialized)
+	require.Equal(t, "new-identity", startState.Identity)
+	require.Equal(t, pglogrepl.LSN(100), startState.Applied)
+	require.Equal(t, uint64(0), startState.Consumed, "unplayed journal pages must not be pruned during resnapshot start checkpoint")
+	require.Equal(t, FormatLSN(140), startState.Tables["public.items"].ReplayFrom)
+	require.False(t, startState.Tables["public.items"].Done)
+	require.True(t, startState.Tables["public.items"].Initialized)
 
-	// A crash-recovery restart must NOT resnapshot public.items again, while
-	// still preserving ReplayFrom.
-	recoveryReconciled, err := reconcileChunkState(midState.clone(), tables, store.identity, "parallel", nil, store.identities)
-	require.NoError(t, err)
-	require.Empty(t, recoveryReconciled.resnapshot)
-	require.Equal(t, map[string]string{"public.items": FormatLSN(140)}, midState.replayPositions())
-	require.Equal(t, map[string]pglogrepl.LSN{"public.items": 140}, midState.staleRelationsBefore())
+	// Chunk 1: read chunk, drain staged journal + post-floor WAL, checkpoint at LSN 160.
+	prefetch1 := reader.startChunkRead(ctx, tables[1], reader.state.Applied)
+	read1 := <-prefetch1.completed
+	prefetch1.cancel()
+	require.NoError(t, read1.err)
+	require.NoError(t, reader.emitChunk(ctx, tables[1], prefetch1, read1, &source.CDCChunkTiming{}, false))
+	require.NoError(t, closeChunkSpool(read1.spool))
 
 	// Replay the staged journal: pre-DDL TRUNCATE on public.items at LSN 120 (< 140)
 	// must be skipped, while public.anchor INSERT at LSN 120 must be applied.
-	require.NoError(t, journal.replay(ctx, reader.state.Consumed, func(groups []DecodedChanges) error {
-		return reader.apply(ctx, groups)
-	}))
-	// Apply post-snapshot WAL on public.items at LSN 150 (>= 140).
+	require.NoError(t, reader.drainCaptured(ctx))
+	// Apply post-floor WAL on public.items at LSN 150 (>= 140).
 	require.NoError(t, reader.apply(ctx, []DecodedChanges{
 		{
 			TableName: "public.items",
 			LSN:       150,
-			Changes:   []Change{{Operation: "INSERT", LSN: 150, Values: []any{int64(2), "after-ddl"}}},
+			Changes:   []Change{{Operation: "INSERT", LSN: 150, Values: []any{int64(5), "after-ddl"}}},
 		},
 	}))
-
-	// Final catch-up checkpoint at LSN 160 (>= 140) clears ReplayFrom.
+	reader.state.Tables["public.items"].Upper = read1.chunk.UpperKey
+	reader.state.Tables["public.items"].After = read1.chunk.LastKey
+	reader.state.Tables["public.items"].Done = read1.chunk.Done
 	require.NoError(t, reader.checkpoint(ctx, 160, nil))
+
+	midState, err := loadChunkState(ctx, store)
+	require.NoError(t, err)
+	require.Equal(t, pglogrepl.LSN(160), midState.Applied)
+	require.Equal(t, uint64(1), midState.Consumed)
+	require.Empty(t, midState.Tables["public.items"].ReplayFrom, "ReplayFrom must prune once Applied advances past floor")
+	require.Equal(t, []string{"2"}, midState.Tables["public.items"].After)
+	require.False(t, midState.Tables["public.items"].Done)
+	require.True(t, midState.Tables["public.items"].Initialized)
+
+	// Simulate crash after Chunk 1 and restart: must NOT resnapshot or re-truncate.
+	recoveryReconciled, err := reconcileChunkState(midState.clone(), tables, store.identity, "parallel", nil, store.identities)
+	require.NoError(t, err)
+	require.Empty(t, recoveryReconciled.resnapshot)
+
+	reader.state = midState
+	require.NoError(t, reader.emitInitializationMarkers(ctx, false))
+
+	// Chunk 2: finishes public.items and certifies it in CDC_STATE.
+	prefetch2 := reader.startChunkRead(ctx, tables[1], reader.state.Applied)
+	read2 := <-prefetch2.completed
+	prefetch2.cancel()
+	require.NoError(t, read2.err)
+	require.NoError(t, reader.emitChunk(ctx, tables[1], prefetch2, read2, &source.CDCChunkTiming{}, false))
+	require.NoError(t, closeChunkSpool(read2.spool))
+	reader.state.Tables["public.items"].Upper = read2.chunk.UpperKey
+	reader.state.Tables["public.items"].After = read2.chunk.LastKey
+	reader.state.Tables["public.items"].Done = read2.chunk.Done
+	require.NoError(t, reader.checkpoint(ctx, 170, map[string]string{"public.items": reader.state.Tables["public.items"].Boundary}))
 	close(results)
 	require.NoError(t, <-consumerDone)
 
-	require.ElementsMatch(t, []emittedBatch{
-		{table: "public.anchor", rows: 1},
-		{table: "public.items", rows: 1},
-	}, batches)
+	require.Len(t, rec.markers, 2)
+	require.Equal(t, "public.items", rec.markers[0].TableName)
+	require.False(t, rec.markers[0].CDCSnapshotResumed)
+	require.Equal(t, "public.items", rec.markers[1].TableName)
+	require.True(t, rec.markers[1].CDCSnapshotResumed, "restart after Chunk 1 must resume without re-truncating")
+
+	var certified *source.CDCStateCommitToken
+	for i := range rec.flushedTokens {
+		if len(rec.flushedTokens[i].SnapshotPositions) > 0 {
+			certified = &rec.flushedTokens[i]
+			break
+		}
+	}
+	require.NotNil(t, certified)
+	require.Equal(t, map[string]string{"public.items": FormatLSN(140)}, certified.SnapshotPositions)
+	require.Equal(t, map[string]string{"public.items": "2002"}, certified.SnapshotIncarnations)
+	require.Equal(t, map[string]string{"public.items": "fp-items-v2"}, certified.SnapshotSchemas)
+
+	var anchorRows, itemsRows int64
+	for _, b := range rec.batches {
+		switch b.table {
+		case "public.anchor":
+			anchorRows += b.rows
+		case "public.items":
+			itemsRows += b.rows
+		}
+	}
+	require.Equal(t, int64(1), anchorRows, "untouched table WAL must be preserved")
+	require.Equal(t, int64(5), itemsRows, "chunk 1 (2) + post-floor WAL (1) + chunk 2 (2)")
 
 	finalState, err := loadChunkState(ctx, store)
 	require.NoError(t, err)
-	require.Equal(t, pglogrepl.LSN(160), finalState.Applied)
-	require.Equal(t, uint64(1), finalState.Consumed)
+	require.Equal(t, pglogrepl.LSN(170), finalState.Applied)
+	require.True(t, finalState.Tables["public.items"].Done)
 	require.Empty(t, finalState.Tables["public.items"].ReplayFrom)
 
 	// Next run with identical tables and schemas must resume cleanly without resnapshotting.
 	nextRun, err := reconcileChunkState(finalState.clone(), tables, store.identity, "parallel", nil, store.identities)
 	require.NoError(t, err)
 	require.Empty(t, nextRun.resnapshot)
+}
+
+func TestChunkResnapshotCheckChangesAndCaptureFiltering(t *testing.T) {
+	state := completedMultiTableChunkState("new-identity")
+	state.Execution = "parallel"
+	state.SnapshotComplete = false
+	state.Tables["public.items"].Done = false
+	state.Tables["public.items"].Initialized = true
+	state.Tables["public.items"].ReplayFrom = FormatLSN(140)
+
+	r := &chunkReader{
+		state:   state,
+		options: &source.CDCChunkedSnapshotOptions{WALBufferBytes: 1 << 20},
+	}
+
+	// Pre-DDL TRUNCATE on resnapshotting table (< ReplayFrom) must be filtered out before checkChanges.
+	require.NoError(t, r.capture(t.Context(), []DecodedChanges{
+		{TableName: "public.items", LSN: 120, Changes: []Change{{Operation: "TRUNCATE", LSN: 120}}},
+	}))
+	require.Empty(t, r.pending)
+
+	// TRUNCATE on untouched already-Done table must NOT fail while another table resnapshots.
+	require.NoError(t, r.capture(t.Context(), []DecodedChanges{
+		{TableName: "public.anchor", LSN: 125, Changes: []Change{{Operation: "TRUNCATE", LSN: 125}}},
+	}))
+	require.Len(t, r.pending, 1)
+
+	// Post-floor TRUNCATE on resnapshotting table (>= ReplayFrom) must still fail closed.
+	err := r.capture(t.Context(), []DecodedChanges{
+		{TableName: "public.items", LSN: 150, Changes: []Change{{Operation: "TRUNCATE", LSN: 150}}},
+	})
+	require.ErrorContains(t, err, "truncated during bootstrap")
+}
+
+func TestChunkResnapshotResumesOtherUnfinishedTableWithTargetIdentity(t *testing.T) {
+	state := completedMultiTableChunkState("old-identity")
+	state.Execution = "parallel"
+	state.SnapshotComplete = false
+	state.Tables["public.orders"] = &chunkTableState{
+		Boundary:          FormatLSN(100),
+		Initialized:       true,
+		Done:              false,
+		After:             []string{"500"},
+		Incarnation:       "1003",
+		SchemaFingerprint: "fp-orders-v1",
+		PrimaryKeys:       []string{"id"},
+		DestTable:         "raw.orders",
+		DestIdentity:      "dest-orders-v1",
+	}
+	tables := []source.SourceTableInfo{
+		makeChunkTestTable("public.anchor", "1001", "fp-anchor-v1"),
+		makeChunkTestTable("public.items", "1002", "fp-items-v2"),
+		makeChunkTestTable("public.orders", "1003", "fp-orders-v1"),
+	}
+	identities := defaultTableIdentities()
+	identities["public.orders"] = source.CDCChunkTableIdentity{
+		DestTable:            "raw.orders",
+		PhysicalIdentity:     "dest-orders-v1",
+		PreEvolutionIdentity: "dest-orders-v1",
+	}
+
+	reconciled, err := reconcileChunkState(state, tables, "new-identity", "parallel", nil, identities)
+	require.NoError(t, err)
+	require.Len(t, reconciled.resnapshot, 1)
+	require.Equal(t, "public.items", reconciled.resnapshot[0].Name)
+
+	results := make(chan source.RecordBatchResult, 8)
+	r := &chunkReader{
+		tables:           tables,
+		state:            state,
+		results:          results,
+		multi:            true,
+		targetIdentity:   "new-identity",
+		tableIdentities:  identities,
+		resnapshotTables: reconciled.resnapshot,
+		floorLSNFn:       func(context.Context) (pglogrepl.LSN, error) { return 140, nil },
+	}
+	require.NoError(t, r.prepareResnapshot(t.Context(), false))
+	require.NoError(t, r.emitInitializationMarkers(t.Context(), false))
+	close(results)
+
+	var markers []source.RecordBatchResult
+	for res := range results {
+		markers = append(markers, res)
+	}
+	require.Len(t, markers, 2)
+	require.Equal(t, "public.items", markers[0].TableName)
+	require.False(t, markers[0].CDCSnapshotResumed)
+	require.Equal(t, "public.orders", markers[1].TableName)
+	require.True(t, markers[1].CDCSnapshotResumed)
+	require.Equal(t, "new-identity", markers[1].CDCChunkedSnapshotIdentity, "other unfinished tables must resume with reconciled target identity")
+}
+
+func TestChunkStartReadEnforcesResnapshotFloorBoundary(t *testing.T) {
+	table := makeChunkTestTable("public.items", "2002", "fp-items-v2",
+		schema.Column{Name: "id", DataType: schema.TypeInt64},
+		schema.Column{Name: "note", DataType: schema.TypeString},
+	)
+	state := completedMultiTableChunkState("new-identity")
+	state.Applied = 100
+	state.Tables["public.items"].Done = false
+	state.Tables["public.items"].Initialized = true
+	state.Tables["public.items"].Boundary = FormatLSN(140)
+	state.Tables["public.items"].ReplayFrom = FormatLSN(140)
+
+	r := &chunkReader{
+		tables:  []source.SourceTableInfo{table},
+		options: &source.CDCChunkedSnapshotOptions{ChunkSize: 10, ChunkTimeout: 5 * time.Second},
+		state:   state,
+		readChunkFn: func(context.Context, source.SourceTableInfo, string, []string, []string, int, int, int64, time.Duration, func(arrow.RecordBatch) error) (snapshotChunk, error) {
+			return snapshotChunk{Boundary: 130, Done: true}, nil
+		},
+	}
+
+	prefetch := r.startChunkRead(t.Context(), table, state.Applied)
+	read := <-prefetch.completed
+	prefetch.cancel()
+	require.ErrorContains(t, read.err, "precedes applied WAL")
 }
 
 func TestChunkInitializeFailsClosedOnSlotOrModeChangeEvenWithSchemaChange(t *testing.T) {

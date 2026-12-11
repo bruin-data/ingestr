@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/internal/output"
 	"github.com/bruin-data/ingestr/pkg/schema"
@@ -68,7 +69,8 @@ type chunkReader struct {
 	tableIdentities        map[string]source.CDCChunkTableIdentity
 	evolutionIntentCleared bool
 	resnapshotTables       []source.SourceTableInfo
-	resnapshotFn           func(ctx context.Context, slot string, tables []source.SourceTableInfo) (map[string]pglogrepl.LSN, error)
+	floorLSNFn             func(context.Context) (pglogrepl.LSN, error)
+	readChunkFn            func(ctx context.Context, table source.SourceTableInfo, slotName string, after, upper []string, size, pageSize int, maxBytes int64, timeout time.Duration, consume func(arrow.RecordBatch) error) (snapshotChunk, error)
 }
 
 func (s *PostgresCDCSource) readChunked(ctx context.Context, tables []source.SourceTableInfo, slot string, resumes map[string]string, opts source.ReadOptions, multi bool) (<-chan source.RecordBatchResult, error) {
@@ -144,14 +146,15 @@ func (r *chunkReader) run(ctx context.Context, slot string, resumes map[string]s
 	r.accum.byteLimit = r.options.WALBufferBytes
 	r.accum.durable = func() pglogrepl.LSN { return r.state.Applied }
 	defer func() { retErr = errors.Join(retErr, r.accum.toast.close()) }()
-	if len(r.resnapshotTables) > 0 {
-		if err := r.resnapshotChangedTables(ctx, slot); err != nil {
+	serial := chunkExecution(r.options.Execution) == "serial"
+	resnapshotting := len(r.resnapshotTables) > 0
+	if resnapshotting {
+		if err := r.prepareResnapshot(ctx, serial); err != nil {
 			return err
 		}
 	}
 	cfg := r.source.cdcConfig
 	cfg.SlotName = slot
-	serial := chunkExecution(r.options.Execution) == "serial"
 	filterPositions := r.state.replayPositions()
 	if fresh && !serial && len(resumes) > 0 {
 		filterPositions = resumes
@@ -170,22 +173,8 @@ func (r *chunkReader) run(ctx context.Context, slot string, resumes map[string]s
 		}
 	}
 
-	for _, table := range r.tables {
-		state := r.state.Tables[table.Name]
-		resumeSerial := serial && !r.state.SnapshotComplete && state.Initialized
-		if state.Done && !resumeSerial {
-			continue
-		}
-		marker := source.RecordBatchResult{TableName: table.Name, Truncate: true}
-		if state.Initialized {
-			marker.CDCSnapshotResumed = true
-			marker.CDCSnapshotPosition = state.Boundary
-			marker.CDCChunkedSnapshotIdentity = r.state.Identity
-		}
-		if err := r.emit(ctx, marker); err != nil {
-			return err
-		}
-		state.Initialized = true
+	if err := r.emitInitializationMarkers(ctx, serial); err != nil {
+		return err
 	}
 	if fresh {
 		// No WAL beyond the initial boundary is released until the reset and
@@ -195,6 +184,13 @@ func (r *chunkReader) run(ctx context.Context, slot string, resumes map[string]s
 			return err
 		}
 		r.clearEvolutionIntent(ctx)
+	} else if resnapshotting {
+		// Persist the per-table truncation and resnapshot state before reading
+		// chunks so a restart resumes without re-truncating, while leaving any
+		// unplayed destination journal pages intact until replay.
+		if err := r.checkpointResnapshotStart(ctx); err != nil {
+			return err
+		}
 	}
 	if r.journal != nil && r.state.complete() {
 		if err := r.journal.replay(ctx, r.state.Consumed, func(groups []DecodedChanges) error { return r.apply(ctx, groups) }); err != nil {
@@ -356,13 +352,16 @@ func logChunkTiming(table string, prefetch *chunkPrefetch, chunk snapshotChunk, 
 
 func (r *chunkReader) checkChanges(groups []DecodedChanges) error {
 	for _, group := range groups {
+		if !r.state.tableBootstrapping(group.TableName) {
+			continue
+		}
 		for _, change := range group.Changes {
-			if change.Operation == "TRUNCATE" && !r.state.bootstrapComplete() {
+			if change.Operation == "TRUNCATE" {
 				return fmt.Errorf("table %s was truncated during bootstrap; restart with --full-refresh", group.TableName)
 			}
 			if change.Operation == "UPDATE" {
 				for i := range change.Values {
-					if columnIsUnchanged(change, i) && resolveColumnValueBase(change, i) == nil && !r.state.bootstrapComplete() {
+					if columnIsUnchanged(change, i) && resolveColumnValueBase(change, i) == nil {
 						return fmt.Errorf("update of %s has an incomplete row image during bootstrap; configure REPLICA IDENTITY FULL and restart with --full-refresh", group.TableName)
 					}
 				}
@@ -373,6 +372,10 @@ func (r *chunkReader) checkChanges(groups []DecodedChanges) error {
 }
 
 func (r *chunkReader) capture(ctx context.Context, groups []DecodedChanges) error {
+	groups = r.filterReplayedGroups(groups)
+	if len(groups) == 0 {
+		return nil
+	}
 	if err := r.checkChanges(groups); err != nil {
 		return err
 	}
@@ -558,135 +561,106 @@ func (r *chunkReader) catchUp(ctx context.Context, timing *source.CDCChunkTiming
 	}
 }
 
-func (r *chunkReader) resnapshotChangedTables(ctx context.Context, slot string) error {
-	copyFn := r.resnapshotFn
-	if copyFn == nil {
-		copyFn = r.exportAndCopyResnapshotTables
+func (s *PostgresCDCSource) currentResnapshotFloorLSN(ctx context.Context) (pglogrepl.LSN, error) {
+	expr := "pg_current_wal_lsn()"
+	if s.standby {
+		expr = "pg_last_wal_replay_lsn()"
 	}
-	lsns, err := copyFn(ctx, slot, r.resnapshotTables)
+	var raw string
+	if err := s.queryPool.QueryRow(ctx, "SELECT "+expr+"::text").Scan(&raw); err != nil {
+		return 0, fmt.Errorf("failed to query current WAL LSN for resnapshot: %w", err)
+	}
+	lsn, err := pglogrepl.ParseLSN(raw)
+	if err != nil || lsn == 0 {
+		return 0, fmt.Errorf("invalid current WAL LSN %q for resnapshot", raw)
+	}
+	return lsn, nil
+}
+
+func (r *chunkReader) prepareResnapshot(ctx context.Context, serial bool) error {
+	if r.source != nil {
+		if err := r.source.requireSnapshotAllowed(); err != nil {
+			return err
+		}
+	}
+	floorFn := r.floorLSNFn
+	if floorFn == nil {
+		floorFn = r.source.currentResnapshotFloorLSN
+	}
+	floorLSN, err := floorFn(ctx)
 	if err != nil {
 		return err
 	}
-	snapshotPositions := make(map[string]string, len(r.resnapshotTables))
-	for _, table := range r.resnapshotTables {
-		snapshotLSN := lsns[table.Name]
-		if snapshotLSN == 0 {
-			return fmt.Errorf("resnapshot of %s completed without a snapshot LSN", table.Name)
+	floorLSN = max(floorLSN, r.state.Applied)
+	if serial && r.state.SnapshotComplete {
+		for _, entry := range r.state.Tables {
+			if entry != nil && entry.Done {
+				entry.Initialized = false
+			}
 		}
+		r.state.SnapshotComplete = false
+	}
+	pos := FormatLSN(floorLSN)
+	for _, table := range r.resnapshotTables {
+		output.Statusf("Resnapshotting %s in chunks after source schema or table change\n", table.Name)
 		state := r.state.Tables[table.Name]
 		if state == nil {
 			state = &chunkTableState{}
 			r.state.Tables[table.Name] = state
 		}
-		pos := FormatLSN(snapshotLSN)
 		state.After = nil
 		state.Upper = nil
 		state.Boundary = pos
 		state.ReplayFrom = pos
 		state.Initialized = false
-		state.Done = true
+		state.Done = false
 		ti, hasTI := r.tableIdentities[table.Name]
 		populateChunkTableMetadata(state, table, ti, hasTI)
-		snapshotPositions[table.Name] = pos
 	}
-	if err := r.checkpointResnapshot(ctx, snapshotPositions); err != nil {
-		return err
-	}
-	r.resnapshotTables = nil
 	return nil
 }
 
-func (r *chunkReader) exportAndCopyResnapshotTables(ctx context.Context, slot string, tables []source.SourceTableInfo) (map[string]pglogrepl.LSN, error) {
-	if err := r.source.requireSnapshotAllowed(); err != nil {
-		return nil, err
+func (r *chunkReader) emitInitializationMarkers(ctx context.Context, serial bool) error {
+	resumeIdentity := r.targetIdentity
+	if resumeIdentity == "" {
+		resumeIdentity = r.state.Identity
 	}
-	conn, err := r.source.openReplicationConn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = conn.Close(closeCtx)
-	}()
-
-	tempSlot := backfillSlotName(slot)
-	created, err := r.source.createLogicalSlot(ctx, conn, tempSlot, true)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create resnapshot slot: %w", err)
-	}
-	snapshotLSN, err := pglogrepl.ParseLSN(created.ConsistentPoint)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse resnapshot LSN: %w", err)
-	}
-	config.Debug("[CDC] Chunked resnapshot slot %s created at LSN %s (snapshot %s) for %d table(s)",
-		tempSlot, created.ConsistentPoint, created.SnapshotName, len(tables))
-
-	lsns := make(map[string]pglogrepl.LSN, len(tables))
-	for _, table := range tables {
-		output.Statusf("Resnapshotting %s after source schema or table change\n", table.Name)
-		if err := r.emit(ctx, source.RecordBatchResult{SnapshotInvalidation: &source.CDCSnapshotInvalidation{
-			TableName:   table.Name,
-			Incarnation: table.Incarnation,
-		}}); err != nil {
-			return nil, err
+	for _, table := range r.tables {
+		state := r.state.Tables[table.Name]
+		resumeSerial := serial && !r.state.SnapshotComplete && state.Initialized
+		if state.Done && !resumeSerial {
+			continue
 		}
-		snapshot := &Snapshot{
-			source:      r.source,
-			tableName:   table.Name,
-			tableSchema: table.Schema,
-			cdcConfig:   r.source.cdcConfig,
-			progress: source.CDCSnapshotProgress{
-				Incarnation:       table.Incarnation,
-				SchemaFingerprint: table.SchemaFingerprint,
-			},
+		marker := source.RecordBatchResult{TableName: table.Name, Truncate: true}
+		if state.Initialized {
+			marker.CDCSnapshotResumed = true
+			marker.CDCSnapshotPosition = state.Boundary
+			marker.CDCChunkedSnapshotIdentity = resumeIdentity
 		}
-		readOpts := r.opts
-		readOpts.CDCSnapshotReplace = true
-		tableResults := make(chan source.RecordBatchResult, 8)
-		go func() {
-			defer close(tableResults)
-			if err := snapshot.ReadWithSnapshot(ctx, created.SnapshotName, snapshotLSN, tableResults, readOpts, nil, nil); err != nil {
-				_ = sendResult(ctx, tableResults, source.RecordBatchResult{Err: err})
-			}
-		}()
-		for result := range tableResults {
-			if result.Err != nil {
-				return nil, fmt.Errorf("failed to resnapshot table %s: %w", table.Name, result.Err)
-			}
-			result.TableName = table.Name
-			if err := r.emit(ctx, result); err != nil {
-				drainRecordBatchResults(tableResults)
-				return nil, err
-			}
+		if err := r.emit(ctx, marker); err != nil {
+			return err
 		}
-		lsns[table.Name] = snapshotLSN
+		state.Initialized = true
 	}
-	return lsns, nil
+	return nil
 }
 
-// checkpointResnapshot certifies per-table resnapshots and persists their
-// updated checkpoint identity and ReplayFrom filters without advancing the
-// shared Applied LSN or pruning unplayed WAL journal pages.
-func (r *chunkReader) checkpointResnapshot(ctx context.Context, snapshots map[string]string) error {
+// checkpointResnapshotStart persists the initialized resnapshot state and
+// updated aggregate identity before chunk reads begin so a mid-resnapshot
+// restart resumes without re-truncating, while leaving any unplayed
+// destination journal pages intact until replay.
+func (r *chunkReader) checkpointResnapshotStart(ctx context.Context) error {
 	if err := r.flushAll(ctx); err != nil {
 		return err
 	}
 	persistedState := r.state.clone()
-	persistedState.Identity = r.targetIdentity
+	if r.targetIdentity != "" {
+		persistedState.Identity = r.targetIdentity
+	}
 	commit := &chunkedCommit{store: r.options.Store, state: persistedState, done: make(chan struct{})}
 	token := source.CDCStateCommitToken{
-		SourceCommitToken:    commit,
-		Position:             FormatLSN(r.state.Applied),
-		SnapshotPositions:    snapshots,
-		SnapshotIncarnations: tableIncarnations(r.tables),
-		SnapshotSchemas:      tableSchemaFingerprints(r.tables),
-	}
-	for table := range token.SnapshotIncarnations {
-		if _, ok := snapshots[table]; !ok {
-			delete(token.SnapshotIncarnations, table)
-			delete(token.SnapshotSchemas, table)
-		}
+		SourceCommitToken: commit,
+		Position:          FormatLSN(r.state.Applied),
 	}
 	if err := r.emit(ctx, source.RecordBatchResult{CDCFlush: true, CommitToken: token}); err != nil {
 		return err
@@ -697,6 +671,7 @@ func (r *chunkReader) checkpointResnapshot(ctx context.Context, snapshots map[st
 		return ctx.Err()
 	}
 	r.state.Identity = commit.state.Identity
+	r.resnapshotTables = nil
 	r.clearEvolutionIntent(ctx)
 	return nil
 }

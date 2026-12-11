@@ -34,12 +34,21 @@ type chunkPrefetch struct {
 func (r *chunkReader) startChunkRead(ctx context.Context, table source.SourceTableInfo, minimum pglogrepl.LSN) *chunkPrefetch {
 	ctx, cancel := context.WithCancel(ctx)
 	state := r.state.Tables[table.Name]
+	if state != nil && state.ReplayFrom != "" {
+		if floor, err := parseStoredPostgresLSN(state.ReplayFrom); err == nil && floor > minimum {
+			minimum = floor
+		}
+	}
 	prefetch := &chunkPrefetch{
 		started: time.Now(), after: slices.Clone(state.After),
 		completed: make(chan chunkReadResult, 1), cancel: cancel,
 	}
 	upper, slot := slices.Clone(state.Upper), r.state.Slot
 	pageSize, maxBytes := snapshotChunkPageLimits(r.opts.PageSize, r.options.ChunkSize, r.opts.MaxBatchBytes)
+	readFn := r.readChunkFn
+	if readFn == nil {
+		readFn = r.source.readSnapshotChunk
+	}
 	go func() {
 		spool, err := os.CreateTemp("", "ingestr-snapshot-chunk-*.arrow")
 		if err != nil {
@@ -47,7 +56,7 @@ func (r *chunkReader) startChunkRead(ctx context.Context, table source.SourceTab
 			return
 		}
 		writer := ipc.NewWriter(spool, ipc.WithSchema(buildArrowSchema(table.Schema.Columns)))
-		chunk, err := r.source.readSnapshotChunk(ctx, table, slot, prefetch.after, upper, r.options.ChunkSize, pageSize, maxBytes, r.options.ChunkTimeout, writer.Write)
+		chunk, err := readFn(ctx, table, slot, prefetch.after, upper, r.options.ChunkSize, pageSize, maxBytes, r.options.ChunkTimeout, writer.Write)
 		err = errors.Join(err, writer.Close())
 		if err == nil && chunk.Boundary < minimum {
 			err = fmt.Errorf("snapshot chunk boundary %s precedes applied WAL %s", chunk.Boundary, minimum)

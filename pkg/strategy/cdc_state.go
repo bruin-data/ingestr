@@ -606,7 +606,7 @@ func (m *CDCStateManager) destinationIncarnationForTable(ctx context.Context, de
 // ApplyStartupEvolution runs startup schema evolution for a chunked CDC table
 // while validating its pre-evolution physical destination identity and
 // recording any evolution-induced table recreation in the chunk store so a
-// crash before checkpointResnapshot still recovers on restart.
+// crash before checkpointResnapshotStart still recovers on restart.
 func (m *CDCStateManager) ApplyStartupEvolution(ctx context.Context, sourceTable, destTable string, apply func() error) error {
 	m.mu.Lock()
 	_, preDigest, preExists, err := m.destinationIncarnationForTable(ctx, destTable)

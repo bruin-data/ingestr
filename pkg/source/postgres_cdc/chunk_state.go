@@ -58,6 +58,20 @@ func (s *chunkBootstrapState) bootstrapComplete() bool {
 	return s.complete() && (s.Execution != "serial" || s.SnapshotComplete)
 }
 
+func (s *chunkBootstrapState) tableBootstrapping(name string) bool {
+	if s.bootstrapComplete() {
+		return false
+	}
+	table := s.Tables[name]
+	if table == nil {
+		return true
+	}
+	if !table.Done {
+		return true
+	}
+	return s.Execution == "serial" && !s.SnapshotComplete && table.Initialized
+}
+
 func (s *chunkBootstrapState) replayPositions() map[string]string {
 	positions := make(map[string]string)
 	for name, table := range s.Tables {
@@ -118,7 +132,7 @@ func loadChunkState(ctx context.Context, store source.CDCChunkStore) (*chunkBoot
 			return nil, fmt.Errorf("invalid chunked snapshot boundary for %s", name)
 		}
 		if table.ReplayFrom != "" {
-			if position, err := parseStoredPostgresLSN(table.ReplayFrom); err != nil || position == 0 || !table.Done || table.Initialized {
+			if position, err := parseStoredPostgresLSN(table.ReplayFrom); err != nil || position == 0 {
 				return nil, fmt.Errorf("invalid snapshot replay boundary for %s", name)
 			}
 		}
