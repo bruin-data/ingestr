@@ -6,6 +6,7 @@ import (
 	"io"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -25,7 +26,16 @@ type postgresRecordCopyStream struct {
 	trailerOffset  int
 	inputExhausted bool
 	batches        int
+	byteBudget     int64
+	encodedBytes   int64
 }
+
+// postgresCopyStreamByteBudget bounds the bytes sent per COPY statement.
+// A COPY that dirties more than PostgreSQL's 16MB bulk-write ring makes its
+// backend flush WAL and data pages itself before reusing buffers; short COPYs
+// leave that to the WAL writer and checkpointer. On a 298M-row load, 1-2MB was
+// ~25% faster than 4MB and ~40% faster than 8MB or unbounded streams.
+var postgresCopyStreamByteBudget int64 = 2 << 20
 
 func newPostgresRecordCopyStream(ctx context.Context, records <-chan source.RecordBatchResult, first arrow.RecordBatch, tableSchema *schema.TableSchema, typeMap *pgtype.Map, oids []uint32) (*postgresRecordCopyStream, error) {
 	stream := &postgresRecordCopyStream{
@@ -35,6 +45,7 @@ func newPostgresRecordCopyStream(ctx context.Context, records <-chan source.Reco
 		typeMap:      typeMap,
 		oids:         oids,
 		recordSchema: first.Schema(),
+		byteBudget:   postgresCopyStreamByteBudget,
 	}
 	if err := stream.setRecord(first); err != nil {
 		return nil, err
@@ -67,6 +78,7 @@ func (s *postgresRecordCopyStream) Read(p []byte) (int, error) {
 	for {
 		if s.current != nil {
 			n, err := s.current.Read(p)
+			s.encodedBytes += int64(n)
 			if err == nil {
 				return n, nil
 			}
@@ -76,6 +88,9 @@ func (s *postgresRecordCopyStream) Read(p []byte) (int, error) {
 			s.releaseCurrent()
 		}
 
+		if s.byteBudget > 0 && s.encodedBytes >= s.byteBudget {
+			s.inputExhausted = true
+		}
 		if !s.inputExhausted {
 			if err := s.nextRecord(); err != nil {
 				return 0, err
@@ -142,6 +157,10 @@ func (s *postgresRecordCopyStream) nextRecord() error {
 }
 
 func (s *postgresRecordCopyStream) setRecord(record arrow.RecordBatch) error {
+	record = s.splitToBudget(record)
+	if record == nil {
+		return nil
+	}
 	reader, ok := newArrowCopyReaderWithBoundaries(record, s.tableSchema, s.typeMap, s.oids, false, false)
 	if !ok {
 		record.Release()
@@ -159,4 +178,72 @@ func (s *postgresRecordCopyStream) releaseCurrent() {
 		s.currentRecord = nil
 	}
 	s.current = nil
+}
+
+// splitToBudget returns the leading rows of record that fit in the remaining
+// byte budget and defers the rest to the next COPY. The first record of a
+// stream always contributes at least one row.
+func (s *postgresRecordCopyStream) splitToBudget(record arrow.RecordBatch) arrow.RecordBatch {
+	if s.byteBudget <= 0 {
+		return record
+	}
+	rows := record.NumRows()
+	estimate := estimateCopyBytes(record)
+	remaining := s.byteBudget - s.encodedBytes
+	if estimate <= remaining || rows <= 1 && s.batches == 0 {
+		return record
+	}
+	fit := int64(float64(rows) * float64(max(remaining, 0)) / float64(estimate))
+	if fit < 1 {
+		if s.batches > 0 {
+			s.pending = &source.RecordBatchResult{Batch: record}
+			s.inputExhausted = true
+			return nil
+		}
+		fit = 1
+	}
+	head := record.NewSlice(0, fit)
+	s.pending = &source.RecordBatchResult{Batch: record.NewSlice(fit, rows)}
+	s.inputExhausted = true
+	record.Release()
+	return head
+}
+
+func estimateCopyBytes(record arrow.RecordBatch) int64 {
+	size := record.NumRows() * (2 + 4*record.NumCols())
+	for _, column := range record.Columns() {
+		size += estimateCopyColumnBytes(column)
+	}
+	return size
+}
+
+func estimateCopyColumnBytes(column arrow.Array) int64 {
+	n := column.Len()
+	if n == 0 {
+		return 0
+	}
+	switch arr := column.(type) {
+	case *array.String:
+		return offsetSpan(arr.ValueOffsets())
+	case *array.Binary:
+		return offsetSpan(arr.ValueOffsets())
+	case *array.LargeString:
+		return offsetSpan(arr.ValueOffsets())
+	case *array.LargeBinary:
+		return offsetSpan(arr.ValueOffsets())
+	}
+	if fixed, ok := column.DataType().(arrow.FixedWidthDataType); ok {
+		return int64(n) * int64(max(fixed.BitWidth()/8, 1))
+	}
+	var size int64
+	for _, buffer := range column.Data().Buffers() {
+		if buffer != nil {
+			size += int64(buffer.Len())
+		}
+	}
+	return size
+}
+
+func offsetSpan[T int32 | int64](offsets []T) int64 {
+	return int64(offsets[len(offsets)-1] - offsets[0])
 }

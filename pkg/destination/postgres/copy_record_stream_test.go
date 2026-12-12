@@ -125,3 +125,63 @@ func int32Record(t *testing.T, values ...int32) arrow.RecordBatch {
 func int32TableSchema() *schema.TableSchema {
 	return &schema.TableSchema{Columns: []schema.Column{{Name: "value", DataType: schema.TypeInt32}}}
 }
+
+func TestPostgresRecordCopyStreamSplitsRecordsAtByteBudget(t *testing.T) {
+	original := postgresCopyStreamByteBudget
+	postgresCopyStreamByteBudget = 10 * 8
+	t.Cleanup(func() { postgresCopyStreamByteBudget = original })
+
+	values := make([]int32, 25)
+	for i := range values {
+		values[i] = int32(i)
+	}
+	records := make(chan source.RecordBatchResult, 1)
+	records <- source.RecordBatchResult{Batch: int32Record(t, 100, 101)}
+	close(records)
+
+	var streamed []byte
+	var copies, rows int
+	next := int32Record(t, values...)
+	for next != nil {
+		stream, err := newPostgresRecordCopyStream(t.Context(), records, next, int32TableSchema(), pgtype.NewMap(), []uint32{pgtype.Int4OID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := io.ReadAll(stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream.Close()
+		copies++
+		if int64(len(encoded)) > postgresCopyStreamByteBudget+int64(len(postgresBinaryCopyHeader))+2 {
+			t.Fatalf("COPY %d encoded %d bytes, budget %d", copies, len(encoded), postgresCopyStreamByteBudget)
+		}
+		body := encoded[len(postgresBinaryCopyHeader) : len(encoded)-2]
+		rows += len(body) / 10
+		streamed = append(streamed, body...)
+
+		next = nil
+		if pending := stream.Pending(); pending != nil {
+			next = pending.Batch
+		} else if result, ok := <-records; ok {
+			next = result.Batch
+		}
+	}
+
+	all := int32Record(t, append(values, 100, 101)...)
+	defer all.Release()
+	reader, ok := newArrowCopyReaderWithBoundaries(all, int32TableSchema(), pgtype.NewMap(), []uint32{pgtype.Int4OID}, false, false)
+	if !ok {
+		t.Fatal("record did not support direct PostgreSQL COPY")
+	}
+	expected, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(streamed, expected) {
+		t.Fatalf("split COPY bytes differ from single-record encoding")
+	}
+	if rows != 27 || copies != 4 {
+		t.Fatalf("rows = %d, copies = %d; want 27 rows over 4 COPYs", rows, copies)
+	}
+}
