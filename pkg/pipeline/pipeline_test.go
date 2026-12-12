@@ -23,6 +23,7 @@ import (
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/destination/duckdb"
 	"github.com/bruin-data/ingestr/pkg/destination/hubspot"
+	icebergdest "github.com/bruin-data/ingestr/pkg/destination/iceberg"
 	"github.com/bruin-data/ingestr/pkg/destination/mssql"
 	postgresdest "github.com/bruin-data/ingestr/pkg/destination/postgres"
 	"github.com/bruin-data/ingestr/pkg/destination/salesforce"
@@ -1631,6 +1632,10 @@ func TestValidateCDCDeleteStrategyAfterResolution(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestValidateChangeTrackingDestinationAcceptsIceberg(t *testing.T) {
+	require.NoError(t, validateChangeTrackingDestination(icebergdest.NewDestination()))
 }
 
 func TestValidateChangeTrackingDestinationRequiresResumeProvider(t *testing.T) {
