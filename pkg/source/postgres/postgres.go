@@ -314,7 +314,7 @@ func (s *PostgresSource) read(ctx context.Context, table string, tableSchema *sc
 		return s.readQuery(ctx, table, columns, arrowSchema, batchSize, startTotal, readOpts)
 	}
 	discover := func(ctx context.Context, readOpts source.ReadOptions) (source.ExtractPartitionBounds, error) {
-		return s.discoverExtractPartitionBounds(ctx, table, readOpts)
+		return s.discoverExtractPartitionBounds(ctx, table, tableSchema, readOpts)
 	}
 
 	return source.ReadExtractPartitions(ctx, opts, tableSchema, read, discover)
@@ -376,15 +376,27 @@ func (s *PostgresSource) readQuery(ctx context.Context, table string, columns []
 	return results, nil
 }
 
-func (s *PostgresSource) discoverExtractPartitionBounds(ctx context.Context, table string, opts source.ReadOptions) (source.ExtractPartitionBounds, error) {
-	query := source.SQLExtractPartitionBoundsQuery(table, opts.ExtractPartitionBy, opts.IncrementalKey, opts.IncrementalKeyDataType, opts.IntervalStart, opts.IntervalEnd, quoteIdentifier, quoteTableName, source.DefaultSQLTimeFormat)
-
+func (s *PostgresSource) discoverExtractPartitionBounds(ctx context.Context, table string, tableSchema *schema.TableSchema, opts source.ReadOptions) (source.ExtractPartitionBounds, error) {
 	conn, release, err := s.acquireReadConnection(ctx)
 	if err != nil {
 		return source.ExtractPartitionBounds{}, fmt.Errorf("failed to acquire connection: %w", err)
 	}
 	defer release()
 
+	// COUNT(*) forces a full scan; MIN/MAX on an indexed NOT NULL column does not.
+	if opts.IncrementalKey == "" && postgresColumnIsNonNullable(tableSchema, opts.ExtractPartitionBy) {
+		query := fmt.Sprintf("SELECT MIN(%[1]s), MAX(%[1]s) FROM %[2]s", quoteIdentifier(opts.ExtractPartitionBy), quoteTableName(table))
+		var minValue, maxValue any
+		if err := conn.QueryRow(ctx, query).Scan(&minValue, &maxValue); err != nil {
+			return source.ExtractPartitionBounds{}, fmt.Errorf("failed to discover extract partition bounds: %w", err)
+		}
+		if minValue == nil || maxValue == nil {
+			return source.ExtractPartitionBounds{}, nil
+		}
+		return source.ExtractPartitionBoundsFromValues(opts.ExtractPartitionKind, minValue, maxValue, 1, 1)
+	}
+
+	query := source.SQLExtractPartitionBoundsQuery(table, opts.ExtractPartitionBy, opts.IncrementalKey, opts.IncrementalKeyDataType, opts.IntervalStart, opts.IntervalEnd, quoteIdentifier, quoteTableName, source.DefaultSQLTimeFormat)
 	var minValue, maxValue any
 	var totalCount, nonNullCount int64
 	if err := conn.QueryRow(ctx, query).Scan(&minValue, &maxValue, &totalCount, &nonNullCount); err != nil {
@@ -831,3 +843,15 @@ func convertUUIDValue(val interface{}) interface{} {
 }
 
 var _ source.Source = (*PostgresSource)(nil)
+
+func postgresColumnIsNonNullable(tableSchema *schema.TableSchema, columnName string) bool {
+	if tableSchema == nil {
+		return false
+	}
+	for _, column := range tableSchema.Columns {
+		if column.Name == columnName {
+			return !column.Nullable
+		}
+	}
+	return false
+}

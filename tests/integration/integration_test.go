@@ -174,6 +174,24 @@ func TestPostgresPartitionedExtraction(t *testing.T) {
 	assert.Equal(t, 1, oldCreatedRows)
 	assert.Equal(t, 0, excludedRows)
 
+	fullCfg := *cfg
+	fullCfg.DestTable = destSchema + ".orders_full_by_id"
+	fullCfg.IncrementalStrategy = config.StrategyReplace
+	fullCfg.IncrementalKey = ""
+	fullCfg.IntervalStart = nil
+	fullCfg.IntervalEnd = nil
+	fullCfg.ExtractPartitionBy = "id"
+	fullCfg.ExtractPartitionInterval = 0
+	fullCfg.ExtractPartitionNumericInterval = 4
+	require.NoError(t, pipeline.New(&fullCfg).Run(ctx))
+
+	var fullSum int
+	err = destDB.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*), COUNT(DISTINCT id), SUM(amount) FROM %s.orders_full_by_id`, destSchema)).Scan(&count, &distinctCount, &fullSum)
+	require.NoError(t, err)
+	assert.Equal(t, 9, count)
+	assert.Equal(t, 9, distinctCount)
+	assert.Equal(t, 450, fullSum)
+
 	autoCfg := *cfg
 	autoCfg.DestTable = destSchema + ".orders_by_id_auto"
 	autoCfg.ExtractPartitionBy = "id"

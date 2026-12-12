@@ -407,8 +407,42 @@ func (d *PostgresDestination) WriteParallel(ctx context.Context, records <-chan 
 	if firstErr != nil {
 		return fmt.Errorf("parallel write failed: %w", firstErr)
 	}
+	if opts.StagingTable && totalRows > 0 {
+		if err := d.flushAsyncCommits(ctx); err != nil {
+			return err
+		}
+	}
 
 	config.Debug("[DEST] Total: %d rows written in %v (%.0f rows/sec)", totalRows, time.Since(startTotal), float64(totalRows)/time.Since(startTotal).Seconds())
+	return nil
+}
+
+// Staging COPYs commit with synchronous_commit off, so a commit does not wait
+// for its own WAL flush while dozens of writers contend for WALWrite. Committing
+// one transaction synchronously after every writer is done flushes WAL past all
+// of their commits, so the staged rows are durable before WriteParallel returns.
+func beginAsyncCommitCopy(ctx context.Context, conn *pgconn.PgConn) error {
+	if _, err := conn.Exec(ctx, "BEGIN; SET LOCAL synchronous_commit TO OFF").ReadAll(); err != nil {
+		return fmt.Errorf("failed to begin COPY transaction: %w", err)
+	}
+	return nil
+}
+
+func finishAsyncCommitCopy(ctx context.Context, conn *pgconn.PgConn, copyErr error) error {
+	if copyErr != nil {
+		_, _ = conn.Exec(ctx, "ROLLBACK").ReadAll()
+		return copyErr
+	}
+	if _, err := conn.Exec(ctx, "COMMIT").ReadAll(); err != nil {
+		return fmt.Errorf("failed to commit COPY transaction: %w", err)
+	}
+	return nil
+}
+
+func (d *PostgresDestination) flushAsyncCommits(ctx context.Context) error {
+	if _, err := d.pool.Exec(ctx, "SELECT txid_current()"); err != nil {
+		return fmt.Errorf("failed to flush staged writes: %w", err)
+	}
 	return nil
 }
 
@@ -447,16 +481,28 @@ func (d *PostgresDestination) copyRecordGroup(ctx context.Context, record arrow.
 		return rows, 1, nil, err
 	}
 
+	if opts.StagingTable {
+		if err := beginAsyncCommitCopy(ctx, pgxConn.PgConn()); err != nil {
+			record.Release()
+			return 0, 0, nil, err
+		}
+	}
 	readCtx, cancelRead := context.WithCancel(ctx)
 	defer cancelRead()
 	stream, err := newPostgresRecordCopyStream(readCtx, records, record, opts.Schema, pgxConn.TypeMap(), plan.oids)
 	if err != nil {
+		if opts.StagingTable {
+			_ = finishAsyncCommitCopy(ctx, pgxConn.PgConn(), err)
+		}
 		return 0, 0, nil, err
 	}
 	defer stream.Close()
 	reader := newPostgresCopyReader(stream, cancelRead)
 	tag, err := pgxConn.PgConn().CopyFrom(readCtx, reader, plan.copySQL)
 	reader.Close()
+	if opts.StagingTable {
+		err = finishAsyncCommitCopy(ctx, pgxConn.PgConn(), err)
+	}
 	return tag.RowsAffected(), stream.Batches(), stream.Pending(), err
 }
 
