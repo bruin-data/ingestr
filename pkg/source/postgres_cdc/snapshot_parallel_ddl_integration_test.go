@@ -74,7 +74,7 @@ func TestParallelSnapshotLocksTablesUntilAllRangesFinish(t *testing.T) {
 					_, err := writer.Exec(ctx, "TRUNCATE "+table)
 					var pgErr *pgconn.PgError
 					if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
-						return fmt.Errorf("snapshot of %s allowed TRUNCATE between readers: %v", table, err)
+						return fmt.Errorf("snapshot of %s allowed TRUNCATE between readers: %w", table, err)
 					}
 					return nil
 				}

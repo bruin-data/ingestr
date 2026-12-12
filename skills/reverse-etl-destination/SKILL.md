@@ -56,12 +56,7 @@ These recur on every destination. Answer each with a doc link or a live test, no
 - **Does every docs claim have a live test behind it?** Test the untested ones before merge.
 
 ## Framework hooks
-- Implement `destination.ReverseETLDestination` (`IsReverseETL()`) — turns on RETL flags/strategies and drops the SQL-only checks (e.g. merge without a PK).
-- Capability markers, not hardcoding: `RequiresExplicitStrategy()`, `SupportsReplace/Append/Merge/DeleteInsert/SCD2Strategy()`, `SupportsAtomicSwap() = false`.
-- One strategy per table (CleverTap: profiles `merge`, events `append`): implement `FixedStrategy(table)`. The pipeline then runs that strategy even if the source picked another, and rejects `--full-refresh` or a different `--incremental-strategy` before reading.
-- Strategies go through `executeReverseETL`; each `Execute` checks `IsReverseETL` and delegates, each `Validate` calls `validateReverseETLReject`.
-- The write-nulls default is resolved once in `Pipeline.Run`, not per-strategy.
-- `PrepareTable` has no table to build — use it for config validation / object-type resolution instead (HubSpot checks unknown properties there).
+Implement `destination.ReverseETLDestination` and the capability markers in `pkg/destination/destination.go`; `pkg/destination/hubspot` shows the full set.
 
 ## Setup
 - Auth: reuse the source connection; the token needs write scopes on the target objects (plus schema-read for custom objects).
@@ -99,10 +94,6 @@ These recur on every destination. Answer each with a doc link or a live test, no
 ## Rate limiting
 - `WriteParallel` fans out batches concurrently — the destination still needs its own rate limiter to bound the real request rate; cap parallelism to what the API allows.
 - HubSpot uses a two-minute HTTP timeout per attempt and up to ten retries. Its serial and parallel writes share cancellation-aware workers: channel receives must select on cancellation, and failures must return without draining an open source. `executeReverseETL` cancels the source and performs a bounded drain after the destination returns; waiting for the source first can deadlock and hide an HTTP timeout.
-
-## Flags
-- `--reject-mode`: `fail` (default; write valid, then error) / `fail_fast` (stop at first) / `skip` (write valid, report, exit 0). Only per-record problems are skippable.
-- `--write-nulls`: clear vs omit for null cells. Pick a default, document it, apply it once in the pipeline (`config.ResolveWriteNulls`). Use a `...Set` bool so the default only kicks in when the flag is truly unset. Don't default it in two places.
 
 ## Rejections
 - Collect across batches, report at the end.
@@ -168,101 +159,7 @@ A run only counts if all of these hold:
 - **Clean up at the end.** Delete children before parents, and confirm the account is back to the start state so the next run is valid.
 
 ### Test matrix
-The numbered, run-by-run version of this matrix is [test-checklist.md](test-checklist.md). Run every row that applies and mark the rest N/A with a reason.
-
-Cover every row that applies to your API.
-
-#### Seeding and idempotency
-- Create parents, then children linked to them by the parent's external key.
-- Self-referencing lookup (Account.Parent).
-- A junction / many-to-many object (OpportunityContactRole).
-- A custom object with **every field type** the API has: text, long text, number, currency, percent, date, datetime, checkbox, picklist, multi-picklist, email, phone, url, lookup.
-- Re-run the same merge: record count unchanged, no duplicates.
-
-#### Strategies × match fields
-For each strategy (`merge`, `append`, `update`, `delete`, `replace`), match on each kind of field the API supports:
-- The external/unique key.
-- The server record id (the default for update/delete). Also test short-form ids if the API has them (Salesforce 15-character ids) and a malformed id.
-- A non-unique field, which should update or delete **every** match.
-- A case-insensitive lookup field (Email): match `ADA@EXAMPLE.COM` to `ada@example.com`.
-- A numeric key: `1001.00` must match a stored `1001`.
-- A lookup/reference field used as the match (delete junction rows by parent id).
-
-Edge rows in the same runs:
-- A key that doesn't exist (reject `NOT_FOUND` for update/delete, never create).
-- A row with a null key (skipped with a warning).
-- `append` re-run, which creates duplicates. That is expected and should be documented.
-- `append` onto an existing unique value: rejected per row and named by `--primary-key`; `append` with the match-field param fails before writing.
-- A delete the API refuses because of dependants (Salesforce `DELETE_FAILED` on a Contact with a Case).
-
-#### Nulls
-- `--write-nulls=false`: nulls are omitted and existing values stay.
-- Default: nulls clear the field. Verify the field is actually empty remotely.
-- Nulls are controlled by `--write-nulls` only. A dest-table `write_nulls=` param is refused as unknown; don't add per-table copies of run flags.
-- NaN / +Inf / -Inf floats follow the write-nulls rule. They are not sent as strings and must not be silently dropped.
-- An empty string vs null, if the API distinguishes them.
-
-#### Reject modes
-Use one source table with good rows and several kinds of bad row: a missing required field, a value that is too long, an unknown parent, plus a good create.
-- `fail` (default): good rows land, the run exits non-zero, and every reject is listed with its key.
-- `skip`: the same rows land, exit 0, rejects reported.
-- `fail_fast`: stops at the first failing request; later batches are not sent.
-- The same key twice in one run: the API's behaviour is reported with a hint that says what to fix.
-- Quota/storage errors abort regardless of reject mode. They must not produce one reject per row.
-
-#### Relationships
-- Link by the parent's external key, relink to another parent, unlink with null, and check that a null with `--write-nulls=false` leaves the link alone.
-- Link by the parent's raw record id.
-- Lookup through a non-External-ID unique field (`Owner.Email`, `Owner.Username`).
-- Lookups that can point to several object types: by id, by external key with the object named, and without the object (refused before writing).
-- For association APIs (HubSpot): link, unlink, a labelled type, and mirror per from-record.
-
-#### Column mapping and naming
-- `--columns dest::source` rename. `--primary-key` names the **renamed** column.
-- `--primary-key` naming the pre-rename column matches the same record: the pipeline renames the key too.
-- `--columns` with a type is refused (rename-only).
-- `--schema-naming` is ignored with a warning, and names are sent verbatim.
-- Upper/mixed-case source column names resolve to the API's field names.
-
-#### Values and types
-- Every type round-trips correctly. Check the stored value, not just "no error". Note the API's precision (Salesforce DateTime keeps whole seconds).
-- Bad values reject per row (bad picklist, unparseable date, text in a number) while good rows in the same batch land.
-- Writing to a formula/read-only field is refused before any write.
-
-#### Mirror / replace
-- v1 then v2: an update, a create, and removal of every record not in the source.
-- An empty source: the sweep is skipped with a warning.
-- A rejected row under `fail`: the sweep is skipped and the run fails. Under `skip`: the sweep runs, unless every row was rejected.
-- A row with no key is created and survives its own sweep.
-
-#### Alternate write path
-If there is a bulk/async path, re-run a representative subset through it: merge, update by a case-insensitive field, delete, replace, append, rejects, and clearing a field. Also:
-- Refuse options that can't work up front (bulk + `fail_fast`).
-- Results may come back unordered, so check each reject is attributed to the right key.
-- Check whether the bulk format has a reserved value with no escape (Salesforce CSV's `#N/A` means "clear"). Reject rows holding it as literal text; sending them silently clears the field.
-
-#### Volume
-- More rows than one request holds (several requests' worth) on every path, including create, update and delete.
-- Record wall time for REST vs bulk.
-- A long-running async job exercises the poll backoff: a bug that only shows up after minutes of polling won't appear in a 10-row test.
-
-#### Pre-flight validation
-Each case must fail **before any write**. Check that its keys don't exist afterwards.
-- Missing, unsupported or invalid strategy (none given, `delete+insert`, `scd2`).
-- Match-field problems: missing, the server id used for an upsert, not an External ID field, doesn't exist.
-- Key-column problems: missing `--primary-key`, composite `--primary-key`, `--primary-key` column not in the source, update with the default id match but no id column.
-- Unknown object; a display label passed instead of the API name, including a label that collides with another object's.
-- A source column that isn't a field; a read-only field; an unknown relationship in a dotted column.
-- An unknown dest-table param (including another destination's param name).
-- An invalid `--reject-mode`.
-
-#### Auth and URI
-- Every supported auth method, including a pre-minted access token.
-- An explicit older API version.
-- A wrong secret, an invalid token, a missing domain, an unknown auth method, an invalid load method, an API version that doesn't exist, and a missing password for a password flow. Each should fail **at connect** with a message naming the problem, not at the first write.
-
-#### Cleanup
-Snapshot every object through the source, then delete children before parents (activities, cases, opportunities, junctions, contacts, accounts). This doubles as a delete-at-scale test.
+Run every row of [test-checklist.md](test-checklist.md) that applies, and mark the rest N/A with a reason.
 
 ### Harness
 

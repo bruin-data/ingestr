@@ -174,7 +174,7 @@ func parseSolidGateURI(uri string) (string, string, error) {
 	rest = strings.TrimPrefix(rest, "?")
 	values, err := url.ParseQuery(rest)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to parse solidgate URI query parameters: %v", err)
+		return "", "", fmt.Errorf("failed to parse solidgate URI query parameters: %w", err)
 	}
 
 	publicKey := values.Get("public_key")

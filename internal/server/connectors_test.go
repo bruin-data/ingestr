@@ -164,7 +164,7 @@ func TestConnectorCatalogCoversRegisteredSchemes(t *testing.T) {
 			for _, scheme := range registeredSchemes(t, tc.dir, tc.registerFn) {
 				connector, ok := catalog[scheme]
 				if !ok {
-					t.Errorf("scheme %q is missing from connector catalog", scheme)
+					t.Errorf("scheme %q is missing from connector catalog; add it to GetConnectors in internal/server/connectors.go", scheme)
 					continue
 				}
 				if !tc.capable(connector) {
