@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sort"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -188,12 +189,12 @@ func (s *postgresRecordCopyStream) splitToBudget(record arrow.RecordBatch) arrow
 		return record
 	}
 	rows := record.NumRows()
-	estimate := estimateCopyBytes(record)
+	size := newCopySizeEstimator(record)
 	remaining := s.byteBudget - s.encodedBytes
-	if estimate <= remaining || rows <= 1 && s.batches == 0 {
+	if size.prefix(rows) <= remaining || rows <= 1 && s.batches == 0 {
 		return record
 	}
-	fit := int64(float64(rows) * float64(max(remaining, 0)) / float64(estimate))
+	fit := sort.Search(int(rows), func(k int) bool { return size.prefix(int64(k)+1) > remaining })
 	if fit < 1 {
 		if s.batches > 0 {
 			s.pending = &source.RecordBatchResult{Batch: record}
@@ -202,48 +203,63 @@ func (s *postgresRecordCopyStream) splitToBudget(record arrow.RecordBatch) arrow
 		}
 		fit = 1
 	}
-	head := record.NewSlice(0, fit)
-	s.pending = &source.RecordBatchResult{Batch: record.NewSlice(fit, rows)}
+	head := record.NewSlice(0, int64(fit))
+	s.pending = &source.RecordBatchResult{Batch: record.NewSlice(int64(fit), rows)}
 	s.inputExhausted = true
 	record.Release()
 	return head
 }
 
-func estimateCopyBytes(record arrow.RecordBatch) int64 {
-	size := record.NumRows() * (2 + 4*record.NumCols())
-	for _, column := range record.Columns() {
-		size += estimateCopyColumnBytes(column)
-	}
-	return size
+// copySizeEstimator approximates the binary COPY bytes of a record's first k
+// rows. Variable-width string and binary columns are measured exactly from
+// their offsets so skewed values cannot hide behind a batch average.
+type copySizeEstimator struct {
+	rows        int64
+	fixedPerRow int64
+	otherBytes  int64
+	variable    []func(k int64) int64
 }
 
-func estimateCopyColumnBytes(column arrow.Array) int64 {
-	n := column.Len()
-	if n == 0 {
-		return 0
-	}
-	switch arr := column.(type) {
-	case *array.String:
-		return offsetSpan(arr.ValueOffsets())
-	case *array.Binary:
-		return offsetSpan(arr.ValueOffsets())
-	case *array.LargeString:
-		return offsetSpan(arr.ValueOffsets())
-	case *array.LargeBinary:
-		return offsetSpan(arr.ValueOffsets())
-	}
-	if fixed, ok := column.DataType().(arrow.FixedWidthDataType); ok {
-		return int64(n) * int64(max(fixed.BitWidth()/8, 1))
-	}
-	var size int64
-	for _, buffer := range column.Data().Buffers() {
-		if buffer != nil {
-			size += int64(buffer.Len())
+func newCopySizeEstimator(record arrow.RecordBatch) copySizeEstimator {
+	e := copySizeEstimator{rows: record.NumRows(), fixedPerRow: 2 + 4*record.NumCols()}
+	for _, column := range record.Columns() {
+		switch arr := column.(type) {
+		case *array.String:
+			e.variable = append(e.variable, offsetPrefix(arr.ValueOffsets()))
+		case *array.Binary:
+			e.variable = append(e.variable, offsetPrefix(arr.ValueOffsets()))
+		case *array.LargeString:
+			e.variable = append(e.variable, offsetPrefix(arr.ValueOffsets()))
+		case *array.LargeBinary:
+			e.variable = append(e.variable, offsetPrefix(arr.ValueOffsets()))
+		default:
+			if fixed, ok := column.DataType().(arrow.FixedWidthDataType); ok {
+				e.fixedPerRow += int64(max(fixed.BitWidth()/8, 1))
+				continue
+			}
+			for _, buffer := range column.Data().Buffers() {
+				if buffer != nil {
+					e.otherBytes += int64(buffer.Len())
+				}
+			}
 		}
 	}
+	return e
+}
+
+func (e copySizeEstimator) prefix(k int64) int64 {
+	size := e.fixedPerRow * k
+	for _, column := range e.variable {
+		size += column(k)
+	}
+	if e.rows > 0 {
+		size += e.otherBytes * k / e.rows
+	}
 	return size
 }
 
-func offsetSpan[T int32 | int64](offsets []T) int64 {
-	return int64(offsets[len(offsets)-1] - offsets[0])
+func offsetPrefix[T int32 | int64](offsets []T) func(int64) int64 {
+	return func(k int64) int64 {
+		return int64(offsets[k] - offsets[0])
+	}
 }

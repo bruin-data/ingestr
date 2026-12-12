@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -183,5 +184,53 @@ func TestPostgresRecordCopyStreamSplitsRecordsAtByteBudget(t *testing.T) {
 	}
 	if rows != 27 || copies != 4 {
 		t.Fatalf("rows = %d, copies = %d; want 27 rows over 4 COPYs", rows, copies)
+	}
+}
+
+func TestPostgresRecordCopyStreamBudgetsSkewedStringRows(t *testing.T) {
+	original := postgresCopyStreamByteBudget
+	postgresCopyStreamByteBudget = 200
+	t.Cleanup(func() { postgresCopyStreamByteBudget = original })
+
+	values := make([]string, 0, 60)
+	for range 6 {
+		values = append(values, strings.Repeat("x", 80))
+	}
+	for range 54 {
+		values = append(values, "y")
+	}
+	builder := array.NewStringBuilder(memory.DefaultAllocator)
+	builder.AppendValues(values, nil)
+	column := builder.NewArray()
+	builder.Release()
+	record := array.NewRecordBatch(arrow.NewSchema([]arrow.Field{{Name: "value", Type: arrow.BinaryTypes.String}}, nil), []arrow.Array{column}, int64(len(values)))
+	column.Release()
+	tableSchema := &schema.TableSchema{Columns: []schema.Column{{Name: "value", DataType: schema.TypeString}}}
+	oids := []uint32{pgtype.TextOID}
+
+	records := make(chan source.RecordBatchResult)
+	close(records)
+	var copies int
+	for next := record; next != nil; {
+		stream, err := newPostgresRecordCopyStream(t.Context(), records, next, tableSchema, pgtype.NewMap(), oids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := io.ReadAll(stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream.Close()
+		copies++
+		if body := len(encoded) - len(postgresBinaryCopyHeader) - 2; int64(body) > postgresCopyStreamByteBudget {
+			t.Fatalf("COPY %d sent %d bytes, budget %d", copies, body, postgresCopyStreamByteBudget)
+		}
+		next = nil
+		if pending := stream.Pending(); pending != nil {
+			next = pending.Batch
+		}
+	}
+	if copies < 4 {
+		t.Fatalf("copies = %d, want the wide rows spread over several COPYs", copies)
 	}
 }
