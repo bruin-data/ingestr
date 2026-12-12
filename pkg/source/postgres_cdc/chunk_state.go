@@ -17,12 +17,17 @@ import (
 const chunkStateKey = "bootstrap"
 
 type chunkTableState struct {
-	After       []string `json:"after,omitempty"`
-	Upper       []string `json:"upper,omitempty"`
-	Boundary    string   `json:"boundary"`
-	ReplayFrom  string   `json:"replay_from,omitempty"`
-	Initialized bool     `json:"initialized"`
-	Done        bool     `json:"done"`
+	After             []string `json:"after,omitempty"`
+	Upper             []string `json:"upper,omitempty"`
+	Boundary          string   `json:"boundary"`
+	ReplayFrom        string   `json:"replay_from,omitempty"`
+	Initialized       bool     `json:"initialized"`
+	Done              bool     `json:"done"`
+	Incarnation       string   `json:"incarnation,omitempty"`
+	SchemaFingerprint string   `json:"schema_fingerprint,omitempty"`
+	PrimaryKeys       []string `json:"primary_keys,omitempty"`
+	DestTable         string   `json:"dest_table,omitempty"`
+	DestIdentity      string   `json:"dest_identity,omitempty"`
 }
 
 type chunkBootstrapState struct {
@@ -53,6 +58,20 @@ func (s *chunkBootstrapState) bootstrapComplete() bool {
 	return s.complete() && (s.Execution != "serial" || s.SnapshotComplete)
 }
 
+func (s *chunkBootstrapState) tableBootstrapping(name string) bool {
+	if s.bootstrapComplete() {
+		return false
+	}
+	table := s.Tables[name]
+	if table == nil {
+		return true
+	}
+	if !table.Done {
+		return true
+	}
+	return s.Execution == "serial" && !s.SnapshotComplete && table.Initialized
+}
+
 func (s *chunkBootstrapState) replayPositions() map[string]string {
 	positions := make(map[string]string)
 	for name, table := range s.Tables {
@@ -61,6 +80,30 @@ func (s *chunkBootstrapState) replayPositions() map[string]string {
 		}
 	}
 	return positions
+}
+
+func (s *chunkBootstrapState) staleRelationsBefore() map[string]pglogrepl.LSN {
+	lsns := make(map[string]pglogrepl.LSN)
+	for name, table := range s.Tables {
+		if table.ReplayFrom == "" {
+			continue
+		}
+		if pos, err := parseStoredPostgresLSN(table.ReplayFrom); err == nil && pos > 0 {
+			lsns[name] = pos
+		}
+	}
+	return lsns
+}
+
+func (s *chunkBootstrapState) pruneReachedReplayFilters() {
+	for _, table := range s.Tables {
+		if table == nil || table.ReplayFrom == "" {
+			continue
+		}
+		if pos, err := parseStoredPostgresLSN(table.ReplayFrom); err == nil && s.Applied >= pos {
+			table.ReplayFrom = ""
+		}
+	}
 }
 
 func loadChunkState(ctx context.Context, store source.CDCChunkStore) (*chunkBootstrapState, error) {
@@ -89,7 +132,7 @@ func loadChunkState(ctx context.Context, store source.CDCChunkStore) (*chunkBoot
 			return nil, fmt.Errorf("invalid chunked snapshot boundary for %s", name)
 		}
 		if table.ReplayFrom != "" {
-			if position, err := parseStoredPostgresLSN(table.ReplayFrom); err != nil || position == 0 || !table.Done || table.Initialized {
+			if position, err := parseStoredPostgresLSN(table.ReplayFrom); err != nil || position == 0 {
 				return nil, fmt.Errorf("invalid snapshot replay boundary for %s", name)
 			}
 		}
@@ -142,6 +185,7 @@ func (s *chunkBootstrapState) clone() *chunkBootstrapState {
 		table := *state
 		table.After = append([]string(nil), state.After...)
 		table.Upper = append([]string(nil), state.Upper...)
+		table.PrimaryKeys = append([]string(nil), state.PrimaryKeys...)
 		cloned.Tables[name] = &table
 	}
 	return &cloned

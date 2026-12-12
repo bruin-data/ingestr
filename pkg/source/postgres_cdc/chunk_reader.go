@@ -7,6 +7,8 @@ import (
 	"sort"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/internal/output"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
@@ -62,7 +64,13 @@ type chunkReader struct {
 	walRange         *chunkWALRange
 	// stageCatchUp marks WAL emitted by a finite run that is not inside a
 	// snapshot chunk. Those pages are staged and merged once at the barrier.
-	stageCatchUp bool
+	stageCatchUp           bool
+	targetIdentity         string
+	tableIdentities        map[string]source.CDCChunkTableIdentity
+	evolutionIntentCleared bool
+	resnapshotTables       []source.SourceTableInfo
+	floorLSNFn             func(context.Context) (pglogrepl.LSN, error)
+	readChunkFn            func(ctx context.Context, table source.SourceTableInfo, slotName string, after, upper []string, size, pageSize int, maxBytes int64, timeout time.Duration, consume func(arrow.RecordBatch) error) (snapshotChunk, error)
 }
 
 func (s *PostgresCDCSource) readChunked(ctx context.Context, tables []source.SourceTableInfo, slot string, resumes map[string]string, opts source.ReadOptions, multi bool) (<-chan source.RecordBatchResult, error) {
@@ -138,20 +146,25 @@ func (r *chunkReader) run(ctx context.Context, slot string, resumes map[string]s
 	r.accum.byteLimit = r.options.WALBufferBytes
 	r.accum.durable = func() pglogrepl.LSN { return r.state.Applied }
 	defer func() { retErr = errors.Join(retErr, r.accum.toast.close()) }()
+	serial := chunkExecution(r.options.Execution) == "serial"
+	resnapshotting := len(r.resnapshotTables) > 0
+	if resnapshotting {
+		if err := r.prepareResnapshot(ctx, serial); err != nil {
+			return err
+		}
+	}
 	cfg := r.source.cdcConfig
 	cfg.SlotName = slot
-	if !fresh {
-		// Ordinary CDC state can be ahead after a crash between its commit
-		// and the independent bootstrap checkpoint. Replay from the latter.
-		resumes = nil
+	filterPositions := r.state.replayPositions()
+	if fresh && !serial && len(resumes) > 0 {
+		filterPositions = resumes
 	}
-	serial := chunkExecution(r.options.Execution) == "serial"
-	if serial {
-		resumes = r.state.replayPositions()
-	}
-	r.repl, err = NewMultiTableReplicator(r.source, r.tables, cfg, start, &chunkResumeFilter{positions: resumes}, true, batchBarrier{})
+	r.repl, err = NewMultiTableReplicator(r.source, r.tables, cfg, start, &chunkResumeFilter{positions: filterPositions}, true, batchBarrier{})
 	if err != nil {
 		return err
+	}
+	if staleBefore := r.state.staleRelationsBefore(); len(staleBefore) > 0 {
+		r.repl.decoder.AllowStaleRelationsBefore(staleBefore)
 	}
 	defer func() { retErr = errors.Join(retErr, r.repl.Close(ctx)) }()
 	if !serial {
@@ -160,28 +173,22 @@ func (r *chunkReader) run(ctx context.Context, slot string, resumes map[string]s
 		}
 	}
 
-	for _, table := range r.tables {
-		state := r.state.Tables[table.Name]
-		resumeSerial := serial && !r.state.SnapshotComplete && state.Initialized
-		if state.Done && !resumeSerial {
-			continue
-		}
-		marker := source.RecordBatchResult{TableName: table.Name, Truncate: true}
-		if state.Initialized {
-			marker.CDCSnapshotResumed = true
-			marker.CDCSnapshotPosition = state.Boundary
-			marker.CDCChunkedSnapshotIdentity = r.state.Identity
-		}
-		if err := r.emit(ctx, marker); err != nil {
-			return err
-		}
-		state.Initialized = true
+	if err := r.emitInitializationMarkers(ctx, serial); err != nil {
+		return err
 	}
 	if fresh {
 		// No WAL beyond the initial boundary is released until the reset and
 		// independent bootstrap checkpoint have both become durable.
 		r.state.Identity = ""
 		if err := r.checkpoint(ctx, r.state.Applied, nil); err != nil {
+			return err
+		}
+		r.clearEvolutionIntent(ctx)
+	} else if resnapshotting {
+		// Persist the per-table truncation and resnapshot state before reading
+		// chunks so a restart resumes without re-truncating, while leaving any
+		// unplayed destination journal pages intact until replay.
+		if err := r.checkpointResnapshotStart(ctx); err != nil {
 			return err
 		}
 	}
@@ -345,13 +352,16 @@ func logChunkTiming(table string, prefetch *chunkPrefetch, chunk snapshotChunk, 
 
 func (r *chunkReader) checkChanges(groups []DecodedChanges) error {
 	for _, group := range groups {
+		if !r.state.tableBootstrapping(group.TableName) {
+			continue
+		}
 		for _, change := range group.Changes {
-			if change.Operation == "TRUNCATE" && !r.state.bootstrapComplete() {
+			if change.Operation == "TRUNCATE" {
 				return fmt.Errorf("table %s was truncated during bootstrap; restart with --full-refresh", group.TableName)
 			}
 			if change.Operation == "UPDATE" {
 				for i := range change.Values {
-					if columnIsUnchanged(change, i) && resolveColumnValueBase(change, i) == nil && !r.state.bootstrapComplete() {
+					if columnIsUnchanged(change, i) && resolveColumnValueBase(change, i) == nil {
 						return fmt.Errorf("update of %s has an incomplete row image during bootstrap; configure REPLICA IDENTITY FULL and restart with --full-refresh", group.TableName)
 					}
 				}
@@ -362,6 +372,10 @@ func (r *chunkReader) checkChanges(groups []DecodedChanges) error {
 }
 
 func (r *chunkReader) capture(ctx context.Context, groups []DecodedChanges) error {
+	groups = r.filterReplayedGroups(groups)
+	if len(groups) == 0 {
+		return nil
+	}
 	if err := r.checkChanges(groups); err != nil {
 		return err
 	}
@@ -409,6 +423,10 @@ func (r *chunkReader) drainCaptured(ctx context.Context) error {
 }
 
 func (r *chunkReader) apply(ctx context.Context, groups []DecodedChanges) error {
+	groups = r.filterReplayedGroups(groups)
+	if len(groups) == 0 {
+		return nil
+	}
 	if err := r.checkChanges(groups); err != nil {
 		return err
 	}
@@ -416,6 +434,35 @@ func (r *chunkReader) apply(ctx context.Context, groups []DecodedChanges) error 
 		r.accum.add(group.TableName, r.walRange.filter(group), group.LSN)
 	}
 	return r.flushReady(ctx)
+}
+
+func (r *chunkReader) filterReplayedGroups(groups []DecodedChanges) []DecodedChanges {
+	if r.state == nil || len(groups) == 0 {
+		return groups
+	}
+	var filtered []DecodedChanges
+	for i, group := range groups {
+		table := r.state.Tables[group.TableName]
+		skip := false
+		if table != nil && table.ReplayFrom != "" {
+			if pos, err := parseStoredPostgresLSN(table.ReplayFrom); err == nil && group.LSN < pos {
+				skip = true
+			}
+		}
+		if skip {
+			if filtered == nil {
+				filtered = append(make([]DecodedChanges, 0, len(groups)-1), groups[:i]...)
+			}
+			continue
+		}
+		if filtered != nil {
+			filtered = append(filtered, group)
+		}
+	}
+	if filtered != nil {
+		return filtered
+	}
+	return groups
 }
 
 func (r *chunkReader) flushReady(ctx context.Context) error {
@@ -514,12 +561,151 @@ func (r *chunkReader) catchUp(ctx context.Context, timing *source.CDCChunkTiming
 	}
 }
 
+func (s *PostgresCDCSource) currentResnapshotFloorLSN(ctx context.Context) (pglogrepl.LSN, error) {
+	expr := "pg_current_wal_lsn()"
+	if s.standby {
+		expr = "pg_last_wal_replay_lsn()"
+	}
+	var raw string
+	if err := s.queryPool.QueryRow(ctx, "SELECT "+expr+"::text").Scan(&raw); err != nil {
+		return 0, fmt.Errorf("failed to query current WAL LSN for resnapshot: %w", err)
+	}
+	lsn, err := pglogrepl.ParseLSN(raw)
+	if err != nil || lsn == 0 {
+		return 0, fmt.Errorf("invalid current WAL LSN %q for resnapshot", raw)
+	}
+	return lsn, nil
+}
+
+func (r *chunkReader) prepareResnapshot(ctx context.Context, serial bool) error {
+	if r.source != nil {
+		if err := r.source.requireSnapshotAllowed(); err != nil {
+			return err
+		}
+	}
+	floorFn := r.floorLSNFn
+	if floorFn == nil {
+		floorFn = r.source.currentResnapshotFloorLSN
+	}
+	floorLSN, err := floorFn(ctx)
+	if err != nil {
+		return err
+	}
+	floorLSN = max(floorLSN, r.state.Applied)
+	if serial && r.state.SnapshotComplete {
+		for _, entry := range r.state.Tables {
+			if entry != nil && entry.Done {
+				entry.Initialized = false
+			}
+		}
+		r.state.SnapshotComplete = false
+	}
+	pos := FormatLSN(floorLSN)
+	for _, table := range r.resnapshotTables {
+		output.Statusf("Resnapshotting %s in chunks after source schema or table change\n", table.Name)
+		state := r.state.Tables[table.Name]
+		if state == nil {
+			state = &chunkTableState{}
+			r.state.Tables[table.Name] = state
+		}
+		state.After = nil
+		state.Upper = nil
+		state.Boundary = pos
+		state.ReplayFrom = pos
+		state.Initialized = false
+		state.Done = false
+		ti, hasTI := r.tableIdentities[table.Name]
+		populateChunkTableMetadata(state, table, ti, hasTI)
+	}
+	return nil
+}
+
+func (r *chunkReader) emitInitializationMarkers(ctx context.Context, serial bool) error {
+	resumeIdentity := r.targetIdentity
+	if resumeIdentity == "" {
+		resumeIdentity = r.state.Identity
+	}
+	for _, table := range r.tables {
+		state := r.state.Tables[table.Name]
+		resumeSerial := serial && !r.state.SnapshotComplete && state.Initialized
+		if state.Done && !resumeSerial {
+			continue
+		}
+		marker := source.RecordBatchResult{TableName: table.Name, Truncate: true}
+		if state.Initialized {
+			marker.CDCSnapshotResumed = true
+			marker.CDCSnapshotPosition = state.Boundary
+			marker.CDCChunkedSnapshotIdentity = resumeIdentity
+		}
+		if err := r.emit(ctx, marker); err != nil {
+			return err
+		}
+		state.Initialized = true
+	}
+	return nil
+}
+
+// checkpointResnapshotStart persists the initialized resnapshot state and
+// updated aggregate identity before chunk reads begin so a mid-resnapshot
+// restart resumes without re-truncating, while leaving any unplayed
+// destination journal pages intact until replay.
+func (r *chunkReader) checkpointResnapshotStart(ctx context.Context) error {
+	if err := r.flushAll(ctx); err != nil {
+		return err
+	}
+	persistedState := r.state.clone()
+	if r.targetIdentity != "" {
+		persistedState.Identity = r.targetIdentity
+	}
+	commit := &chunkedCommit{store: r.options.Store, state: persistedState, done: make(chan struct{})}
+	token := source.CDCStateCommitToken{
+		SourceCommitToken: commit,
+		Position:          FormatLSN(r.state.Applied),
+	}
+	if err := r.emit(ctx, source.RecordBatchResult{CDCFlush: true, CommitToken: token}); err != nil {
+		return err
+	}
+	select {
+	case <-commit.done:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	r.state.Identity = commit.state.Identity
+	r.resnapshotTables = nil
+	r.clearEvolutionIntent(ctx)
+	return nil
+}
+
+func (r *chunkReader) clearEvolutionIntent(ctx context.Context) {
+	if r.evolutionIntentCleared || r.options == nil || r.options.Store == nil {
+		return
+	}
+	raw, err := r.options.Store.Load(ctx, source.CDCChunkEvolutionIntentKey)
+	if err != nil {
+		config.Debug("[CDC] Failed to check chunk evolution intent: %v", err)
+		return
+	}
+	if raw == nil {
+		r.evolutionIntentCleared = true
+		return
+	}
+	if err := r.options.Store.Delete(ctx, source.CDCChunkEvolutionIntentKey); err != nil {
+		config.Debug("[CDC] Failed to clear chunk evolution intent: %v", err)
+		return
+	}
+	r.evolutionIntentCleared = true
+}
+
 func (r *chunkReader) checkpoint(ctx context.Context, position pglogrepl.LSN, snapshots map[string]string, timings ...*source.CDCChunkTiming) error {
 	if err := r.flushAll(ctx); err != nil {
 		return err
 	}
 	previous := r.state.Consumed
 	r.state.Applied = max(r.state.Applied, position)
+	r.state.pruneReachedReplayFilters()
+	if r.repl != nil && r.repl.decoder != nil {
+		r.repl.decoder.AllowStaleRelationsBefore(r.state.staleRelationsBefore())
+	}
 	if r.journal != nil {
 		r.state.Consumed = r.journal.manifest.Tail
 	}
@@ -548,6 +734,9 @@ func (r *chunkReader) checkpoint(ctx context.Context, position pglogrepl.LSN, sn
 		return ctx.Err()
 	}
 	r.state.Identity = commit.state.Identity
+	if len(r.resnapshotTables) == 0 {
+		r.clearEvolutionIntent(ctx)
+	}
 	if err := r.cleanupRetiredEpochs(ctx); err != nil {
 		return fmt.Errorf("failed to retire replaced snapshot WAL: %w", err)
 	}
