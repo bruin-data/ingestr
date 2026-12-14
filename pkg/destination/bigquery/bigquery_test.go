@@ -815,14 +815,17 @@ func TestPrepareTableRejectsIncompatibleConcurrentCreateWinner(t *testing.T) {
 	}
 }
 
-func TestPrepareTableDropFirstRecreatesIncompatibleTable(t *testing.T) {
+func TestPrepareTableDropFirst(t *testing.T) {
 	tests := []struct {
-		name         string
-		existingType string
-		deleteStatus int
-		wantRecreate bool
-		wantErr      string
+		name            string
+		existingType    string
+		createForbidden bool
+		deleteStatus    int
+		wantRecreate    bool
+		wantErr         string
 	}{
+		{name: "new table needs no query job"},
+		{name: "create failure reaches writer", createForbidden: true, wantErr: "failed to create table"},
 		{name: "compatible table is reused", existingType: "INTEGER"},
 		{name: "incompatible table is recreated", existingType: "STRING", deleteStatus: http.StatusNoContent, wantRecreate: true},
 		{name: "delete error reaches writer", existingType: "STRING", deleteStatus: http.StatusForbidden, wantErr: "failed to drop table"},
@@ -855,7 +858,17 @@ func TestPrepareTableDropFirstRecreatesIncompatibleTable(t *testing.T) {
 					deleteCalls.Add(1)
 					w.WriteHeader(tt.deleteStatus)
 				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tables"):
-					createCalls.Add(1)
+					if createCalls.Add(1) == 1 {
+						if tt.createForbidden {
+							w.WriteHeader(http.StatusForbidden)
+							return
+						}
+						if tt.existingType != "" {
+							w.WriteHeader(http.StatusConflict)
+							_, _ = w.Write([]byte(`{"error":{"code":409,"message":"Already Exists: Table test-project:test-dataset.events","errors":[{"reason":"duplicate"}]}}`))
+							return
+						}
+					}
 					writeBigQueryTableMetadata(w, "INTEGER")
 				default:
 					http.NotFound(w, r)
@@ -879,19 +892,24 @@ func TestPrepareTableDropFirstRecreatesIncompatibleTable(t *testing.T) {
 			require.NotNil(t, errCh)
 			err = <-errCh
 
+			if tt.existingType == "" {
+				require.Empty(t, sql)
+				require.Zero(t, deleteCalls.Load())
+			} else {
+				require.Contains(t, sql, "TRUNCATE TABLE")
+			}
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
-				require.Zero(t, createCalls.Load())
+				require.Equal(t, int32(1), createCalls.Load())
 				return
 			}
 			require.NoError(t, err)
-			require.Contains(t, sql, "TRUNCATE TABLE")
 			want := int32(0)
 			if tt.wantRecreate {
 				want = 1
 			}
 			require.Equal(t, want, deleteCalls.Load())
-			require.Equal(t, want, createCalls.Load())
+			require.Equal(t, 1+want, createCalls.Load())
 		})
 	}
 }

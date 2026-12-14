@@ -922,8 +922,6 @@ func (d *BigQueryDestination) PrepareTable(ctx context.Context, opts destination
 
 	if opts.DropFirst {
 		// Run the entire DropFirst flow async to overlap with source reading.
-		// Optimistic TRUNCATE: fire TRUNCATE directly without checking Metadata first.
-		// If table doesn't exist, TRUNCATE fails and we fall back to CREATE.
 		tableSchema := opts.Schema
 		if opts.CDCMode {
 			tableSchema = makeNonPKColumnsNullable(opts.Schema, cdcKeyColumns)
@@ -933,6 +931,15 @@ func (d *BigQueryDestination) PrepareTable(ctx context.Context, opts destination
 		errCh := make(chan error, 1)
 		d.setPendingTableErr(tableKey, errCh)
 		go func() {
+			// Managed staging names are usually new. Only submit a TRUNCATE job for an existing table.
+			if err := tableRef.Create(ctx, metadata); err == nil {
+				errCh <- nil
+				return
+			} else if !isAlreadyExistsError(err) {
+				errCh <- fmt.Errorf("failed to create table: %w", err)
+				return
+			}
+
 			truncateSQL := fmt.Sprintf("TRUNCATE TABLE %s.%s.%s", quoteIdentifier(project), quoteIdentifier(dataset), quoteIdentifier(table))
 			config.Debug("[DEST] Truncating table: %s", opts.Table)
 			job, err := d.runQueryJobWithRetry(ctx, truncateSQL, "truncate")
