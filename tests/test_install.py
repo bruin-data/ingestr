@@ -7,6 +7,7 @@ from pathlib import Path
 import pty
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -21,7 +22,7 @@ BINARY = b"#!/bin/sh\necho executed > \"$ROOT/executed\"\n"
 class InstallerTest(unittest.TestCase):
     def run_install(self, *, platform="Linux", tty=False, digest="correct",
                     tags=("v1.2.3",), tool="sha256sum", failure="", downloader="curl",
-                    machine="x86_64", cancel_install=False):
+                    machine="x86_64", cancel_install=False, unzip=True):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             tools = root / "tools"
@@ -55,7 +56,7 @@ class InstallerTest(unittest.TestCase):
                 path = shutil.which(name)
                 self.assertIsNotNone(path, name)
                 (tools / name).symlink_to(path)
-            stub("uname", 'if [ "$1" = -s ]; then echo "$PLATFORM"; else echo "$MACHINE"; fi')
+            stub("uname", 'if [ "$1" = -s ]; then echo "$UNAME_S"; else echo "$MACHINE"; fi')
             stub("tput", "echo 0")
             stub(downloader, '''
 echo "$*" >> "$ROOT/requests"
@@ -71,10 +72,19 @@ case "$url" in
 esac
 if [ "$FAILURE" = download ]; then exit 22; fi
 ''')
-            extractor = "unzip" if windows else "tar"
-            real_extractor = shutil.which(extractor)
-            self.assertIsNotNone(real_extractor)
-            stub(extractor, f'echo extracted > "$ROOT/extracted"\nexec "{real_extractor}" "$@"')
+            if windows and not unzip:
+                stub("powershell.exe", f'''
+[ "$1" = -NoProfile ] && [ "$2" = -Command ]
+archive=$(echo "$3" | sed -n "s/^Expand-Archive -Force -LiteralPath '\\(.*\\)' -DestinationPath \\.$/\\1/p")
+[ -n "$archive" ]
+echo extracted > "$ROOT/extracted"
+"{sys.executable}" -I -m zipfile -e "$archive" .
+''')
+            else:
+                extractor = "unzip" if windows else "tar"
+                real_extractor = shutil.which(extractor)
+                self.assertIsNotNone(real_extractor)
+                stub(extractor, f'echo extracted > "$ROOT/extracted"\nexec "{real_extractor}" "$@"')
             if cancel_install:
                 (tools / "install").unlink()
                 stub("install", f'''
@@ -99,7 +109,7 @@ echo finished > "$ROOT/install-finished"
                 args += ["-s", value]
             args += list(tags)
             env = dict(os.environ, PATH=str(tools), ROOT=str(root), TMPDIR=str(tmp),
-                       HOME=str(root), SHELL="bruin-installer", PLATFORM=platform,
+                       HOME=str(root), SHELL="bruin-installer", UNAME_S=platform,
                        FAILURE=failure, TERM="xterm", MACHINE=machine)
             master = slave = None
             try:
@@ -159,6 +169,11 @@ echo finished > "$ROOT/install-finished"
                                  (hashlib.sha256(BINARY).hexdigest(), "sha256sum")):
                 with self.subTest(platform=platform, tty=tty, digest=digest, tool=tool):
                     self.run_install(platform=platform, tty=tty, digest=digest, tool=tool)
+
+    def test_windows_without_unzip_uses_powershell(self):
+        for failure in ("", "download"):
+            with self.subTest(failure=failure):
+                self.run_install(platform="MINGW64_NT", unzip=False, failure=failure)
 
     def test_strict_inputs(self):
         for digest in ("", "a" * 63, "a" * 65, "g" * 64, " " + "a" * 63,
