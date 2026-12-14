@@ -11,9 +11,7 @@ import (
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
 )
 
-// CopyValue creates a copy of values to avoid ADBC Arrow buffer lifetime issues.
-// ADBC uses memory-mapped Arrow buffers that may be freed when rows are closed.
-// All string and byte slice values must be copied before the rows are closed.
+// CopyValue copies strings and byte slices that need to outlive the driver buffers.
 func CopyValue(v interface{}) interface{} {
 	switch val := v.(type) {
 	case string:
@@ -117,21 +115,18 @@ func RowsToArrowBatch(rows *sql.Rows, arrowSchema *arrow.Schema, batchSize int, 
 	mem := memory.NewGoAllocator()
 	numFields := arrowSchema.NumFields()
 	builders := make([]array.Builder, numFields)
+	values := make([]any, numFields)
+	scanDest := make([]any, numFields)
 
 	for i, field := range arrowSchema.Fields() {
 		builders[i] = array.NewBuilder(mem, field.Type)
+		scanDest[i] = &values[i]
 	}
 
 	var rowCount int64
 	var accBytes int64
 	for rows.Next() {
-		// Create scan destinations
-		values := make([]interface{}, numFields)
-		for i := range values {
-			values[i] = new(interface{})
-		}
-
-		if err := rows.Scan(values...); err != nil {
+		if err := rows.Scan(scanDest...); err != nil {
 			for _, b := range builders {
 				b.Release()
 			}
@@ -139,12 +134,14 @@ func RowsToArrowBatch(rows *sql.Rows, arrowSchema *arrow.Schema, batchSize int, 
 		}
 
 		for i, val := range values {
-			actualVal := *val.(*interface{})
-			// CRITICAL: Copy values to avoid ADBC Arrow buffer lifetime issues
-			actualVal = NormalizeNestedValue(CopyValue(actualVal))
-			arrowconv.AppendValue(builders[i], actualVal)
+			if b, ok := val.([]byte); ok && b == nil {
+				val = nil
+			}
+			// Builders copy variable-length data before the next rows.Next call.
+			val = NormalizeNestedValue(val)
+			arrowconv.AppendValue(builders[i], val)
 			if maxBatchBytes > 0 {
-				accBytes += arrowconv.ValueBytes(actualVal)
+				accBytes += arrowconv.ValueBytes(val)
 			}
 		}
 		rowCount++

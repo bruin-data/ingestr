@@ -140,6 +140,7 @@ func (d *OracleDestination) directPathTable(ctx context.Context, table string) (
 	defer func() { _ = rows.Close() }()
 
 	var columns []directPathColumn
+	var lobColumns []string
 	for rows.Next() {
 		var (
 			col              directPathColumn
@@ -155,6 +156,10 @@ func (d *OracleDestination) directPathTable(ctx context.Context, table string) (
 		if hasDefault != 0 {
 			return "", "", nil, false, nil
 		}
+		switch col.dataType {
+		case "CLOB", "NCLOB", "BLOB":
+			lobColumns = append(lobColumns, col.name+" "+col.dataType)
+		}
 		col.nullable = nullable == "Y"
 		col.byteLen = int(byteLen.Int64)
 		col.charLen = int(charLen.Int64)
@@ -166,6 +171,12 @@ func (d *OracleDestination) directPathTable(ctx context.Context, table string) (
 	}
 	if err := rows.Err(); err != nil {
 		return "", "", nil, false, err
+	}
+	// No batch can use direct path with LOBs. Avoid holding an idle loader
+	// connection while the INSERT workers compete for the rest of the pool.
+	if len(lobColumns) > 0 {
+		config.Debug("[ORACLE] Using INSERT for %s because direct path does not support %s", table, strings.Join(lobColumns, ", "))
+		return "", "", nil, false, nil
 	}
 	return schemaName, tableName, columns, true, nil
 }
