@@ -42,6 +42,7 @@ const (
 	paymentsPageSize = 500
 	maxPages         = 100000
 	workerCount      = 5
+	invoiceChunkSize = 50
 
 	// Concur publishes no request limits for the Invoice APIs, so stay conservative
 	// and rely on the client's 429 retries.
@@ -306,7 +307,7 @@ func (s *ConcurSource) GetTable(ctx context.Context, req source.TableRequest) (s
 		TableIgnoresInterval: tc.strategy == config.StrategyReplace,
 		KnownSchema:          false,
 		SchemaFn: func(ctx context.Context) (*schema.TableSchema, error) {
-			return nil, fmt.Errorf("concur source does not have a predefined schema; schema inference is required")
+			return emptyExtractSchema(req.Name, tc)
 		},
 		ReadFn: func(ctx context.Context, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
 			return s.read(ctx, req.Name, opts)
@@ -325,7 +326,7 @@ func (s *ConcurSource) read(ctx context.Context, table string, opts source.ReadO
 			err = e.flush()
 		}
 		if err != nil {
-			results <- source.RecordBatchResult{Err: err}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: err})
 			return
 		}
 		config.Debug("[CONCUR] finished reading %s, total: %d", table, e.total)
@@ -423,40 +424,50 @@ func (s *ConcurSource) readPayments(ctx context.Context, opts source.ReadOptions
 	}
 }
 
-// walkInvoices fetches the full invoice for every digest in the window, one page of digests at a time.
+// walkInvoices fetches the full invoice for every digest in the window, a chunk at a time so
+// only invoiceChunkSize invoices are held in memory.
 func (s *ConcurSource) walkInvoices(ctx context.Context, opts source.ReadOptions, handle func([]map[string]any) error) error {
-	return s.paginateV3(ctx, "invoice digests", digestsPath, digestParams(opts), func(digests []map[string]any) error {
-		invoices, err := fetchAll(ctx, digests, func(ctx context.Context, d map[string]any) ([]map[string]any, error) {
-			id := str(d["PaymentRequestId"])
-			if id == "" {
-				id = str(d["ID"])
+	return s.paginateV3(ctx, "invoice digests", digestsPath, digestParams(opts), func(page []map[string]any) error {
+		for digests := range slices.Chunk(page, invoiceChunkSize) {
+			if err := s.fetchInvoices(ctx, digests, handle); err != nil {
+				return err
 			}
-			if id == "" {
-				return nil, nil
-			}
-			inv, err := s.getJSON(ctx, "invoice "+id, invoicePath+url.PathEscape(id), nil)
-			if errors.Is(err, errNotFound) {
-				config.Debug("[CONCUR] invoice %s returned 404, skipping", id)
-				return nil, nil
-			}
-			if err != nil {
-				return nil, err
-			}
-			if str(inv["ID"]) == "" {
-				inv["ID"] = id
-			}
-			for _, k := range []string{"LastModifiedDate", "IsDeleted"} {
-				if _, ok := inv[k]; !ok && d[k] != nil {
-					inv[k] = d[k]
-				}
-			}
-			return []map[string]any{inv}, nil
-		})
-		if err != nil {
-			return err
 		}
-		return handle(invoices)
+		return nil
 	})
+}
+
+func (s *ConcurSource) fetchInvoices(ctx context.Context, digests []map[string]any, handle func([]map[string]any) error) error {
+	invoices, err := fetchAll(ctx, digests, func(ctx context.Context, d map[string]any) ([]map[string]any, error) {
+		id := str(d["PaymentRequestId"])
+		if id == "" {
+			id = str(d["ID"])
+		}
+		if id == "" {
+			return nil, nil
+		}
+		inv, err := s.getJSON(ctx, "invoice "+id, invoicePath+url.PathEscape(id), nil)
+		if errors.Is(err, errNotFound) {
+			config.Debug("[CONCUR] invoice %s returned 404, skipping", id)
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if str(inv["ID"]) == "" {
+			inv["ID"] = id
+		}
+		for _, k := range []string{"LastModifiedDate", "IsDeleted"} {
+			if _, ok := inv[k]; !ok && d[k] != nil {
+				inv[k] = d[k]
+			}
+		}
+		return []map[string]any{inv}, nil
+	})
+	if err != nil {
+		return err
+	}
+	return handle(invoices)
 }
 
 // newPONumbers returns the purchase order numbers on these invoices and their line items not yet in seen.

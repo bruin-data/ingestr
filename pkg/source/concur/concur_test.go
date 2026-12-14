@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 )
 
@@ -286,5 +289,26 @@ func TestTables(t *testing.T) {
 	pq := m.requests[paymentsPath][0]
 	if !strings.Contains(pq, "payStatusFromDate=2024-01-10") || !strings.Contains(pq, "payStatusToDate=2024-01-20") {
 		t.Errorf("payments query = %q, want the window as pay status dates", pq)
+	}
+}
+
+func TestEmptyExtractSchema(t *testing.T) {
+	for name, tc := range tables {
+		got, err := emptyExtractSchema(name, tc)
+		if tc.strategy != config.StrategyReplace {
+			if err == nil {
+				t.Errorf("%s: got a fallback schema for a merge table, want inference", name)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: %v, want a fallback so an empty replace clears the table", name, err)
+		}
+		for _, pk := range tc.primaryKeys {
+			i := slices.IndexFunc(got.Columns, func(c schema.Column) bool { return c.Name == pk })
+			if i < 0 || !got.Columns[i].IsPrimaryKey {
+				t.Errorf("%s: primary key %s missing from fallback columns", name, pk)
+			}
+		}
 	}
 }
