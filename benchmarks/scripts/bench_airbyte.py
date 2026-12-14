@@ -301,7 +301,7 @@ def main():
         # The Airbyte OSS registry no longer lists source-mongodb-v2, so name the image directly.
         source = ab.get_source(
             "source-mongodb-v2",
-            docker_image="airbyte/source-mongodb-v2:latest",
+            docker_image="airbyte/source-mongodb-v2:2.0.2",
             config=parse_mongodb_uri(args.source_uri, args.source_table),
         )
     elif args.source_uri.startswith("oracle://"):
