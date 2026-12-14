@@ -298,7 +298,12 @@ def main():
     elif args.source_uri.startswith("mysql://"):
         source = ab.get_source("source-mysql", config=parse_mysql_uri(args.source_uri))
     elif args.source_uri.startswith(("mongodb://", "mongodb+srv://")):
-        source = ab.get_source("source-mongodb-v2", config=parse_mongodb_uri(args.source_uri, args.source_table))
+        # The Airbyte OSS registry no longer lists source-mongodb-v2, so name the image directly.
+        source = ab.get_source(
+            "source-mongodb-v2",
+            docker_image="airbyte/source-mongodb-v2:2.0.2",
+            config=parse_mongodb_uri(args.source_uri, args.source_table),
+        )
     elif args.source_uri.startswith("oracle://"):
         ora = parse_oracle_uri(args.source_uri)
         source = ab.get_source("source-oracle", config={
