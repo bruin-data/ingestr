@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
@@ -185,6 +186,31 @@ func TestDirectPathBatchFallsBackOnValuesInsertWouldReject(t *testing.T) {
 	require.NotNil(t, p)
 	_, _, ok := encodeDirectPathBatch(p, record)
 	assert.False(t, ok, "empty string is NULL in a NOT NULL column")
+}
+
+func TestDirectPathTableRejectsLOBsBeforeAcquiringLoader(t *testing.T) {
+	for _, typ := range []string{"CLOB", "NCLOB", "BLOB", "VARCHAR2", "RAW"} {
+		t.Run(typ, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			dest := &OracleDestination{db: db, currentUser: "APP"}
+			dest.markCreatedTable("stage")
+			mock.ExpectQuery("FROM NLS_DATABASE_PARAMETERS").
+				WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow("AL32UTF8"))
+			mock.ExpectQuery("FROM ALL_INDEXES").WithArgs("APP", "STAGE").
+				WillReturnRows(sqlmock.NewRows([]string{"blockers"}).AddRow(0))
+			mock.ExpectQuery("FROM ALL_TAB_COLUMNS").WithArgs("APP", "STAGE").
+				WillReturnRows(sqlmock.NewRows([]string{"name", "type", "nullable", "bytes", "chars", "unit", "precision", "scale", "default"}).
+					AddRow("ID", "NUMBER", "N", 22, nil, nil, 10, 0, 0).
+					AddRow("BODY", typ, "Y", 100, 100, "B", nil, nil, 0))
+
+			_, _, _, ok, err := dest.directPathTable(t.Context(), "stage")
+			require.NoError(t, err)
+			assert.Equal(t, typ == "VARCHAR2" || typ == "RAW", ok)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }
 
 func TestPlanDirectPathRejectsInexactColumns(t *testing.T) {

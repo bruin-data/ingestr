@@ -489,9 +489,12 @@ func drainAndReleaseDuckDBRecords(records <-chan source.RecordBatchResult) {
 // with primary keys, where concurrent index appends can raise transaction
 // conflicts.
 func (d *DuckDBDestination) ingestConnections(opts destination.WriteOptions) int {
+	if strings.HasPrefix(d.filePath, "md:") {
+		return 1
+	}
 	preparedSchema := d.lookupSchema(opts.Table)
-	if strings.HasPrefix(d.filePath, "md:") || len(opts.PrimaryKeys) > 0 ||
-		(preparedSchema != nil && len(preparedSchema.PrimaryKeys) > 0) {
+	if len(opts.PrimaryKeys) > 0 || (preparedSchema != nil && len(preparedSchema.PrimaryKeys) > 0) {
+		config.Debug("[DUCKDB] Using one ingest connection for %s to avoid concurrent primary key index updates", opts.Table)
 		return 1
 	}
 	if v := os.Getenv("INGESTR_DUCKDB_INGEST_CONNS"); v != "" {

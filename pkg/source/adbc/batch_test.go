@@ -4,8 +4,54 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func TestRowsToArrowBatchScanReuse(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	mock.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRows([]string{"name", "data"}).
+		AddRow("first", []byte{1, 2}).
+		AddRow(nil, []byte(nil)).
+		AddRow("third", []byte{}).
+		AddRow("last", []byte{3}))
+	rows, err := db.QueryContext(t.Context(), "SELECT name, data FROM items")
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	sc := arrow.NewSchema([]arrow.Field{
+		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: "data", Type: arrow.BinaryTypes.Binary, Nullable: true},
+	}, nil)
+
+	first, count, err := RowsToArrowBatch(rows, sc, 0, 12)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), count)
+	defer first.Release()
+	last, count, err := RowsToArrowBatch(rows, sc, 1, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	defer last.Release()
+	require.NoError(t, rows.Close())
+
+	names := first.Column(0).(*array.String)
+	data := first.Column(1).(*array.Binary)
+	assert.Equal(t, "first", names.Value(0))
+	assert.Equal(t, []byte{1, 2}, data.Value(0))
+	assert.True(t, names.IsNull(1))
+	assert.True(t, data.IsNull(1))
+	assert.Equal(t, "third", names.Value(2))
+	assert.True(t, data.IsValid(2))
+	assert.Empty(t, data.Value(2))
+	assert.Equal(t, "last", last.Column(0).(*array.String).Value(0))
+	assert.Equal(t, []byte{3}, last.Column(1).(*array.Binary).Value(0))
+}
 
 func TestNormalizeNestedValue(t *testing.T) {
 	t.Parallel()
