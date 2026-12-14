@@ -200,7 +200,7 @@ jobs:
           ARCHIVE: ${{ matrix.archive }}
         run: |
           if [[ "$ARCHIVE" == *.zip ]]; then
-            unzip "$ARCHIVE" ingestr.exe
+            7z x "$ARCHIVE" ingestr.exe
             executable=ingestr.exe
           else
             tar -xzf "$ARCHIVE" ingestr
