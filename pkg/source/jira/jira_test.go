@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -424,4 +425,66 @@ func TestJiraConnectReportsCloudIDLookupFailure(t *testing.T) {
 	if !errors.Is(err, errJiraUnauthorized) || !strings.Contains(err.Error(), "set cloud_id") {
 		t.Fatalf("expected unauthorized error with cloud_id hint, got %v", err)
 	}
+}
+
+func TestJiraProjectsSingleFetchWith100PlusProjects(t *testing.T) {
+	const totalProjects = 105
+	projects := make([]map[string]any, totalProjects)
+	for i := range totalProjects {
+		projects[i] = map[string]any{
+			"id":   fmt.Sprintf("%d", 10000+i),
+			"key":  fmt.Sprintf("PROJ%d", i),
+			"name": fmt.Sprintf("Project %d", i),
+		}
+	}
+
+	var projectCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/project" {
+			http.NotFound(w, r)
+			return
+		}
+		projectCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(projects)
+	}))
+	defer srv.Close()
+
+	s := &JiraSource{client: httpclient.New(httpclient.WithBaseURL(srv.URL))}
+
+	t.Run("projects table", func(t *testing.T) {
+		projectCalls = 0
+		results, err := s.read(context.Background(), "projects", source.ReadOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rows int64
+		for res := range results {
+			if res.Err != nil {
+				t.Fatal(res.Err)
+			}
+			rows += res.Batch.NumRows()
+			res.Batch.Release()
+		}
+		if projectCalls != 1 {
+			t.Errorf("GET /project calls = %d, want 1", projectCalls)
+		}
+		if rows != totalProjects {
+			t.Errorf("projects rows = %d, want %d", rows, totalProjects)
+		}
+	})
+
+	t.Run("getProjectKeys", func(t *testing.T) {
+		projectCalls = 0
+		keys, err := s.getProjectKeys(context.Background(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if projectCalls != 1 {
+			t.Errorf("GET /project calls = %d, want 1", projectCalls)
+		}
+		if len(keys) != totalProjects {
+			t.Errorf("project keys = %d, want %d", len(keys), totalProjects)
+		}
+	})
 }
