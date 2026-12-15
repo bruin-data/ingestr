@@ -4163,6 +4163,7 @@ func TestGithubPullRequestsReadOnlyTheInterval(t *testing.T) {
 // labelEvents alias of timelineItems becomes labelEvents and labelEventsTotalCount.
 func TestGithubPullRequestReviewsAndLabelsAreStored(t *testing.T) {
 	node := `{"number":7,"url":"https://github.com/o/r/pull/7","updatedAt":"2026-03-02T00:00:00Z","reviewDecision":"APPROVED",` +
+		`"additions":12,"deletions":3,"author":{"login":"alice","url":"https://github.com/alice","__typename":"User"},` +
 		`"mergedBy":{"login":"alice","__typename":"User"},` +
 		`"labels":{"totalCount":1,"nodes":[{"name":"risk:low"}]},` +
 		`"reviews":{"totalCount":2,"nodes":[{"id":"R1","author":{"login":"greptile-apps","__typename":"Bot"},"state":"APPROVED","submittedAt":"2026-03-01T10:00:00Z","commit":{"oid":"abc"}}]},` +
@@ -4187,6 +4188,7 @@ func TestGithubPullRequestReviewsAndLabelsAreStored(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := map[string]string{}
+	types := map[string]arrow.DataType{}
 	for res := range results {
 		if res.Err != nil {
 			t.Fatal(res.Err)
@@ -4197,11 +4199,12 @@ func TestGithubPullRequestReviewsAndLabelsAreStored(t *testing.T) {
 				col = ext.Storage()
 			}
 			got[field.Name] = col.ValueStr(0)
+			types[field.Name] = field.Type
 		}
 		res.Batch.Release()
 	}
 
-	for _, field := range []string{"reviewDecision", "mergedBy {", "labels(", "reviews(", "commit {oid}", "labelEvents: timelineItems(itemTypes: [LABELED_EVENT, UNLABELED_EVENT]"} {
+	for _, field := range []string{"reviewDecision", "mergedBy {", "labels(", "reviews(", "commit {oid}", "labelEvents: timelineItems(itemTypes: [LABELED_EVENT, UNLABELED_EVENT]", "additions", "deletions", "author {login avatarUrl url __typename}"} {
 		if !strings.Contains(query, field) {
 			t.Errorf("query does not request %s", field)
 		}
@@ -4211,10 +4214,17 @@ func TestGithubPullRequestReviewsAndLabelsAreStored(t *testing.T) {
 		"reviewsTotalCount":     "2",
 		"labelsTotalCount":      "1",
 		"labelEventsTotalCount": "3",
+		"additions":             "12",
+		"deletions":             "3",
 	}
 	for col, v := range want {
 		if got[col] != v {
 			t.Errorf("%s=%q, want %q", col, got[col], v)
+		}
+	}
+	for _, col := range []string{"additions", "deletions"} {
+		if types[col] == nil || types[col].ID() != arrow.INT64 {
+			t.Errorf("%s has type %v, want int64", col, types[col])
 		}
 	}
 	for col, parts := range map[string][]string{
@@ -4222,6 +4232,7 @@ func TestGithubPullRequestReviewsAndLabelsAreStored(t *testing.T) {
 		"labels":      {`"name":"risk:low"`},
 		"labelEvents": {`"__typename":"LabeledEvent"`, `"login":"bob"`, `"name":"risk:low"`, `"createdAt":"2026-03-01T09:00:00Z"`},
 		"mergedBy":    {`"login":"alice"`},
+		"author":      {`"__typename":"User"`},
 	} {
 		for _, p := range parts {
 			if !strings.Contains(got[col], p) {
