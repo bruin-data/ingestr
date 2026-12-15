@@ -274,7 +274,7 @@ func (s *JiraSource) read(ctx context.Context, table string, opts source.ReadOpt
 			if skipArchived {
 				err = s.readProjectSearch(ctx, []string{"live"}, opts, results)
 			} else {
-				err = s.readPaginatedArray(ctx, "/project", "projects", opts, results)
+				err = s.readSimpleList(ctx, "/project", "projects", opts, results)
 			}
 		case "issues":
 			err = s.readIssues(ctx, opts, results)
@@ -556,7 +556,7 @@ func flattenIssue(issue map[string]any) map[string]any {
 }
 
 // readSimpleList fetches a non-paginated endpoint that returns a flat JSON array.
-// Used by: issue_types, statuses, priorities, resolutions, events.
+// Used by: projects, issue_types, statuses, priorities, resolutions, events, issue_fields.
 func (s *JiraSource) readSimpleList(ctx context.Context, endpoint, label string, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
 	config.Debug("[JIRA] reading %s", label)
 
@@ -586,7 +586,7 @@ func (s *JiraSource) readSimpleList(ctx context.Context, endpoint, label string,
 }
 
 // readPaginatedArray fetches an endpoint that returns a flat JSON array with startAt/maxResults offset pagination.
-// Used by: projects, users.
+// Used by: users.
 func (s *JiraSource) readPaginatedArray(ctx context.Context, endpoint, label string, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
 	config.Debug("[JIRA] reading %s", label)
 
@@ -841,46 +841,24 @@ func (s *JiraSource) getProjectKeys(ctx context.Context, skipArchived bool) ([]s
 }
 
 func (s *JiraSource) getProjectKeysFromList(ctx context.Context) ([]string, error) {
-	var keys []string
-	startAt := 0
+	resp, err := s.client.R(ctx).Get("/project")
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch projects for keys: %w", err)
+	}
+	if !resp.IsSuccess() {
+		return nil, fmt.Errorf("jira projects returned status %d: %s", resp.StatusCode(), resp.String())
+	}
 
-	for page := 0; page < maxPages; page++ {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-		}
+	var items []map[string]any
+	if err := jsonUseNumber(resp.Body(), &items); err != nil {
+		return nil, fmt.Errorf("failed to parse projects response: %w", err)
+	}
 
-		resp, err := s.client.R(ctx).
-			SetQueryParam("startAt", strconv.Itoa(startAt)).
-			SetQueryParam("maxResults", strconv.Itoa(maxPageSize)).
-			Get("/project")
-		if err != nil {
-			return nil, fmt.Errorf("failed to fetch projects for keys: %w", err)
+	keys := make([]string, 0, len(items))
+	for _, item := range items {
+		if key, ok := item["key"].(string); ok {
+			keys = append(keys, key)
 		}
-		if !resp.IsSuccess() {
-			return nil, fmt.Errorf("jira projects returned status %d: %s", resp.StatusCode(), resp.String())
-		}
-
-		var items []map[string]any
-		if err := jsonUseNumber(resp.Body(), &items); err != nil {
-			return nil, fmt.Errorf("failed to parse projects response: %w", err)
-		}
-
-		if len(items) == 0 {
-			break
-		}
-
-		for _, item := range items {
-			if key, ok := item["key"].(string); ok {
-				keys = append(keys, key)
-			}
-		}
-
-		if len(items) < maxPageSize {
-			break
-		}
-		startAt += len(items)
 	}
 
 	return keys, nil
