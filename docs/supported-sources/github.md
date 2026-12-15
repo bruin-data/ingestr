@@ -15,10 +15,10 @@ github://?access_token=<access_token>&owner=<owner>&repo=<repo>
 URI parameters:
 
 - `access_token` (required for `issues`, `pull_requests`, `pull_request_commits` and `stargazers`): Access Token used for authentication with the GitHub API
-- `owner` (required for every table except `commits` and `pull_request_commits` with a repository list): Refers to the owner of the repository (a user or an organization)
-- `repo` (required for every table except `repositories`, `commits` and `pull_request_commits`): Refers to the name of the repository, without the owner (e.g. `ingestr`, not `bruin-data/ingestr`). `repo` needs `owner`.
+- `owner` (required for every table except `commits`, `pull_request_commits` and `pull_requests` with a repository list): Refers to the owner of the repository (a user or an organization)
+- `repo` (required for every table except `repositories`, `commits`, `pull_request_commits` and `pull_requests`): Refers to the name of the repository, without the owner (e.g. `ingestr`, not `bruin-data/ingestr`). `repo` needs `owner`.
 
-Without `owner`, only `commits` and `pull_request_commits` with a repository list can be read, and every entry of the list needs its owner: `commits:<owner>/<repo>` or `commits:<owner>/*` (see [Reading commits from several repositories](#reading-commits-from-several-repositories)). `repositories` needs `owner`; `issues`, `pull_requests`, `stargazers` and `repo_events` need both `owner` and `repo`.
+Without `owner`, only `commits`, `pull_request_commits` and `pull_requests` with a repository list can be read, and every entry of the list needs its owner: `commits:<owner>/<repo>` or `commits:<owner>/*` (see [Reading commits from several repositories](#reading-commits-from-several-repositories)). `repositories` needs `owner`; `issues`, `stargazers` and `repo_events` need both `owner` and `repo`.
 
 To ingest the repositories of a user or organization, leave out `repo` and use the `repositories` table (`repo` is ignored for this table):
 
@@ -82,7 +82,7 @@ GitHub source allows ingesting the following sources into separate tables:
 | --------------- | ----------- | --------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `commits`       | `sha` (single repository) or `repo`, `sha` (list and all modes) | `committed_at` | merge | Retrieves commits on the default branch of one, several or all repositories of `owner` (see [Reading commits from several repositories](#reading-commits-from-several-repositories)), with the repository in `repo`, the default branch in `branch`, and signature verification (`commit.verification`). With `--interval-start`/`--interval-end`, it loads the commits that reached the default branch in the interval; see [Commits](#commits). |
 | `issues`        | - | –                | replace               | Retrieves GitHub issues along with their comments and reactions. Full reload on each run.                                        |
-| `pull_requests` | `url` | `updatedAt` | merge | Retrieves pull requests with comments, reactions, labels, reviews (`reviews`, `reviewDecision`), label added and removed events with who made them (`labelEvents`), and `mergedBy`. Bot reviewers and actors have `__typename` `Bot`. Each list holds at most its first 100 entries. With `--interval-start`/`--interval-end`, it loads the pull requests last updated in the interval. |
+| `pull_requests` | `url` (every mode) | `updatedAt` | merge | Retrieves the pull requests of one, several or all repositories of `owner` (see [Reading commits from several repositories](#reading-commits-from-several-repositories)), with the repository in `repo`, and their comments, reactions, labels, reviews (`reviews`, `reviewDecision`), label added and removed events with who made them (`labelEvents`), and `mergedBy`. Bot reviewers and actors have `__typename` `Bot`. Each list holds at most its first 100 entries. With `--interval-start`/`--interval-end`, it loads the pull requests last updated in the interval. |
 | `pull_request_commits` | `repo`, `pr_number`, `sha` | `pr_updated_at` | merge | Retrieves every commit of every pull request (open, closed and merged) of one, several or all repositories of `owner`, including the commits of versions replaced by force pushes, with signature verification. See [Pull request commits](#pull-request-commits). |
 | `repo_events`   | `id` | `created_at`     | merge  | Retrieves recent repository events. Appends only new events using `created_at` filter. Only events from the past 30 days allowed. |
 | `repositories`  | `id` | –                | replace               | Retrieves the repositories owned by `owner`, including forks and archived repositories. Private repositories are included when the token can see them: the organization's repositories the token has access to, a user's own repositories when `owner` is the token's user, or the repositories a GitHub App installation token was granted. Otherwise only public repositories are returned. `id`, `node_id`, `name`, `full_name`, `owner`, `private`, `fork`, `html_url` and `description` are always present; other fields GitHub returns are added when at least one repository has a value for them. Full reload on each run. |
@@ -109,7 +109,9 @@ Limitations:
 
 ## Reading commits from several repositories
 
-`pull_request_commits` takes the same repository list and modes as `commits` (write `pull_request_commits:<repo>,<owner>/<repo>,<owner>/*`); its primary key is `repo`, `pr_number`, `sha` in every mode. A repository found through `<owner>/*` or all mode that GitHub's GraphQL API can't find is skipped with a warning; any other GraphQL error, such as a token without access to pull requests, fails the run.
+`pull_request_commits` and `pull_requests` take the same repository list and modes as `commits` (write `pull_request_commits:<repo>,<owner>/<repo>,<owner>/*` or `pull_requests:<repo>,<owner>/<repo>,<owner>/*`). The primary key of `pull_request_commits` is `repo`, `pr_number`, `sha` in every mode. The primary key of `pull_requests` stays `url` in every mode, so tables created before the `repo` column keep merging without `--full-refresh`; their rows have a NULL `repo` until they are read again. For both tables, a repository found through `<owner>/*` or all mode that GitHub's GraphQL API can't find is skipped with a warning; any other GraphQL error, such as a token without access to pull requests, fails the run.
+
+In all three tables, a repository added to the list later only gets the rows of the interval of the run that first reads it. To load its history, run once with only that repository and an early `--interval-start`.
 
 The `commits` table can read many repositories, of one or several owners, into one table. Which repositories it reads depends on the URI's `repo` and on an optional comma-separated list appended to the table name:
 
@@ -161,6 +163,18 @@ ingestr ingest \
   --source-table 'commits' \
   --dest-uri duckdb:///github.duckdb \
   --dest-table 'dest.commits'
+```
+
+Fetch the pull requests updated in the last 7 days in every repository of `bruin-data` except forks:
+
+```sh
+ingestr ingest \
+  --source-uri 'github://?access_token=ghp_test_1234' \
+  --source-table 'pull_requests:bruin-data/*' \
+  --interval-start "$(date -u -v-7d +%Y-%m-%dT%H:%M:%SZ)" \
+  --interval-end "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --dest-uri duckdb:///github.duckdb \
+  --dest-table 'dest.pull_requests'
 ```
 
 > [!NOTE]

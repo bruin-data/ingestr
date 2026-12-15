@@ -80,6 +80,7 @@ var graphQLTables = map[string]bool{
 var repoListTables = map[string]bool{
 	"commits":              true,
 	"pull_request_commits": true,
+	"pull_requests":        true,
 }
 
 // The fields GitHub's OpenAPI marks as required on every repository list response; the rest are inferred.
@@ -114,6 +115,7 @@ var issueFields = []schema.Column{
 }
 
 var pullRequestFields = []schema.Column{
+	{Name: "repo", DataType: schema.TypeString, Nullable: false},
 	{Name: "number", DataType: schema.TypeInt64, Nullable: false},
 	{Name: "url", DataType: schema.TypeString, Nullable: false},
 	{Name: "title", DataType: schema.TypeString, Nullable: true},
@@ -537,7 +539,7 @@ func (s *GithubSource) GetTable(ctx context.Context, req source.TableRequest) (s
 		}
 	default:
 		if s.repo == "" {
-			return nil, fmt.Errorf("table %s needs owner and repo in the URI (only commits and pull_request_commits can list repositories)", tableName)
+			return nil, fmt.Errorf("table %s needs owner and repo in the URI (only commits, pull_request_commits and pull_requests can list repositories)", tableName)
 		}
 	}
 
@@ -583,18 +585,18 @@ func (s *GithubSource) GetTable(ctx context.Context, req source.TableRequest) (s
 	}, nil
 }
 
-// repoSelection is the parsed list of a "commits:..." or "pull_request_commits:..." table:
-// repositories named one by one, as owner/name in the order written, and owners whose every
-// repository is read through <owner>/*.
+// repoSelection is the parsed list of a "commits:...", "pull_request_commits:..." or
+// "pull_requests:..." table: repositories named one by one, as owner/name in the order written, and
+// owners whose every repository is read through <owner>/*.
 type repoSelection struct {
 	repos  []string
 	owners []string
 }
 
 // parseTableName splits "commits:<repo>,<owner>/<repo>,<owner>/*" (or the same list after
-// pull_request_commits) into the table and its selection: trimmed, a bare name under defaultOwner,
-// without empty entries or case-insensitive duplicates. The selection is nil without a list. Other
-// tables keep their full name, so a ":" suffix fails the table check.
+// pull_request_commits or pull_requests) into the table and its selection: trimmed, a bare name
+// under defaultOwner, without empty entries or case-insensitive duplicates. The selection is nil
+// without a list. Other tables keep their full name, so a ":" suffix fails the table check.
 func parseTableName(name, defaultOwner string) (string, *repoSelection, error) {
 	base, args, ok := strings.Cut(name, ":")
 	if !ok || !repoListTables[base] {
@@ -720,7 +722,7 @@ func (s *GithubSource) read(ctx context.Context, table string, sel *repoSelectio
 		case "pull_request_commits":
 			err = s.readPRCommits(ctx, opts, results, sel)
 		case "pull_requests":
-			err = s.readPullRequests(ctx, opts, results)
+			err = s.readPullRequests(ctx, opts, results, sel)
 		case "repo_events":
 			err = s.readRepoEvents(ctx, opts, results)
 		case "repositories":
@@ -1065,7 +1067,8 @@ func (s *GithubSource) readIssues(ctx context.Context, opts source.ReadOptions, 
 		"first_comments":  100,
 	}
 
-	return s.paginateGraphQL(ctx, opts, results, issuesQuery, "issues", "nodes", issueFields, variables, s.transformIssue, nil)
+	_, err := s.paginateGraphQL(ctx, opts, results, s.owner, s.repo, issuesQuery, "issues", "nodes", issueFields, variables, s.transformIssue, nil)
+	return err
 }
 
 func normalizeDictionaries(item map[string]interface{}) map[string]interface{} {
@@ -1091,8 +1094,17 @@ func (s *GithubSource) transformIssue(node map[string]interface{}) map[string]in
 	return normalizeDictionaries(node)
 }
 
-func (s *GithubSource) readPullRequests(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
-	config.Debug("[GITHUB] Reading pull requests for %s/%s", s.owner, s.repo)
+func (s *GithubSource) readPullRequests(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult, sel *repoSelection) error {
+	return s.readSelectedRepos(ctx, opts, sel, "pull requests", func(ctx context.Context, opts source.ReadOptions, fullName string) (int, error) {
+		return s.readRepoPullRequests(ctx, opts, results, fullName)
+	})
+}
+
+// readRepoPullRequests lists one repository's pull requests by last update, newest first, and
+// emits those updated in the interval, each once per run.
+func (s *GithubSource) readRepoPullRequests(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult, fullName string) (int, error) {
+	config.Debug("[GITHUB] Reading pull requests for %s", fullName)
+	owner, name, _ := strings.Cut(fullName, "/")
 
 	pageSize := opts.PageSize
 	if pageSize <= 0 || pageSize > maxPageSize {
@@ -1105,14 +1117,35 @@ func (s *GithubSource) readPullRequests(ctx context.Context, opts source.ReadOpt
 		"first_comments":  100,
 	}
 
-	return s.paginateGraphQL(ctx, opts, results, pullRequestsQuery, "pullRequests", "nodes", pullRequestFields, variables, s.transformPullRequest, func(node map[string]interface{}) (bool, bool, error) {
+	transform := func(node map[string]interface{}) map[string]interface{} {
+		row := normalizeDictionaries(node)
+		row["repo"] = fullName
+		return row
+	}
+	seen := make(map[string]bool)
+	inInterval := func(node map[string]interface{}) (bool, bool, error) {
 		updatedAt, _ := node["updatedAt"].(string)
-		return prInInterval(updatedAt, opts)
-	})
-}
+		read, stop, err := prInInterval(updatedAt, opts)
+		if err != nil || !read {
+			return read, stop, err
+		}
+		prURL, _ := node["url"].(string)
+		if seen[prURL] {
+			return false, false, nil
+		}
+		seen[prURL] = true
+		return true, false, nil
+	}
 
-func (s *GithubSource) transformPullRequest(node map[string]interface{}) map[string]interface{} {
-	return normalizeDictionaries(node)
+	sent, err := s.paginateGraphQL(ctx, opts, results, owner, name, pullRequestsQuery, "pullRequests", "nodes", pullRequestFields, variables, transform, inInterval)
+	if err != nil {
+		err = fmt.Errorf("failed to list the pull requests of %s: %w", fullName, err)
+		var gqlErr graphQLErrors
+		if errors.As(err, &gqlErr) && prRepoUnavailable(gqlErr) {
+			return sent, unavailableRepoError{err, "NOT_FOUND"}
+		}
+	}
+	return sent, err
 }
 
 func (s *GithubSource) readStargazers(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
@@ -1127,7 +1160,8 @@ func (s *GithubSource) readStargazers(ctx context.Context, opts source.ReadOptio
 		"items_per_page": pageSize,
 	}
 
-	return s.paginateGraphQL(ctx, opts, results, stargazersQuery, "stargazers", "edges", stargazerFields, variables, s.transformStargazer, nil)
+	_, err := s.paginateGraphQL(ctx, opts, results, s.owner, s.repo, stargazersQuery, "stargazers", "edges", stargazerFields, variables, s.transformStargazer, nil)
+	return err
 }
 
 func (s *GithubSource) transformStargazer(edge map[string]interface{}) map[string]interface{} {
@@ -1312,7 +1346,7 @@ func (s *GithubSource) readCommits(ctx context.Context, opts source.ReadOptions,
 // listing that can't be read is skipped with a warning; a repository named in the list or the URI
 // fails the run.
 func (s *GithubSource) readSelectedRepos(ctx context.Context, opts source.ReadOptions, sel *repoSelection, what string, readRepo func(context.Context, source.ReadOptions, string) (int, error)) error {
-	repos, err := s.resolveCommitRepos(ctx, sel)
+	repos, err := s.resolveCommitRepos(ctx, sel, what)
 	if err != nil {
 		return err
 	}
@@ -1618,7 +1652,7 @@ type commitRepo struct {
 // resolveCommitRepos returns the repositories to read under GitHub's full names: the selected
 // repositories in their order, then the repositories of each selected owner except forks and
 // those already selected; or the URI repo; or every repository of the URI owner except forks.
-func (s *GithubSource) resolveCommitRepos(ctx context.Context, sel *repoSelection) ([]commitRepo, error) {
+func (s *GithubSource) resolveCommitRepos(ctx context.Context, sel *repoSelection, what string) ([]commitRepo, error) {
 	switch {
 	case sel != nil:
 		named, err := s.lookupRepos(ctx, sel.repos)
@@ -1632,7 +1666,7 @@ func (s *GithubSource) resolveCommitRepos(ctx context.Context, sel *repoSelectio
 			repos = append(repos, commitRepo{fullName: fullName, explicit: true})
 		}
 		for _, owner := range sel.owners {
-			listed, err := s.ownerCommitRepos(ctx, owner)
+			listed, err := s.ownerCommitRepos(ctx, owner, what)
 			if err != nil {
 				return nil, err
 			}
@@ -1655,15 +1689,15 @@ func (s *GithubSource) resolveCommitRepos(ctx context.Context, sel *repoSelectio
 		}
 		return repos, nil
 	}
-	return s.ownerCommitRepos(ctx, s.owner)
+	return s.ownerCommitRepos(ctx, s.owner, what)
 }
 
-func (s *GithubSource) ownerCommitRepos(ctx context.Context, owner string) ([]commitRepo, error) {
+func (s *GithubSource) ownerCommitRepos(ctx context.Context, owner, what string) ([]commitRepo, error) {
 	names, forks, err := s.listOwnerRepoNames(ctx, owner)
 	if err != nil {
 		return nil, err
 	}
-	output.Infof("[GITHUB] Reading the commits of %d repositories of %s (forks skipped: %d)\n", len(names), owner, forks)
+	output.Infof("[GITHUB] Reading the %s of %d repositories of %s (forks skipped: %d)\n", what, len(names), owner, forks)
 	repos := make([]commitRepo, 0, len(names))
 	for _, fullName := range names {
 		repos = append(repos, commitRepo{fullName: fullName})
@@ -1673,7 +1707,7 @@ func (s *GithubSource) ownerCommitRepos(ctx context.Context, owner string) ([]co
 
 // lookupRepos looks up each repository and returns GitHub's full names, following renames and
 // dropping repositories named twice. Repositories that are missing or not readable with this
-// token fail the run before any commit is read, all named at once.
+// token fail the run before anything is read from them, all named at once.
 func (s *GithubSource) lookupRepos(ctx context.Context, fullNames []string) ([]string, error) {
 	var resolved, missing []string
 	seen := make(map[string]bool)
@@ -2259,12 +2293,13 @@ func (s *GithubSource) paginateGraphQL(
 	ctx context.Context,
 	opts source.ReadOptions,
 	results chan<- source.RecordBatchResult,
+	owner, name string,
 	query, rootField, extractKey string,
 	fields []schema.Column,
 	variables map[string]interface{},
 	transform func(map[string]interface{}) map[string]interface{},
 	inInterval func(map[string]interface{}) (read, stop bool, err error),
-) error {
+) (int, error) {
 	var cursor *string
 	totalSent := 0
 	batchNum := 0
@@ -2273,14 +2308,14 @@ func (s *GithubSource) paginateGraphQL(
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return totalSent, ctx.Err()
 		default:
 		}
 
 		// Copy base variables and add pagination
 		vars := map[string]interface{}{
-			"owner": s.owner,
-			"name":  s.repo,
+			"owner": owner,
+			"name":  name,
 		}
 		for k, v := range variables {
 			vars[k] = v
@@ -2291,22 +2326,22 @@ func (s *GithubSource) paginateGraphQL(
 
 		data, rateLimit, err := s.executeGraphQL(ctx, query, vars)
 		if err != nil {
-			return fmt.Errorf("failed to fetch %s: %w", rootField, err)
+			return totalSent, fmt.Errorf("failed to fetch %s: %w", rootField, err)
 		}
 
 		var result map[string]interface{}
 		if err := json.Unmarshal(data, &result); err != nil {
-			return fmt.Errorf("failed to parse %s response: %w", rootField, err)
+			return totalSent, fmt.Errorf("failed to parse %s response: %w", rootField, err)
 		}
 
 		repoData, ok := result["repository"].(map[string]interface{})
 		if !ok {
-			return fmt.Errorf("unexpected response format: missing repository")
+			return totalSent, fmt.Errorf("unexpected response format: missing repository")
 		}
 
 		connectionData, ok := repoData[rootField].(map[string]interface{})
 		if !ok {
-			return fmt.Errorf("unexpected response format for %s", rootField)
+			return totalSent, fmt.Errorf("unexpected response format for %s", rootField)
 		}
 
 		// Extract items from either "nodes" or "edges"
@@ -2323,7 +2358,7 @@ func (s *GithubSource) paginateGraphQL(
 				itemMap, _ := item.(map[string]interface{})
 				read, stop, err := inInterval(itemMap)
 				if err != nil {
-					return fmt.Errorf("failed to read %s: %w", rootField, err)
+					return totalSent, fmt.Errorf("failed to read %s: %w", rootField, err)
 				}
 				if stop {
 					pastInterval = true
@@ -2339,7 +2374,7 @@ func (s *GithubSource) paginateGraphQL(
 		// For issues and pull_requests, fetch reactions for comments that have them
 		if rootField == "issues" || rootField == "pullRequests" {
 			if err := s.fetchCommentReactions(ctx, rawItems); err != nil {
-				output.Warnf("\nWarning: could not fetch comment reactions for %s/%s, writing these %s without them: %v\n", s.owner, s.repo, rootField, err)
+				output.Warnf("\nWarning: could not fetch comment reactions for %s/%s, writing these %s without them: %v\n", owner, name, rootField, err)
 			}
 		}
 
@@ -2384,7 +2419,7 @@ func (s *GithubSource) paginateGraphQL(
 				rowBytes := arrowconv.RowBytes(transformed)
 				if len(items) > 0 && accBytes+rowBytes > opts.MaxBatchBytes {
 					if err := flush(); err != nil {
-						return err
+						return totalSent, err
 					}
 				}
 				accBytes += rowBytes
@@ -2397,7 +2432,7 @@ func (s *GithubSource) paginateGraphQL(
 		}
 
 		if err := flush(); err != nil {
-			return err
+			return totalSent, err
 		}
 
 		if opts.Limit > 0 && totalSent >= opts.Limit {
@@ -2422,7 +2457,7 @@ func (s *GithubSource) paginateGraphQL(
 
 	config.Debug("[GITHUB] Finished reading %s, total records: %d", rootField, totalSent)
 	// No need to print at the end - last iteration already printed the final state
-	return nil
+	return totalSent, nil
 }
 
 // GitHub lists at most the newest 250 commits of a pull request, in GraphQL as in REST.
