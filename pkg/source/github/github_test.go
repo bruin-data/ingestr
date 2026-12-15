@@ -2289,8 +2289,8 @@ func TestGithubNoOwnerTables(t *testing.T) {
 		"commits":       "table commits needs owner in the URI, or a list of repositories: commits:<owner>/<repo>, or commits:<owner>/* for every repository of an owner",
 		"commits:r":     `repository "r" in table commits:r has no owner and the URI has no owner`,
 		"repositories":  "table repositories needs owner in the URI",
-		"issues":        "table issues needs owner and repo in the URI (only commits and pull_request_commits can list repositories)",
-		"pull_requests": "table pull_requests needs owner and repo in the URI",
+		"issues":        "table issues needs owner and repo in the URI (only commits, pull_request_commits and pull_requests can list repositories)",
+		"pull_requests": "table pull_requests needs owner in the URI, or a list of repositories: pull_requests:<owner>/<repo>, or pull_requests:<owner>/* for every repository of an owner",
 		"stargazers":    "table stargazers needs owner and repo in the URI",
 		"repo_events":   "table repo_events needs owner and repo in the URI",
 	} {
@@ -2320,7 +2320,7 @@ func TestGithubOwnerWithoutRepoTables(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close(context.Background()) }()
-	for _, name := range []string{"issues", "pull_requests", "stargazers", "repo_events"} {
+	for _, name := range []string{"issues", "stargazers", "repo_events"} {
 		want := "table " + name + " needs owner and repo in the URI"
 		if _, err := s.GetTable(context.Background(), source.TableRequest{Name: name}); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("GetTable(%q) err=%v want %q", name, err, want)
@@ -2535,6 +2535,7 @@ func (g *fakeGraph) date(sha string) string {
 type fakeForcePush struct{ at, before string }
 
 type fakePR struct {
+	repo                    string
 	number                  int
 	state                   string
 	created, updated        string
@@ -2544,6 +2545,7 @@ type fakePR struct {
 	headRepo, author        string
 	pushes                  []fakeForcePush
 	reads                   int
+	reactedComment          bool
 }
 
 // fakeCommitter overrides who committed a commit and its signature.
@@ -2734,7 +2736,7 @@ func nullable(s string) interface{} {
 
 func (f *prFake) prNode(pr *fakePR) map[string]interface{} {
 	node := map[string]interface{}{
-		"number": pr.number, "url": fmt.Sprintf("https://github.com/o/r/pull/%d", pr.number), "title": fmt.Sprintf("PR %d", pr.number),
+		"number": pr.number, "url": fmt.Sprintf("https://github.com/%s/pull/%d", pr.repo, pr.number), "title": fmt.Sprintf("PR %d", pr.number),
 		"state": pr.state, "author": map[string]interface{}{"login": pr.author},
 		"createdAt": pr.created, "updatedAt": pr.updated, "closedAt": nullable(pr.closed), "mergedAt": nullable(pr.merged),
 		"baseRefName": pr.baseRef, "baseRefOid": pr.base, "headRefName": pr.headRef, "headRefOid": pr.head,
@@ -2747,6 +2749,11 @@ func (f *prFake) prNode(pr *fakePR) map[string]interface{} {
 	}
 	if pr.mergeCommit != "" {
 		node["mergeCommit"] = map[string]interface{}{"oid": pr.mergeCommit}
+	}
+	if pr.reactedComment {
+		node["comments"] = map[string]interface{}{"totalCount": 1, "nodes": []interface{}{map[string]interface{}{
+			"id": "IC_1", "body": "hi", "reactionGroups": []interface{}{map[string]interface{}{"content": "THUMBS_UP", "users": map[string]interface{}{"totalCount": 1}}},
+		}}}
 	}
 	return node
 }
@@ -2778,8 +2785,16 @@ func (f *prFake) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	owner, _ := req.Variables["owner"].(string)
 	name, _ := req.Variables["name"].(string)
 	after, _ := req.Variables["after"].(string)
+	if pageAfter, ok := req.Variables["page_after"].(string); ok {
+		after = pageAfter
+	}
 	key := strings.ToLower(owner + "/" + name)
 
+	if strings.Contains(req.Query, "node(id:") {
+		f.record(&f.gqlCalls, "reactions")
+		writeJSON(w, map[string]interface{}{"data": nil, "errors": []interface{}{map[string]interface{}{"type": "FORBIDDEN", "message": "reactions forbidden"}}})
+		return
+	}
 	if strings.Contains(req.Query, "object(oid:") {
 		f.serveSignatures(w, key, req.Query)
 		return
@@ -2806,8 +2821,12 @@ func (f *prFake) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 		for _, pr := range prs[offset:end] {
 			f.afterFirstCommitPage(pr)
 		}
+		endCursor := strconv.Itoa(next)
+		if end == len(prs) && strings.Contains(req.Query, "$page_after") {
+			endCursor = ""
+		}
 		writeJSON(w, map[string]interface{}{"data": map[string]interface{}{"repository": map[string]interface{}{"pullRequests": map[string]interface{}{
-			"pageInfo": map[string]interface{}{"hasNextPage": end < len(prs), "endCursor": strconv.Itoa(next)},
+			"pageInfo": map[string]interface{}{"hasNextPage": end < len(prs), "endCursor": endCursor},
 			"nodes":    nodes,
 		}}}})
 		return
@@ -2972,6 +2991,7 @@ func (f *prFake) addPR(repo string, pr *fakePR) *fakePR {
 	if pr.author == "" {
 		pr.author = "dev"
 	}
+	pr.repo = repo
 	f.prs[strings.ToLower(repo)] = append(f.prs[strings.ToLower(repo)], pr)
 	return pr
 }
@@ -3960,7 +3980,12 @@ func TestGithubPRCommitsRepositoryModes(t *testing.T) {
 			"pull_request_commits:r":       `repository "r" in table pull_request_commits:r has no owner`,
 			"pull_request_commits:o/r/x":   `invalid repository "o/r/x" in table pull_request_commits:o/r/x`,
 			"pull_request_commits:o/bru-*": `a wildcard can only be <owner>/*`,
-			"pull_requests:o/r":            "unsupported table: pull_requests:o/r",
+			"pull_requests":                "table pull_requests needs owner in the URI, or a list of repositories: pull_requests:<owner>/<repo>, or pull_requests:<owner>/* for every repository of an owner",
+			"pull_requests:":               "table pull_requests: lists no repositories, use pull_requests:<repo>,<owner>/<repo>,<owner>/*",
+			"pull_requests:r":              `repository "r" in table pull_requests:r has no owner`,
+			"pull_requests:o/r/x":          `invalid repository "o/r/x" in table pull_requests:o/r/x`,
+			"pull_requests:o/bru-*":        `a wildcard can only be <owner>/*`,
+			"issues:o/r":                   "unsupported table: issues:o/r",
 		} {
 			if _, err := s.GetTable(context.Background(), source.TableRequest{Name: name}); err == nil || !strings.Contains(err.Error(), want) {
 				t.Errorf("GetTable(%q) err=%v want %q", name, err, want)
@@ -4098,11 +4123,14 @@ func pullRequestsPage(endCursor string, updatedAt ...string) cannedResponse {
 // Pull requests come newest update first: those updated at or after the end are skipped, and the
 // first one updated before the start ends the listing without reading another page.
 func TestGithubPullRequestsReadOnlyTheInterval(t *testing.T) {
-	f := &fakeGitHub{graphql: []cannedResponse{
-		pullRequestsPage("c1", "2026-03-05T00:00:00Z", "2026-03-03T00:00:00Z"),
-		pullRequestsPage("c22", "2026-03-01T00:00:00Z", "2026-02-28T23:59:59Z", "2026-03-02T00:00:00Z"),
-		pullRequestsPage("", "2026-03-02T00:00:00Z"),
-	}}
+	f := &fakeGitHub{
+		graphql: []cannedResponse{
+			pullRequestsPage("c1", "2026-03-05T00:00:00Z", "2026-03-03T00:00:00Z"),
+			pullRequestsPage("c22", "2026-03-01T00:00:00Z", "2026-02-28T23:59:59Z", "2026-03-02T00:00:00Z"),
+			pullRequestsPage("", "2026-03-02T00:00:00Z"),
+		},
+		rest: []cannedResponse{{200, nil, `{"full_name":"o/r"}`}},
+	}
 	s, _ := connectToFake(t, f)
 
 	start := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
@@ -4142,6 +4170,10 @@ func TestGithubPullRequestReviewsAndLabelsAreStored(t *testing.T) {
 		`"comments":{"totalCount":0,"nodes":[]},"reactions":{"totalCount":0,"nodes":[]}}`
 	var query string
 	s, _ := connectURIToFake(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/o/r" {
+			writeCanned(w, cannedResponse{200, nil, `{"full_name":"o/r"}`})
+			return
+		}
 		var req struct {
 			Query string `json:"query"`
 		}
@@ -4196,5 +4228,252 @@ func TestGithubPullRequestReviewsAndLabelsAreStored(t *testing.T) {
 				t.Errorf("%s=%s, want it to contain %s", col, got[col], p)
 			}
 		}
+	}
+}
+
+func readPullRequestRows(t *testing.T, s *GithubSource, name string, opts source.ReadOptions) (source.SourceTable, []map[string]string, error) {
+	t.Helper()
+	table, err := s.GetTable(context.Background(), source.TableRequest{Name: name})
+	if err != nil {
+		return nil, nil, err
+	}
+	results, err := table.Read(context.Background(), opts)
+	if err != nil {
+		return table, nil, err
+	}
+	var rows []map[string]string
+	var readErr error
+	for res := range results {
+		if res.Err != nil {
+			readErr = res.Err
+			continue
+		}
+		for i := 0; i < int(res.Batch.NumRows()); i++ {
+			row := map[string]string{}
+			for c, field := range res.Batch.Schema().Fields() {
+				col := res.Batch.Column(c)
+				if ext, ok := col.(array.ExtensionArray); ok {
+					col = ext.Storage()
+				}
+				if !col.IsNull(i) {
+					row[field.Name] = col.ValueStr(i)
+				}
+			}
+			rows = append(rows, row)
+		}
+		res.Batch.Release()
+	}
+	return table, rows, readErr
+}
+
+func pullRequestRepos(rows []map[string]string) string {
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r["repo"]+"#"+r["number"])
+	}
+	return strings.Join(out, " ")
+}
+
+func newPullRequestsFake(t *testing.T) *prFake {
+	f := newPRFake(t)
+	main := f.g.chain("", 1)
+	for i, repo := range []string{"o/r", "o/ingestr", "o/Bruin", "other/tool", "u/app"} {
+		f.addPR(repo, &fakePR{number: i + 1, base: main, head: f.g.chain(main, 1)})
+	}
+	return f
+}
+
+func TestGithubPullRequestsRepositoryModes(t *testing.T) {
+	t.Run("single mode uses GitHub's spelling of the repository", func(t *testing.T) {
+		f := newPullRequestsFake(t)
+		s, _ := connectURIToFake(t, f, "github://?access_token=test-token&owner=O&repo=R")
+		table, rows, err := readPullRequestRows(t, s, "pull_requests", source.ReadOptions{})
+		if err != nil || pullRequestRepos(rows) != "o/r#1" || rows[0]["url"] != "https://github.com/o/r/pull/1" {
+			t.Fatalf("rows=%v err=%v", rows, err)
+		}
+		if fmt.Sprint(table.PrimaryKeys()) != "[url]" || table.IncrementalKey() != "updatedAt" || table.Strategy() != config.StrategyMerge {
+			t.Fatalf("pk=%v key=%q strategy=%q", table.PrimaryKeys(), table.IncrementalKey(), table.Strategy())
+		}
+	})
+
+	t.Run("list", func(t *testing.T) {
+		f := newPullRequestsFake(t)
+		s, _ := connectURIToFake(t, f, "github://?access_token=test-token")
+		table, rows, err := readPullRequestRows(t, s, "pull_requests:other/tool, u/app", source.ReadOptions{})
+		if err != nil || pullRequestRepos(rows) != "other/tool#4 u/app#5" || fmt.Sprint(table.PrimaryKeys()) != "[url]" {
+			t.Fatalf("rows=%s err=%v", pullRequestRepos(rows), err)
+		}
+		if rows[0]["url"] != "https://github.com/other/tool/pull/4" || rows[1]["url"] != "https://github.com/u/app/pull/5" {
+			t.Fatalf("rows=%v", rows)
+		}
+	})
+
+	for _, mode := range []struct{ name, uri, table string }{
+		{"all", "github://?access_token=test-token&owner=o", "pull_requests"},
+		{"owner wildcard", "github://?access_token=test-token", "pull_requests:o/*"},
+	} {
+		t.Run(mode.name+" skips repositories GraphQL can't find", func(t *testing.T) {
+			f := newPullRequestsFake(t)
+			f.gqlErrors["o/old"] = "NOT_FOUND"
+			logs := captureOutput(t)
+			s, _ := connectURIToFake(t, f, mode.uri)
+			table, rows, err := readPullRequestRows(t, s, mode.table, source.ReadOptions{})
+			if err != nil || pullRequestRepos(rows) != "o/r#1 o/ingestr#2 o/Bruin#3" || fmt.Sprint(table.PrimaryKeys()) != "[url]" {
+				t.Fatalf("rows=%s err=%v", pullRequestRepos(rows), err)
+			}
+			for _, want := range []string{
+				"Reading the pull requests of 4 repositories of o (forks skipped: 1)",
+				"Warning: skipping the pull requests of o/old, GitHub answered NOT_FOUND",
+			} {
+				if !strings.Contains(logs.String(), want) {
+					t.Fatalf("missing %q in logs:\n%s", want, logs.String())
+				}
+			}
+		})
+	}
+
+	t.Run("owner wildcard fails when GraphQL forbids a repository", func(t *testing.T) {
+		f := newPullRequestsFake(t)
+		f.gqlErrors["o/ingestr"] = "FORBIDDEN"
+		captureOutput(t)
+		s, _ := connectURIToFake(t, f, "github://?access_token=test-token")
+		_, _, err := readPullRequestRows(t, s, "pull_requests:o/*", source.ReadOptions{})
+		if err == nil || !strings.Contains(err.Error(), "failed to list the pull requests of o/ingestr") || !strings.Contains(err.Error(), "FORBIDDEN for o/ingestr") {
+			t.Fatalf("err=%v", err)
+		}
+	})
+
+	t.Run("named repository GraphQL can't find fails", func(t *testing.T) {
+		f := newPullRequestsFake(t)
+		f.gqlErrors["o/r"] = "NOT_FOUND"
+		s, _ := connectURIToFake(t, f, "github://?access_token=test-token&owner=o")
+		_, _, err := readPullRequestRows(t, s, "pull_requests:r", source.ReadOptions{})
+		if err == nil || !strings.Contains(err.Error(), "failed to list the pull requests of o/r") {
+			t.Fatalf("err=%v", err)
+		}
+	})
+
+	t.Run("missing named repository fails before reading", func(t *testing.T) {
+		f := newPullRequestsFake(t)
+		s, _ := connectURIToFake(t, f, "github://?access_token=test-token&owner=o")
+		_, _, err := readPullRequestRows(t, s, "pull_requests:r, nope", source.ReadOptions{})
+		if err == nil || !strings.Contains(err.Error(), "not found or not accessible with this token: o/nope") || len(f.calls(&f.gqlCalls)) != 0 {
+			t.Fatalf("err=%v graphql=%v", err, f.calls(&f.gqlCalls))
+		}
+	})
+}
+
+func TestGithubPullRequestsRepoIsNotNullable(t *testing.T) {
+	s := connectPRFake(t, newPRFake(t))
+	table, err := s.GetTable(context.Background(), source.TableRequest{Name: "pull_requests:o/r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sch, err := table.GetSchema(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := sch.Columns[0]; c.Name != "repo" || c.DataType != schema.TypeString || c.Nullable {
+		t.Fatalf("first column=%+v, want repo as a non-nullable string", c)
+	}
+}
+
+// Each repository's listing stops at its own first pull request updated before the start.
+func TestGithubPullRequestsIntervalPerRepository(t *testing.T) {
+	f := newPRFake(t)
+	f.listPageSize = 1
+	main := f.g.chain("", 1)
+	f.addPR("o/r", &fakePR{number: 1, base: main, head: main, updated: "2026-11-10T00:00:00Z"})
+	f.addPR("o/r", &fakePR{number: 2, base: main, head: main, updated: "2026-11-05T00:00:00Z"})
+	f.addPR("o/r", &fakePR{number: 3, base: main, head: main, updated: "2026-11-04T00:00:00Z"})
+	f.addPR("u/app", &fakePR{number: 7, base: main, head: main, updated: "2026-11-09T00:00:00Z"})
+	f.addPR("u/app", &fakePR{number: 8, base: main, head: main, updated: "2026-11-01T00:00:00Z"})
+	s := connectPRFake(t, f)
+
+	start := time.Date(2026, 11, 8, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 11, 12, 0, 0, 0, 0, time.UTC)
+	_, rows, err := readPullRequestRows(t, s, "pull_requests:o/r, u/app", source.ReadOptions{IntervalStart: &start, IntervalEnd: &end})
+	if err != nil || pullRequestRepos(rows) != "o/r#1 u/app#7" {
+		t.Fatalf("rows=%s err=%v", pullRequestRepos(rows), err)
+	}
+	if got := strings.Join(f.calls(&f.gqlCalls), ","); got != "list o/r ,list o/r 1,list u/app ,list u/app 1" {
+		t.Fatalf("graphql calls=%s", got)
+	}
+}
+
+func TestGithubPullRequestsLimitSpansRepositories(t *testing.T) {
+	f := newPRFake(t)
+	main := f.g.chain("", 1)
+	f.addPR("o/r", &fakePR{number: 1, base: main, head: main, updated: "2026-11-10T00:00:00Z"})
+	f.addPR("o/r", &fakePR{number: 2, base: main, head: main, updated: "2026-11-09T00:00:00Z"})
+	f.addPR("u/app", &fakePR{number: 3, base: main, head: main, updated: "2026-11-10T00:00:00Z"})
+	f.addPR("u/app", &fakePR{number: 4, base: main, head: main, updated: "2026-11-09T00:00:00Z"})
+	f.addPR("other/tool", &fakePR{number: 5, base: main, head: main})
+	s := connectPRFake(t, f)
+
+	_, rows, err := readPullRequestRows(t, s, "pull_requests:o/r, u/app, other/tool", source.ReadOptions{Limit: 3})
+	if err != nil || pullRequestRepos(rows) != "o/r#1 o/r#2 u/app#3" {
+		t.Fatalf("rows=%s err=%v", pullRequestRepos(rows), err)
+	}
+	if got := strings.Join(f.calls(&f.gqlCalls), ","); got != "list o/r ,list u/app " {
+		t.Fatalf("graphql calls=%s, want other/tool not read", got)
+	}
+}
+
+func TestGithubPullRequestsEmitsEachPullRequestOnce(t *testing.T) {
+	f := newPRFake(t)
+	f.listPageSize, f.listStep = 2, 1
+	main := f.g.chain("", 1)
+	f.addPR("o/r", &fakePR{number: 1, base: main, head: main, updated: "2026-11-10T00:00:00Z"})
+	f.addPR("o/r", &fakePR{number: 2, base: main, head: main, updated: "2026-11-09T00:00:00Z"})
+	f.addPR("o/r", &fakePR{number: 3, base: main, head: main, updated: "2026-11-08T00:00:00Z"})
+	s := connectPRFake(t, f)
+
+	_, rows, err := readPullRequestRows(t, s, "pull_requests", source.ReadOptions{})
+	if err != nil || pullRequestRepos(rows) != "o/r#1 o/r#2 o/r#3" {
+		t.Fatalf("rows=%s err=%v", pullRequestRepos(rows), err)
+	}
+	if got := strings.Join(f.calls(&f.gqlCalls), ","); got != "list o/r ,list o/r 1" {
+		t.Fatalf("graphql calls=%s, want overlapping pages", got)
+	}
+}
+
+func TestGithubPullRequestsReactionWarningNamesTheRepository(t *testing.T) {
+	logs := captureOutput(t)
+	f := newPRFake(t)
+	main := f.g.chain("", 1)
+	f.addPR("u/app", &fakePR{number: 1, base: main, head: main, reactedComment: true})
+	s := connectPRFake(t, f)
+
+	_, rows, err := readPullRequestRows(t, s, "pull_requests:u/app", source.ReadOptions{})
+	if err != nil || pullRequestRepos(rows) != "u/app#1" {
+		t.Fatalf("rows=%s err=%v", pullRequestRepos(rows), err)
+	}
+	if !strings.Contains(logs.String(), "Warning: could not fetch comment reactions for u/app, writing these pullRequests without them") {
+		t.Fatalf("logs:\n%s", logs.String())
+	}
+}
+
+// issues and stargazers still read only the URI repository.
+func TestGithubIssuesAndStargazersReadTheURIRepository(t *testing.T) {
+	for table, body := range map[string]string{
+		"issues":     `{"data":{"repository":{"issues":{"pageInfo":{"endCursor":""},"nodes":[{"number":1}]}}}}`,
+		"stargazers": `{"data":{"repository":{"stargazers":{"pageInfo":{"endCursor":""},"edges":[{"starredAt":"2026-01-01T00:00:00Z","node":{"login":"a"}}]}}}}`,
+	} {
+		t.Run(table, func(t *testing.T) {
+			var requests []string
+			s, _ := connectURIToFake(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Variables map[string]interface{} `json:"variables"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				requests = append(requests, fmt.Sprintf("%s %v/%v", r.URL.Path, req.Variables["owner"], req.Variables["name"]))
+				writeCanned(w, cannedResponse{200, nil, body})
+			}), "github://?access_token=test-token&owner=o&repo=r")
+			rows, err := readTable(t, s, context.Background(), table)
+			if err != nil || rows != 1 || fmt.Sprint(requests) != "[/graphql o/r]" {
+				t.Fatalf("rows=%d err=%v requests=%v", rows, err, requests)
+			}
+		})
 	}
 }
