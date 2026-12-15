@@ -36,8 +36,10 @@ var (
 const (
 	maxPageSize      = 100 // GitHub GraphQL allows up to 100
 	defaultBatchSize = 50
-	rateLimit        = 10
-	rateLimitBurst   = 5
+	// A page of 50 pull requests with reviews, labels and reviewDecision nears GitHub's 10s timeout.
+	pullRequestPageSize = 25
+	rateLimit           = 10
+	rateLimitBurst      = 5
 
 	retryCount   = 5
 	retryMaxWait = 1 * time.Hour // GitHub rate-limit windows reset hourly
@@ -113,7 +115,7 @@ var issueFields = []schema.Column{
 
 var pullRequestFields = []schema.Column{
 	{Name: "number", DataType: schema.TypeInt64, Nullable: false},
-	{Name: "url", DataType: schema.TypeString, Nullable: true},
+	{Name: "url", DataType: schema.TypeString, Nullable: false},
 	{Name: "title", DataType: schema.TypeString, Nullable: true},
 	{Name: "body", DataType: schema.TypeString, Nullable: true},
 	{Name: "author", DataType: schema.TypeJSON, Nullable: true},
@@ -125,6 +127,17 @@ var pullRequestFields = []schema.Column{
 	{Name: "updatedAt", DataType: schema.TypeTimestampTZ, Nullable: true},
 	{Name: "merged", DataType: schema.TypeBoolean, Nullable: true},
 	{Name: "mergedAt", DataType: schema.TypeTimestampTZ, Nullable: true},
+	{Name: "mergedBy", DataType: schema.TypeJSON, Nullable: true},
+	{Name: "isDraft", DataType: schema.TypeBoolean, Nullable: true},
+	{Name: "baseRefName", DataType: schema.TypeString, Nullable: true},
+	{Name: "headRefName", DataType: schema.TypeString, Nullable: true},
+	{Name: "reviewDecision", DataType: schema.TypeString, Nullable: true},
+	{Name: "labelsTotalCount", DataType: schema.TypeInt64, Nullable: true},
+	{Name: "labels", DataType: schema.TypeJSON, Nullable: true},
+	{Name: "reviewsTotalCount", DataType: schema.TypeInt64, Nullable: true},
+	{Name: "reviews", DataType: schema.TypeJSON, Nullable: true},
+	{Name: "labelEventsTotalCount", DataType: schema.TypeInt64, Nullable: true},
+	{Name: "labelEvents", DataType: schema.TypeJSON, Nullable: true},
 	{Name: "reactionsTotalCount", DataType: schema.TypeInt64, Nullable: true},
 	{Name: "reactions", DataType: schema.TypeJSON, Nullable: true},
 	{Name: "commentsTotalCount", DataType: schema.TypeInt64, Nullable: true},
@@ -550,6 +563,9 @@ func (s *GithubSource) GetTable(ctx context.Context, req source.TableRequest) (s
 	case "pull_request_commits":
 		incrementalKey = "pr_updated_at"
 		strategy = config.StrategyMerge
+	case "pull_requests":
+		incrementalKey = "updatedAt"
+		strategy = config.StrategyMerge
 	}
 
 	return &source.DynamicSourceTable{
@@ -661,7 +677,7 @@ func (s *GithubSource) getSchema(ctx context.Context, table string) (*schema.Tab
 		primaryKeys = []string{"repo", "pr_number", "sha"}
 	case "pull_requests":
 		fields = pullRequestFields
-		primaryKeys = nil
+		primaryKeys = []string{"url"}
 	case "repo_events":
 		fields = repoEventFields
 		primaryKeys = []string{"id"}
@@ -903,7 +919,7 @@ query($owner: String!, $name: String!, $issues_per_page: Int!, $first_reactions:
 const pullRequestsQuery = `
 query($owner: String!, $name: String!, $issues_per_page: Int!, $first_reactions: Int!, $first_comments: Int!, $page_after: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(first: $issues_per_page, orderBy: {field: CREATED_AT, direction: DESC}, after: $page_after) {
+    pullRequests(first: $issues_per_page, orderBy: {field: UPDATED_AT, direction: DESC}, after: $page_after) {
       totalCount
       pageInfo {
         endCursor
@@ -923,6 +939,36 @@ query($owner: String!, $name: String!, $issues_per_page: Int!, $first_reactions:
         updatedAt
         merged
         mergedAt
+        mergedBy {login url __typename}
+        isDraft
+        baseRefName
+        headRefName
+        reviewDecision
+        labels(first: 100) {
+          totalCount
+          nodes {name}
+        }
+        reviews(first: 100) {
+          totalCount
+          nodes {
+            id
+            url
+            author {login url __typename}
+            authorAssociation
+            state
+            body
+            submittedAt
+            commit {oid}
+          }
+        }
+        labelEvents: timelineItems(itemTypes: [LABELED_EVENT, UNLABELED_EVENT], first: 100) {
+          totalCount
+          nodes {
+            __typename
+            ... on LabeledEvent {actor {login __typename} label {name} createdAt}
+            ... on UnlabeledEvent {actor {login __typename} label {name} createdAt}
+          }
+        }
         reactions(first: $first_reactions) {
           totalCount
           nodes {
@@ -1019,7 +1065,7 @@ func (s *GithubSource) readIssues(ctx context.Context, opts source.ReadOptions, 
 		"first_comments":  100,
 	}
 
-	return s.paginateGraphQL(ctx, opts, results, issuesQuery, "issues", "nodes", issueFields, variables, s.transformIssue)
+	return s.paginateGraphQL(ctx, opts, results, issuesQuery, "issues", "nodes", issueFields, variables, s.transformIssue, nil)
 }
 
 func normalizeDictionaries(item map[string]interface{}) map[string]interface{} {
@@ -1050,7 +1096,7 @@ func (s *GithubSource) readPullRequests(ctx context.Context, opts source.ReadOpt
 
 	pageSize := opts.PageSize
 	if pageSize <= 0 || pageSize > maxPageSize {
-		pageSize = defaultBatchSize
+		pageSize = pullRequestPageSize
 	}
 
 	variables := map[string]interface{}{
@@ -1059,7 +1105,10 @@ func (s *GithubSource) readPullRequests(ctx context.Context, opts source.ReadOpt
 		"first_comments":  100,
 	}
 
-	return s.paginateGraphQL(ctx, opts, results, pullRequestsQuery, "pullRequests", "nodes", pullRequestFields, variables, s.transformPullRequest)
+	return s.paginateGraphQL(ctx, opts, results, pullRequestsQuery, "pullRequests", "nodes", pullRequestFields, variables, s.transformPullRequest, func(node map[string]interface{}) (bool, bool, error) {
+		updatedAt, _ := node["updatedAt"].(string)
+		return prInInterval(updatedAt, opts)
+	})
 }
 
 func (s *GithubSource) transformPullRequest(node map[string]interface{}) map[string]interface{} {
@@ -1078,7 +1127,7 @@ func (s *GithubSource) readStargazers(ctx context.Context, opts source.ReadOptio
 		"items_per_page": pageSize,
 	}
 
-	return s.paginateGraphQL(ctx, opts, results, stargazersQuery, "stargazers", "edges", stargazerFields, variables, s.transformStargazer)
+	return s.paginateGraphQL(ctx, opts, results, stargazersQuery, "stargazers", "edges", stargazerFields, variables, s.transformStargazer, nil)
 }
 
 func (s *GithubSource) transformStargazer(edge map[string]interface{}) map[string]interface{} {
@@ -2214,6 +2263,7 @@ func (s *GithubSource) paginateGraphQL(
 	fields []schema.Column,
 	variables map[string]interface{},
 	transform func(map[string]interface{}) map[string]interface{},
+	inInterval func(map[string]interface{}) (read, stop bool, err error),
 ) error {
 	var cursor *string
 	totalSent := 0
@@ -2264,6 +2314,26 @@ func (s *GithubSource) paginateGraphQL(
 		if !ok || len(rawItems) == 0 {
 			config.Debug("[GITHUB] No more %s to fetch", rootField)
 			break
+		}
+
+		pastInterval := false
+		if inInterval != nil {
+			var kept []interface{}
+			for _, item := range rawItems {
+				itemMap, _ := item.(map[string]interface{})
+				read, stop, err := inInterval(itemMap)
+				if err != nil {
+					return fmt.Errorf("failed to read %s: %w", rootField, err)
+				}
+				if stop {
+					pastInterval = true
+					break
+				}
+				if read {
+					kept = append(kept, item)
+				}
+			}
+			rawItems = kept
 		}
 
 		// For issues and pull_requests, fetch reactions for comments that have them
@@ -2332,6 +2402,9 @@ func (s *GithubSource) paginateGraphQL(
 
 		if opts.Limit > 0 && totalSent >= opts.Limit {
 			config.Debug("[GITHUB] Reached limit of %d records", opts.Limit)
+			break
+		}
+		if pastInterval {
 			break
 		}
 
@@ -2647,7 +2720,7 @@ func (s *GithubSource) readRepoPRCommits(ctx context.Context, opts source.ReadOp
 		}
 
 		for _, pr := range page.Repository.PullRequests.Nodes {
-			read, stop, err := prInInterval(pr, opts)
+			read, stop, err := prInInterval(pr.UpdatedAt, opts)
 			if err != nil {
 				return out.sent, fmt.Errorf("pull request %s#%d: %w", fullName, pr.Number, err)
 			}
@@ -2688,16 +2761,16 @@ func prRepoUnavailable(err graphQLErrors) bool {
 	return err.allOfType("NOT_FOUND")
 }
 
-// prInInterval reads a pull request last updated in the interval, like pr_updated_at, the incremental
-// key. Pull requests come newest update first: those updated at or after the end are skipped, and the
-// first one updated before the start stops the listing.
-func prInInterval(pr pullRequestNode, opts source.ReadOptions) (read, stop bool, err error) {
+// prInInterval reads a pull request last updated in the interval, like the incremental keys
+// pr_updated_at and updatedAt. Pull requests come newest update first: those updated at or after the
+// end are skipped, and the first one updated before the start stops the listing.
+func prInInterval(updatedAt string, opts source.ReadOptions) (read, stop bool, err error) {
 	if opts.IntervalStart == nil && opts.IntervalEnd == nil {
 		return true, false, nil
 	}
-	updated, err := time.Parse(time.RFC3339, pr.UpdatedAt)
+	updated, err := time.Parse(time.RFC3339, updatedAt)
 	if err != nil {
-		return false, false, fmt.Errorf("invalid updatedAt %q: %w", pr.UpdatedAt, err)
+		return false, false, fmt.Errorf("invalid updatedAt %q: %w", updatedAt, err)
 	}
 	if opts.IntervalStart != nil && updated.Before(*opts.IntervalStart) {
 		return false, true, nil
@@ -3022,7 +3095,7 @@ func (s *GithubSource) rereadPullRequest(ctx context.Context, fullName string, n
 	if err := s.pullRequestPage(ctx, fullName, number, pullRequestQuery, "", &pr); err != nil {
 		return pr, false, err
 	}
-	read, _, err := prInInterval(pr, opts)
+	read, _, err := prInInterval(pr.UpdatedAt, opts)
 	if err == nil && !read {
 		output.Warnf("\nWarning: pull request %s#%d was updated after the interval while it was read, skipping it; the run whose interval holds its last update reads it\n", fullName, number)
 	}

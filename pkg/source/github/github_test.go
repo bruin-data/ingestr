@@ -4084,3 +4084,49 @@ func TestGithubPRCommitsGraphQLAndCompareRowsMatch(t *testing.T) {
 		}
 	}
 }
+
+func pullRequestsPage(endCursor string, updatedAt ...string) cannedResponse {
+	nodes := make([]string, 0, len(updatedAt))
+	for i, u := range updatedAt {
+		n := len(endCursor)*10 + i
+		nodes = append(nodes, fmt.Sprintf(`{"number":%d,"url":"https://github.com/o/r/pull/%d","updatedAt":%q,"reviews":{"totalCount":0,"nodes":[]},"comments":{"totalCount":0,"nodes":[]},"reactions":{"totalCount":0,"nodes":[]}}`, n, n, u))
+	}
+	body := fmt.Sprintf(`{"data":{"repository":{"pullRequests":{"pageInfo":{"endCursor":%q},"nodes":[%s]}}}}`, endCursor, strings.Join(nodes, ","))
+	return cannedResponse{200, nil, body}
+}
+
+// Pull requests come newest update first: those updated at or after the end are skipped, and the
+// first one updated before the start ends the listing without reading another page.
+func TestGithubPullRequestsReadOnlyTheInterval(t *testing.T) {
+	f := &fakeGitHub{graphql: []cannedResponse{
+		pullRequestsPage("c1", "2026-03-05T00:00:00Z", "2026-03-03T00:00:00Z"),
+		pullRequestsPage("c22", "2026-03-01T00:00:00Z", "2026-02-28T23:59:59Z", "2026-03-02T00:00:00Z"),
+		pullRequestsPage("", "2026-03-02T00:00:00Z"),
+	}}
+	s, _ := connectToFake(t, f)
+
+	start := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 3, 4, 0, 0, 0, 0, time.UTC)
+	results, err := s.read(context.Background(), "pull_requests", nil, source.ReadOptions{IntervalStart: &start, IntervalEnd: &end})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for res := range results {
+		if res.Err != nil {
+			t.Fatal(res.Err)
+		}
+		urls := res.Batch.Column(res.Batch.Schema().FieldIndices("url")[0]).(*array.String)
+		for i := 0; i < int(res.Batch.NumRows()); i++ {
+			got = append(got, urls.Value(i))
+		}
+		res.Batch.Release()
+	}
+	want := "https://github.com/o/r/pull/21,https://github.com/o/r/pull/30"
+	if strings.Join(got, ",") != want {
+		t.Errorf("rows=%v, want #21 (updated in the interval) and #30 (at its start)", got)
+	}
+	if strings.Join(f.cursors, ",") != "POST ,POST c1" {
+		t.Errorf("pages read=%v, want the listing to stop at the first pull request before the start", f.cursors)
+	}
+}
