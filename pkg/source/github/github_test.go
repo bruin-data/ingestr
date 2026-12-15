@@ -4084,3 +4084,117 @@ func TestGithubPRCommitsGraphQLAndCompareRowsMatch(t *testing.T) {
 		}
 	}
 }
+
+func pullRequestsPage(endCursor string, updatedAt ...string) cannedResponse {
+	nodes := make([]string, 0, len(updatedAt))
+	for i, u := range updatedAt {
+		n := len(endCursor)*10 + i
+		nodes = append(nodes, fmt.Sprintf(`{"number":%d,"url":"https://github.com/o/r/pull/%d","updatedAt":%q,"reviews":{"totalCount":0,"nodes":[]},"comments":{"totalCount":0,"nodes":[]},"reactions":{"totalCount":0,"nodes":[]}}`, n, n, u))
+	}
+	body := fmt.Sprintf(`{"data":{"repository":{"pullRequests":{"pageInfo":{"endCursor":%q},"nodes":[%s]}}}}`, endCursor, strings.Join(nodes, ","))
+	return cannedResponse{200, nil, body}
+}
+
+// Pull requests come newest update first: those updated at or after the end are skipped, and the
+// first one updated before the start ends the listing without reading another page.
+func TestGithubPullRequestsReadOnlyTheInterval(t *testing.T) {
+	f := &fakeGitHub{graphql: []cannedResponse{
+		pullRequestsPage("c1", "2026-03-05T00:00:00Z", "2026-03-03T00:00:00Z"),
+		pullRequestsPage("c22", "2026-03-01T00:00:00Z", "2026-02-28T23:59:59Z", "2026-03-02T00:00:00Z"),
+		pullRequestsPage("", "2026-03-02T00:00:00Z"),
+	}}
+	s, _ := connectToFake(t, f)
+
+	start := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 3, 4, 0, 0, 0, 0, time.UTC)
+	results, err := s.read(context.Background(), "pull_requests", nil, source.ReadOptions{IntervalStart: &start, IntervalEnd: &end})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for res := range results {
+		if res.Err != nil {
+			t.Fatal(res.Err)
+		}
+		urls := res.Batch.Column(res.Batch.Schema().FieldIndices("url")[0]).(*array.String)
+		for i := 0; i < int(res.Batch.NumRows()); i++ {
+			got = append(got, urls.Value(i))
+		}
+		res.Batch.Release()
+	}
+	want := "https://github.com/o/r/pull/21,https://github.com/o/r/pull/30"
+	if strings.Join(got, ",") != want {
+		t.Errorf("rows=%v, want #21 (updated in the interval) and #30 (at its start)", got)
+	}
+	if strings.Join(f.cursors, ",") != "POST ,POST c1" {
+		t.Errorf("pages read=%v, want the listing to stop at the first pull request before the start", f.cursors)
+	}
+}
+
+// Reviews, labels and label events are stored with their bot authors and actors, and the
+// labelEvents alias of timelineItems becomes labelEvents and labelEventsTotalCount.
+func TestGithubPullRequestReviewsAndLabelsAreStored(t *testing.T) {
+	node := `{"number":7,"url":"https://github.com/o/r/pull/7","updatedAt":"2026-03-02T00:00:00Z","reviewDecision":"APPROVED",` +
+		`"mergedBy":{"login":"alice","__typename":"User"},` +
+		`"labels":{"totalCount":1,"nodes":[{"name":"risk:low"}]},` +
+		`"reviews":{"totalCount":2,"nodes":[{"id":"R1","author":{"login":"greptile-apps","__typename":"Bot"},"state":"APPROVED","submittedAt":"2026-03-01T10:00:00Z","commit":{"oid":"abc"}}]},` +
+		`"labelEvents":{"totalCount":3,"nodes":[{"__typename":"LabeledEvent","actor":{"login":"bob","__typename":"User"},"label":{"name":"risk:low"},"createdAt":"2026-03-01T09:00:00Z"}]},` +
+		`"comments":{"totalCount":0,"nodes":[]},"reactions":{"totalCount":0,"nodes":[]}}`
+	var query string
+	s, _ := connectURIToFake(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		query = req.Query
+		writeCanned(w, cannedResponse{200, nil, `{"data":{"repository":{"pullRequests":{"pageInfo":{"endCursor":""},"nodes":[` + node + `]}}}}`})
+	}), "github://?access_token=test-token&owner=o&repo=r")
+
+	results, err := s.read(context.Background(), "pull_requests", nil, source.ReadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for res := range results {
+		if res.Err != nil {
+			t.Fatal(res.Err)
+		}
+		for i, field := range res.Batch.Schema().Fields() {
+			col := res.Batch.Column(i)
+			if ext, ok := col.(array.ExtensionArray); ok {
+				col = ext.Storage()
+			}
+			got[field.Name] = col.ValueStr(0)
+		}
+		res.Batch.Release()
+	}
+
+	for _, field := range []string{"reviewDecision", "mergedBy {", "labels(", "reviews(", "commit {oid}", "labelEvents: timelineItems(itemTypes: [LABELED_EVENT, UNLABELED_EVENT]"} {
+		if !strings.Contains(query, field) {
+			t.Errorf("query does not request %s", field)
+		}
+	}
+	want := map[string]string{
+		"reviewDecision":        "APPROVED",
+		"reviewsTotalCount":     "2",
+		"labelsTotalCount":      "1",
+		"labelEventsTotalCount": "3",
+	}
+	for col, v := range want {
+		if got[col] != v {
+			t.Errorf("%s=%q, want %q", col, got[col], v)
+		}
+	}
+	for col, parts := range map[string][]string{
+		"reviews":     {`"login":"greptile-apps"`, `"__typename":"Bot"`, `"state":"APPROVED"`, `"oid":"abc"`},
+		"labels":      {`"name":"risk:low"`},
+		"labelEvents": {`"__typename":"LabeledEvent"`, `"login":"bob"`, `"name":"risk:low"`, `"createdAt":"2026-03-01T09:00:00Z"`},
+		"mergedBy":    {`"login":"alice"`},
+	} {
+		for _, p := range parts {
+			if !strings.Contains(got[col], p) {
+				t.Errorf("%s=%s, want it to contain %s", col, got[col], p)
+			}
+		}
+	}
+}
