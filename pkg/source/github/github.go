@@ -131,6 +131,8 @@ var pullRequestFields = []schema.Column{
 	{Name: "mergedAt", DataType: schema.TypeTimestampTZ, Nullable: true},
 	{Name: "mergedBy", DataType: schema.TypeJSON, Nullable: true},
 	{Name: "isDraft", DataType: schema.TypeBoolean, Nullable: true},
+	{Name: "additions", DataType: schema.TypeInt64, Nullable: true},
+	{Name: "deletions", DataType: schema.TypeInt64, Nullable: true},
 	{Name: "baseRefName", DataType: schema.TypeString, Nullable: true},
 	{Name: "headRefName", DataType: schema.TypeString, Nullable: true},
 	{Name: "reviewDecision", DataType: schema.TypeString, Nullable: true},
@@ -932,7 +934,7 @@ query($owner: String!, $name: String!, $issues_per_page: Int!, $first_reactions:
         url
         title
         body
-        author {login avatarUrl url}
+        author {login avatarUrl url __typename}
         authorAssociation
         closed
         closedAt
@@ -943,6 +945,8 @@ query($owner: String!, $name: String!, $issues_per_page: Int!, $first_reactions:
         mergedAt
         mergedBy {login url __typename}
         isDraft
+        additions
+        deletions
         baseRefName
         headRefName
         reviewDecision
