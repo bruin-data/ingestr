@@ -2383,3 +2383,58 @@ func execCH(t *testing.T, conn *sql.DB, ctx context.Context, query string) {
 	_, err := conn.ExecContext(ctx, query)
 	require.NoError(t, err)
 }
+
+func TestClickHouseDestination_CDCShadowPublicationRefusesShardedCluster(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	ctx := context.Background()
+	cfgPath := t.TempDir() + "/two_shards.xml"
+	require.NoError(t, os.WriteFile(cfgPath, []byte(`<clickhouse><remote_servers><two_shards>
+<shard><replica><host>127.0.0.1</host><port>9000</port></replica></shard>
+<shard><replica><host>127.0.0.2</host><port>9000</port></replica></shard>
+</two_shards></remote_servers></clickhouse>`), 0o600))
+	container, err := chmodule.Run(
+		ctx,
+		"clickhouse/clickhouse-server:24.3",
+		chmodule.WithDatabase(clickhouseDB),
+		chmodule.WithUsername(clickhouseUser),
+		chmodule.WithPassword(clickhousePassword),
+		chmodule.WithConfigFile(cfgPath),
+		testcontainers.WithWaitStrategyAndDeadline(120*time.Second,
+			wait.ForListeningPort("9000/tcp").WithStartupTimeout(120*time.Second),
+			wait.ForHTTP("/ping").WithPort("8123/tcp").WithStartupTimeout(120*time.Second),
+		),
+	)
+	if err != nil {
+		t.Skipf("failed to start ClickHouse container: %v", err)
+	}
+	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	host, err := container.Host(ctx)
+	require.NoError(t, err)
+	port, err := container.MappedPort(ctx, "9000")
+	require.NoError(t, err)
+	uri := fmt.Sprintf("clickhouse://%s:%s@%s:%s/%s", clickhouseUser, clickhousePassword, host, port.Port(), clickhouseDB)
+
+	local := chdest.NewClickHouseDestination()
+	require.NoError(t, local.Connect(ctx, uri))
+	t.Cleanup(func() { _ = local.Close(ctx) })
+	table := fmt.Sprintf("%s.cdc_sharded_%d", clickhouseDB, time.Now().UnixNano())
+	require.NoError(t, local.PrepareTable(ctx, destpkg.PrepareOptions{
+		Table:       table,
+		Schema:      &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}},
+		PrimaryKeys: []string{"id"},
+	}))
+	inc, exists, err := local.CDCTargetIncarnation(ctx, table)
+	require.NoError(t, err)
+	require.True(t, exists)
+
+	sharded := chdest.NewClickHouseDestination()
+	require.NoError(t, sharded.Connect(ctx, uri+"?cluster=two_shards"))
+	t.Cleanup(func() { _ = sharded.Close(ctx) })
+	err = sharded.MergeCDCTablesAtomically(ctx, []destpkg.CDCAtomicTableMerge{{Truncate: true, Options: destpkg.MergeOptions{
+		TargetTable: table, StagingTable: "_bruin_staging.unused", PrimaryKeys: []string{"id"},
+		Columns: []string{"id", destpkg.CDCLSNColumn, destpkg.CDCDeletedColumn}, CDCExpectedIncarnation: inc,
+	}}})
+	require.ErrorContains(t, err, `not supported on cluster "two_shards": it has 2 shards`)
+}
