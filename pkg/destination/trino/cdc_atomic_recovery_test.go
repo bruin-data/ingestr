@@ -411,10 +411,10 @@ func TestCheckGuardedCDCIncarnation_RequiresTableCommentMarker(t *testing.T) {
 	marker := "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
 	inc := trinoTableIncarnation("iceberg", "analytics", "t1", marker)
 
-	for range 3 {
+	for range 2 {
 		expectIncarnationLookupWithComments(mock, "iceberg", "analytics", "t1", true, "", trinoIncarnationCommentPrefix+marker)
 	}
-	require.NoError(t, d.checkCDCIncarnation(t.Context(), "analytics.t1", inc), "column marker alone still identifies the incarnation")
+	require.ErrorContains(t, d.checkCDCIncarnation(t.Context(), "analytics.t1", inc), "physical incarnation changed", "a column marker alone does not identify the incarnation")
 	require.ErrorContains(t, d.checkGuardedCDCIncarnation(t.Context(), "analytics.t1", inc, marker), "physical incarnation changed")
 	require.NoError(t, mock.ExpectationsWereMet())
 }

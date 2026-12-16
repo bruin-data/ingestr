@@ -319,14 +319,11 @@ type trinoTargetMeta struct {
 	hasLSNColumn bool
 }
 
+// effectiveMarker reads the incarnation marker from the table comment only. The inline write guards
+// match the table comment, and a marker found elsewhere cannot be copied onto the table without an
+// unconditional COMMENT that would equally stamp a replacement table.
 func (m trinoTargetMeta) effectiveMarker() string {
-	if marker := trinoIncarnationMarker(m.tableComment); marker != "" {
-		return marker
-	}
-	if m.hasLSNColumn {
-		return trinoIncarnationMarker(m.lsnComment)
-	}
-	return ""
+	return trinoIncarnationMarker(m.tableComment)
 }
 
 func (d *TrinoDestination) trinoTargetMetadata(ctx context.Context, table string) (trinoTargetMeta, bool, error) {
@@ -421,36 +418,28 @@ func (d *TrinoDestination) EnsureCDCTargetIncarnation(ctx context.Context, table
 	if !meta.hasLSNColumn {
 		return "", true, fmt.Errorf("trino CDC target %q is missing managed column %q", table, destination.CDCLSNColumn)
 	}
-	marker := meta.effectiveMarker()
-	needTableComment := trinoIncarnationMarker(meta.tableComment) == ""
-	needColumnComment := false
-	if marker == "" {
-		marker, err = generateTrinoIncarnationMarker()
-		if err != nil {
-			return "", false, err
-		}
-		needTableComment = true
-		needColumnComment = true
+	if marker := meta.effectiveMarker(); marker != "" {
+		return trinoTableIncarnation(meta.catalog, meta.schemaName, meta.tableName, marker), true, nil
+	}
+	marker, err := generateTrinoIncarnationMarker()
+	if err != nil {
+		return "", false, err
 	}
 	commentLiteral := escapeString(trinoIncarnationCommentPrefix + marker)
-	if needTableComment {
-		tableQuery := fmt.Sprintf("COMMENT ON TABLE %s IS %s", meta.fqn, commentLiteral)
-		if _, err := d.db.ExecContext(ctx, tableQuery); err != nil {
-			config.LogFailedQuery(tableQuery, err)
-			return "", false, fmt.Errorf("establish Trino CDC target incarnation for %s: %w", table, err)
-		}
+	tableQuery := fmt.Sprintf("COMMENT ON TABLE %s IS %s", meta.fqn, commentLiteral)
+	if _, err := d.db.ExecContext(ctx, tableQuery); err != nil {
+		config.LogFailedQuery(tableQuery, err)
+		return "", false, fmt.Errorf("establish Trino CDC target incarnation for %s: %w", table, err)
 	}
-	if needColumnComment {
-		colQuery := fmt.Sprintf(
-			"COMMENT ON COLUMN %s.%s IS %s",
-			meta.fqn,
-			quoteIdentifier(destination.CDCLSNColumn),
-			commentLiteral,
-		)
-		if _, err := d.db.ExecContext(ctx, colQuery); err != nil {
-			config.LogFailedQuery(colQuery, err)
-			return "", false, fmt.Errorf("establish Trino CDC target incarnation for %s: %w", table, err)
-		}
+	colQuery := fmt.Sprintf(
+		"COMMENT ON COLUMN %s.%s IS %s",
+		meta.fqn,
+		quoteIdentifier(destination.CDCLSNColumn),
+		commentLiteral,
+	)
+	if _, err := d.db.ExecContext(ctx, colQuery); err != nil {
+		config.LogFailedQuery(colQuery, err)
+		return "", false, fmt.Errorf("establish Trino CDC target incarnation for %s: %w", table, err)
 	}
 	return trinoTableIncarnation(meta.catalog, meta.schemaName, meta.tableName, marker), true, nil
 }
@@ -463,29 +452,6 @@ func (d *TrinoDestination) ensureCheckedCDCIncarnation(ctx context.Context, tabl
 	marker := meta.effectiveMarker()
 	if !exists || !meta.hasLSNColumn || marker == "" || trinoTableIncarnation(meta.catalog, meta.schemaName, meta.tableName, marker) != expected {
 		return trinoTargetMeta{}, "", fmt.Errorf("trino CDC target %q physical incarnation changed", table)
-	}
-	if trinoIncarnationMarker(meta.tableComment) == "" {
-		tableQuery := fmt.Sprintf("COMMENT ON TABLE %s IS %s", meta.fqn, escapeString(trinoIncarnationCommentPrefix+marker))
-		if _, err := d.db.ExecContext(ctx, tableQuery); err != nil {
-			config.LogFailedQuery(tableQuery, err)
-			return trinoTargetMeta{}, "", fmt.Errorf("persist Trino CDC target incarnation comment for %s: %w", table, err)
-		}
-		meta.tableComment = trinoIncarnationCommentPrefix + marker
-		// COMMENT ON TABLE is unconditional, so a table swapped in before it ran now carries our marker.
-		// Only the original table also still carries the marker on its _cdc_lsn column.
-		stamped, stampedExists, err := d.trinoTargetMetadata(ctx, table)
-		if err != nil {
-			return trinoTargetMeta{}, "", err
-		}
-		if !stampedExists || !stamped.hasLSNColumn || trinoIncarnationMarker(stamped.lsnComment) != marker || trinoIncarnationMarker(stamped.tableComment) != marker {
-			if stampedExists && trinoIncarnationMarker(stamped.tableComment) == marker {
-				clearQuery := fmt.Sprintf("COMMENT ON TABLE %s IS NULL", meta.fqn)
-				if _, clearErr := d.db.ExecContext(context.WithoutCancel(ctx), clearQuery); clearErr != nil {
-					config.LogFailedQuery(clearQuery, clearErr)
-				}
-			}
-			return trinoTargetMeta{}, "", fmt.Errorf("trino CDC target %q physical incarnation changed while its incarnation comment was being restored", table)
-		}
 	}
 	return meta, marker, nil
 }
@@ -775,8 +741,10 @@ func (d *TrinoDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Context, cl
 	)
 	if _, err := d.db.ExecContext(ctx, createSQL); err != nil {
 		config.LogFailedQuery(createSQL, err)
-		if !claimExisted {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		if !claimExisted && d.mayReleaseFreshCDCClaim(ctx, opts.Table) {
+			leaseCtx, cancelLease := source.WithoutCancelWithConnectorLease(ctx)
+			defer cancelLease()
+			cleanupCtx, cancel := context.WithTimeout(leaseCtx, 30*time.Second)
 			defer cancel()
 			owner, _ := claim.OwnerID()
 			claimCatalog, claimSchema, claimName, resolveErr := d.resolveTableName(claimTable)
@@ -807,6 +775,19 @@ func (d *TrinoDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Context, cl
 		return "", fmt.Errorf("claimed Trino CDC target %q was replaced concurrently after it was created", opts.Table)
 	}
 	return incarnation, nil
+}
+
+// mayReleaseFreshCDCClaim reports whether a claim this attempt created can be rolled back after a
+// failed target CREATE. A successor run of the same connector reuses the claim once it holds the lease,
+// so the claim stays when this run lost the lease or the target now exists.
+func (d *TrinoDestination) mayReleaseFreshCDCClaim(ctx context.Context, table string) bool {
+	if source.ConnectorLeaseLoss(ctx) != nil {
+		return false
+	}
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	_, exists, err := d.trinoTargetMetadata(checkCtx, table)
+	return err == nil && !exists
 }
 
 func (d *TrinoDestination) TruncateTable(ctx context.Context, table string) error {
