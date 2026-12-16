@@ -789,3 +789,65 @@ func TestPrepareTableCreatesSchemaInTargetWarehouse(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestResolveConnectedDatabase(t *testing.T) {
+	t.Run("keeps the warehouse from the URI path", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = db.Close() }()
+		got, err := resolveConnectedDatabase(context.Background(), db, "wh")
+		if err != nil || got != "wh" {
+			t.Fatalf("got %q, %v", got, err)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("resolves the warehouse selected via query parameter", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = db.Close() }()
+		mock.ExpectQuery(`SELECT DB_NAME\(\)`).WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow("wh"))
+		got, err := resolveConnectedDatabase(context.Background(), db, "")
+		if err != nil || got != "wh" {
+			t.Fatalf("got %q, %v", got, err)
+		}
+
+		mock.ExpectQuery(`FROM \[sys\]\.\[databases\] WHERE \[name\] = @p1`).WithArgs("wh").
+			WillReturnRows(sqlmock.NewRows([]string{"name", "collation_name"}).AddRow("wh", "Latin1_General_100_BIN2_UTF8"))
+		mock.ExpectQuery(`FROM \[sys\]\.\[databases\] WHERE \[name\] = @p1`).WithArgs("wh").
+			WillReturnRows(sqlmock.NewRows([]string{"name", "collation_name"}).AddRow("wh", "Latin1_General_100_BIN2_UTF8"))
+		dest := &FabricDestination{db: db, database: got}
+		unqualified, err := dest.CanonicalCDCTarget(context.Background(), "dbo.orders")
+		if err != nil {
+			t.Fatal(err)
+		}
+		qualified, err := dest.CanonicalCDCTarget(context.Background(), "wh.dbo.orders")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if unqualified != qualified {
+			t.Fatalf("claim keys differ: %q vs %q", unqualified, qualified)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("fails when the warehouse cannot be resolved", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = db.Close() }()
+		mock.ExpectQuery(`SELECT DB_NAME\(\)`).WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow(nil))
+		if _, err := resolveConnectedDatabase(context.Background(), db, ""); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+}

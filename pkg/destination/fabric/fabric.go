@@ -79,12 +79,35 @@ func (d *FabricDestination) Connect(ctx context.Context, uri string) error {
 		return fmt.Errorf("failed to ping Fabric: %w", err)
 	}
 
+	database, err = resolveConnectedDatabase(ctx, db, database)
+	if err != nil {
+		_ = db.Close()
+		return err
+	}
+
 	d.db = db
 	d.uri = uri
 	d.database = database
 	d.writeMode = writeMode
 	config.Debug("[Fabric] Connected to warehouse: %s (write mode: %s)", database, writeMode)
 	return nil
+}
+
+// resolveConnectedDatabase names the warehouse when the URI selects it only
+// through a ?database= parameter, so unqualified and warehouse-qualified table
+// names resolve to the same CDC identity.
+func resolveConnectedDatabase(ctx context.Context, db *sql.DB, database string) (string, error) {
+	if database != "" {
+		return database, nil
+	}
+	var name sql.NullString
+	if err := db.QueryRowContext(ctx, "SELECT DB_NAME()").Scan(&name); err != nil {
+		return "", fmt.Errorf("failed to resolve connected Fabric warehouse: %w", err)
+	}
+	if !name.Valid || name.String == "" {
+		return "", errors.New("failed to resolve connected Fabric warehouse: DB_NAME() returned no name")
+	}
+	return name.String, nil
 }
 
 // uriToConnString converts a fabric:// URI into a sqlserver:// DSN understood by
