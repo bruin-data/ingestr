@@ -1,0 +1,324 @@
+package trino
+
+import (
+	"context"
+	"errors"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/bruin-data/ingestr/pkg/destination"
+	"github.com/stretchr/testify/require"
+)
+
+var trinoTestJournalCols = []string{
+	"batch_id", "step_ord", "owner_token",
+	"target_table", "target_catalog", "target_schema", "target_name",
+	"expected_incarnation", "target_marker",
+	"has_refs", "has_pre_snapshot", "pre_snapshot_id",
+	"backup_name", "backup_marker", "shadow_name",
+}
+
+func trinoRecoveryTestEntry(marker string) trinoAtomicJournalEntry {
+	return trinoAtomicJournalEntry{
+		batchID:             "b-rec",
+		stepOrd:             0,
+		ownerToken:          "own",
+		targetTable:         "analytics.t1",
+		targetCatalog:       "iceberg",
+		targetSchema:        "analytics",
+		targetName:          "t1",
+		expectedIncarnation: trinoTableIncarnation("iceberg", "analytics", "t1", marker),
+		targetMarker:        marker,
+		hasRefs:             true,
+		hasPreSnapshot:      true,
+		preSnapshotID:       101,
+		backupName:          "__ingestr_cdc_bak_1_brec_0",
+		backupMarker:        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+		shadowName:          "__ingestr_cdc_shd_1_brec_0",
+	}
+}
+
+func expectTrinoSwapColumns(mock sqlmock.Sqlmock, catalog string) {
+	mock.ExpectQuery(`FROM "` + catalog + `".information_schema.columns`).
+		WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}).
+			AddRow("id", "bigint", "YES").AddRow("_cdc_lsn", "varchar", "YES"))
+}
+
+func TestRestoreAtomicTargetEntry_SnapshotLineage(t *testing.T) {
+	t.Parallel()
+
+	marker := "abababababababababababababababab"
+
+	t.Run("refuses to roll back over a commit made after the batch's publish", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+
+		expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+marker)
+		mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."t1\$refs"`).
+			WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(int64(120)))
+		expectSnapshotLineage(mock, "iceberg", "analytics", "t1", 120, 110, "append")
+		expectTrinoSwapColumns(mock, "iceberg")
+		expectTrinoSwapColumns(mock, "iceberg")
+		mock.ExpectQuery(`EXCEPT ALL`).
+			WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d"}).AddRow(int64(5), int64(4), int64(1), int64(0)))
+
+		err = d.restoreAtomicTargetEntry(t.Context(), "iceberg", trinoRecoveryTestEntry(marker))
+		require.ErrorContains(t, err, "refusing to roll back")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("treats a target already equal to its backup as restored", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+
+		expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+marker)
+		mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."t1\$refs"`).
+			WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(int64(130)))
+		expectSnapshotLineage(mock, "iceberg", "analytics", "t1", 130, 120, "overwrite")
+		expectTrinoSwapColumns(mock, "iceberg")
+		expectTrinoSwapColumns(mock, "iceberg")
+		mock.ExpectQuery(`EXCEPT ALL`).
+			WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d"}).AddRow(int64(4), int64(4), int64(0), int64(0)))
+
+		require.NoError(t, d.restoreAtomicTargetEntry(t.Context(), "iceberg", trinoRecoveryTestEntry(marker)))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("rolls back through data-preserving replace commits on top of the publish", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+
+		expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+marker)
+		mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."t1\$refs"`).
+			WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(int64(120)))
+		expectSnapshotLineage(mock, "iceberg", "analytics", "t1", 120, 110, "replace")
+		expectSnapshotLineage(mock, "iceberg", "analytics", "t1", 110, 101, "overwrite")
+		expectTrinoSwapColumns(mock, "iceberg")
+		expectTrinoSwapColumns(mock, "iceberg")
+		mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."t1" AS t`).WillReturnResult(sqlmock.NewResult(0, 2))
+
+		require.NoError(t, d.restoreAtomicTargetEntry(t.Context(), "iceberg", trinoRecoveryTestEntry(marker)))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestAcquireCDCTargetLocks_SettlesPendingAtomicBatches(t *testing.T) {
+	t.Parallel()
+
+	marker := "efefefefefefefefefefefefefefefef"
+	inc := trinoTableIncarnation("iceberg", "analytics", "t1", marker)
+	pendingSQL := regexp.QuoteMeta(`SELECT "batch_id", "target_catalog", "target_schema", "target_name"`)
+
+	t.Run("expired batch journaling the locked target is recovered before the caller writes", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{
+			db:                    db,
+			catalog:               "iceberg",
+			schema:                "analytics",
+			atomicRecoveryEnabled: true,
+			newLeaseToken:         deterministicTokenGen("settle-tok"),
+		}
+
+		expectTargetLockAcquire(mock, "iceberg", "analytics", "t1", "settle-tok")
+		mock.ExpectQuery(pendingSQL).
+			WillReturnRows(sqlmock.NewRows([]string{"batch_id", "target_catalog", "target_schema", "target_name", "expired"}).
+				AddRow("crashed", "iceberg", "analytics", "t1", true))
+		journalRows := func() *sqlmock.Rows {
+			return sqlmock.NewRows(trinoTestJournalCols).
+				AddRow("crashed", int64(0), "own", "analytics.t1", "iceberg", "analytics", "t1", inc, marker, true, true, int64(101), "__ingestr_cdc_bak_1_crashed_0", marker, "__ingestr_cdc_shd_1_crashed_0").
+				AddRow("crashed", int64(-1), "own", "", "", "", "", "", "", false, false, int64(0), "", "", "")
+		}
+		mock.ExpectQuery(`FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"\s+WHERE "batch_id" = 'crashed'\s+ORDER BY`).WillReturnRows(journalRows())
+		mock.ExpectQuery(`SELECT COUNT\(\*\), COALESCE\(MAX\("expires_at_ms"`).
+			WillReturnRows(sqlmock.NewRows([]string{"cnt", "expired"}).AddRow(int64(2), true))
+		mock.ExpectQuery(`FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"\s+WHERE "batch_id" = 'crashed'\s+ORDER BY`).WillReturnRows(journalRows())
+		expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+marker)
+		mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."t1\$refs"`).
+			WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(int64(109)))
+		expectSnapshotLineage(mock, "iceberg", "analytics", "t1", 109, 101, "overwrite")
+		expectTrinoSwapColumns(mock, "iceberg")
+		expectTrinoSwapColumns(mock, "iceberg")
+		mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."t1" AS t`).WillReturnResult(sqlmock.NewResult(0, 2))
+		mock.ExpectExec(`DELETE FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal" WHERE "batch_id" = 'crashed'`).WillReturnResult(sqlmock.NewResult(0, 2))
+		mock.ExpectExec(regexp.QuoteMeta(`DROP TABLE IF EXISTS "iceberg"."_bruin_staging"."__ingestr_cdc_bak_1_crashed_0"`)).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(regexp.QuoteMeta(`DROP TABLE IF EXISTS "iceberg"."_bruin_staging"."__ingestr_cdc_shd_1_crashed_0"`)).WillReturnResult(sqlmock.NewResult(0, 0))
+
+		release, verify, err := d.acquireCDCTargetLocks(context.WithValue(t.Context(), atomicRecoveryCtxKey{}, true), "analytics.t1")
+		require.NoError(t, err)
+		require.NoError(t, verify())
+		expectTargetLockRelease(mock, "iceberg", "analytics", "t1", "settle-tok")
+		require.NoError(t, release())
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("live batch journaling the locked target is waited out", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{
+			db:                    db,
+			catalog:               "iceberg",
+			schema:                "analytics",
+			atomicRecoveryEnabled: true,
+			atomicJournalTTL:      150 * time.Millisecond,
+			newLeaseToken:         deterministicTokenGen("wait-tok"),
+		}
+
+		expectTargetLockAcquire(mock, "iceberg", "analytics", "t1", "wait-tok")
+		mock.ExpectQuery(pendingSQL).
+			WillReturnRows(sqlmock.NewRows([]string{"batch_id", "target_catalog", "target_schema", "target_name", "expired"}).
+				AddRow("live", "iceberg", "analytics", "t1", false).
+				AddRow("other", "iceberg", "analytics", "t9", true))
+		mock.ExpectQuery(pendingSQL).
+			WillReturnRows(sqlmock.NewRows([]string{"batch_id", "target_catalog", "target_schema", "target_name", "expired"}))
+
+		release, _, err := d.acquireCDCTargetLocks(t.Context(), "analytics.t1")
+		require.NoError(t, err)
+		expectTargetLockRelease(mock, "iceberg", "analytics", "t1", "wait-tok")
+		require.NoError(t, release())
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestMergeCDCTablesAtomically_CommitPointAmbiguity(t *testing.T) {
+	t.Parallel()
+
+	m1 := "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+	m2 := "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+	inc1 := trinoTableIncarnation("iceberg", "analytics", "t1", m1)
+	inc2 := trinoTableIncarnation("iceberg", "analytics", "t2", m2)
+	firstTable, secondTable := "t1", "t2"
+	if strings.Compare(destination.CDCTargetKey("iceberg", "analytics", "t1"), destination.CDCTargetKey("iceberg", "analytics", "t2")) > 0 {
+		firstTable, secondTable = "t2", "t1"
+	}
+
+	expectPublishedBatch := func(mock sqlmock.Sqlmock, tokA, tokB string) {
+		expectTargetLockAcquire(mock, "iceberg", "analytics", firstTable, tokA)
+		expectTargetLockAcquire(mock, "iceberg", "analytics", secondTable, tokB)
+		mock.ExpectExec(`CREATE SCHEMA IF NOT EXISTS "iceberg"."_bruin_staging"`).WillReturnResult(sqlmock.NewResult(0, 0))
+		expectAtomicJournalSetup(mock, "iceberg")
+		for _, tbl := range []struct {
+			name, marker string
+			snapID       int64
+		}{{"t1", m1, 101}, {"t2", m2, 202}} {
+			expectIncarnationLookup(mock, "iceberg", "analytics", tbl.name, true, trinoIncarnationCommentPrefix+tbl.marker)
+			expectTrinoSwapColumns(mock, "iceberg")
+			mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."` + tbl.name + `\$refs"`).
+				WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(tbl.snapID))
+			mock.ExpectExec(`CREATE TABLE "iceberg"."_bruin_staging"."__ingestr_cdc_bak_`).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec(`CREATE TABLE "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 1))
+			expectIncarnationLookup(mock, "iceberg", "analytics", tbl.name, true, trinoIncarnationCommentPrefix+tbl.marker)
+			mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."` + tbl.name + `\$refs"`).
+				WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(tbl.snapID))
+		}
+		mock.ExpectExec(`MERGE INTO "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(`MERGE INTO "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 1))
+		for _, tbl := range []struct {
+			name, marker string
+			snapID       int64
+		}{{"t1", m1, 101}, {"t2", m2, 202}} {
+			expectIncarnationLookup(mock, "iceberg", "analytics", tbl.name, true, trinoIncarnationCommentPrefix+tbl.marker)
+			mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."` + tbl.name + `\$refs"`).
+				WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(tbl.snapID))
+		}
+		for _, tbl := range []struct{ name, marker string }{{"t1", m1}, {"t2", m2}} {
+			mock.ExpectExec(`INSERT INTO "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."` + tbl.name + `" AS t`).WillReturnResult(sqlmock.NewResult(0, 2))
+			expectIncarnationLookup(mock, "iceberg", "analytics", tbl.name, true, trinoIncarnationCommentPrefix+tbl.marker)
+		}
+		mock.ExpectExec(`DELETE FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).
+			WillReturnError(errors.New("Error reading response: connection reset by peer"))
+	}
+
+	merges := []destination.CDCAtomicTableMerge{
+		{Options: destination.MergeOptions{TargetTable: "analytics.t1", StagingTable: "_bruin_staging.t1_stg", PrimaryKeys: []string{"id"}, Columns: []string{"id", destination.CDCLSNColumn}, CDCExpectedIncarnation: inc1}},
+		{Options: destination.MergeOptions{TargetTable: "analytics.t2", StagingTable: "_bruin_staging.t2_stg", PrimaryKeys: []string{"id"}, Columns: []string{"id", destination.CDCLSNColumn}, CDCExpectedIncarnation: inc2}},
+	}
+
+	t.Run("journal DELETE that committed despite a lost response is treated as committed", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics", newLeaseToken: deterministicTokenGen("amb-a", "amb-b")}
+
+		expectPublishedBatch(mock, "amb-a", "amb-b")
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).
+			WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(int64(0)))
+		for range 2 {
+			mock.ExpectExec(`DROP TABLE IF EXISTS "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectExec(`DROP TABLE IF EXISTS "iceberg"."_bruin_staging"."__ingestr_cdc_bak_`).WillReturnResult(sqlmock.NewResult(0, 0))
+		}
+		expectTargetLockRelease(mock, "iceberg", "analytics", secondTable, "amb-b")
+		expectTargetLockRelease(mock, "iceberg", "analytics", firstTable, "amb-a")
+
+		require.NoError(t, d.MergeCDCTablesAtomically(t.Context(), merges))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("unknown commit outcome keeps backups and journal for recovery instead of rolling back", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics", newLeaseToken: deterministicTokenGen("unk-a", "unk-b")}
+
+		expectPublishedBatch(mock, "unk-a", "unk-b")
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).
+			WillReturnError(errors.New("Error reading response: connection reset by peer"))
+		mock.ExpectExec(`UPDATE "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal" SET "expires_at_ms" = BIGINT '0'`).
+			WillReturnResult(sqlmock.NewResult(0, 3))
+		mock.ExpectExec(`DROP TABLE IF EXISTS "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(`DROP TABLE IF EXISTS "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 0))
+		expectTargetLockRelease(mock, "iceberg", "analytics", secondTable, "unk-b")
+		expectTargetLockRelease(mock, "iceberg", "analytics", firstTable, "unk-a")
+
+		err = d.MergeCDCTablesAtomically(t.Context(), merges)
+		require.ErrorContains(t, err, "commit outcome is unknown")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestTrinoIncarnationMarker_RequiresExactComment(t *testing.T) {
+	t.Parallel()
+
+	marker := "0123456789abcdef0123456789abcdef"
+	require.Equal(t, marker, trinoIncarnationMarker(trinoIncarnationCommentPrefix+marker))
+	require.Empty(t, trinoIncarnationMarker(trinoIncarnationCommentPrefix+marker+" "))
+	require.Empty(t, trinoIncarnationMarker(" "+trinoIncarnationCommentPrefix+marker))
+	require.Empty(t, trinoIncarnationMarker(trinoIncarnationCommentPrefix+marker+"\n"))
+}
+
+func TestClaimMarkerTable_LivesInTargetCatalog(t *testing.T) {
+	t.Parallel()
+
+	d := &TrinoDestination{catalog: "cat_a", schema: "analytics"}
+	target := destination.CDCTargetKey("shared", "sales", "orders")
+
+	catalog, schemaName, name, err := d.claimMarkerTable("_bruin_staging._ingestr_cdc_claims", "shared.sales.orders", target)
+	require.NoError(t, err)
+	require.Equal(t, "shared", catalog)
+	require.Equal(t, "_bruin_staging", schemaName)
+	require.Equal(t, "cdc_claim_"+destination.CDCTargetKeyDigest(target), name)
+
+	other := &TrinoDestination{catalog: "cat_b", schema: "analytics"}
+	catalogB, schemaB, nameB, err := other.claimMarkerTable("_bruin_staging._ingestr_cdc_claims", "shared.sales.orders", target)
+	require.NoError(t, err)
+	require.Equal(t, []string{catalog, schemaName, name}, []string{catalogB, schemaB, nameB})
+}

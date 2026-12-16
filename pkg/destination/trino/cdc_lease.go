@@ -121,20 +121,48 @@ func (d *TrinoDestination) acquireCDCTargetLocks(
 	)
 }
 
+// acquireCDCTargetLocksWithTimings acquires the target locks and then settles any interrupted atomic
+// batch that still journals one of these targets, so no write lands on a target whose crashed batch
+// would later be rolled back over it.
 func (d *TrinoDestination) acquireCDCTargetLocksWithTimings(
 	ctx context.Context,
 	ttl, heartbeatIv, checkIv, pollIv time.Duration,
 	tables ...string,
 ) (func() error, func() error, error) {
+	releaseAll, verifyHeld, specs, err := d.acquireCDCTargetLockSpecs(ctx, ttl, heartbeatIv, checkIv, pollIv, tables...)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := d.settlePendingAtomicBatchesForTargets(ctx, specs, verifyHeld); err != nil {
+		_ = releaseAll()
+		return nil, nil, err
+	}
+	return releaseAll, verifyHeld, nil
+}
+
+func (d *TrinoDestination) acquireCDCTargetLockLeases(
+	ctx context.Context,
+	ttl, heartbeatIv, checkIv, pollIv time.Duration,
+	tables ...string,
+) (func() error, func() error, error) {
+	releaseAll, verifyHeld, _, err := d.acquireCDCTargetLockSpecs(ctx, ttl, heartbeatIv, checkIv, pollIv, tables...)
+	return releaseAll, verifyHeld, err
+}
+
+func (d *TrinoDestination) acquireCDCTargetLockSpecs(
+	ctx context.Context,
+	ttl, heartbeatIv, checkIv, pollIv time.Duration,
+	tables ...string,
+) (func() error, func() error, []trinoTargetLockSpec, error) {
 	if d.db == nil {
-		return nil, nil, errors.New("trino destination is not connected")
+		return nil, nil, nil, errors.New("trino destination is not connected")
 	}
 	seen := make(map[string]struct{}, len(tables))
 	specs := make([]trinoTargetLockSpec, 0, len(tables))
 	for _, table := range tables {
 		catalog, schemaName, tableName, err := d.resolveTableName(table)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		key := destination.CDCTargetKey(strings.ToLower(catalog), strings.ToLower(schemaName), strings.ToLower(tableName))
 		if _, exists := seen[key]; exists {
@@ -176,7 +204,7 @@ func (d *TrinoDestination) acquireCDCTargetLocksWithTimings(
 		)
 		if err != nil {
 			_ = releaseAll()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		acquired = append(acquired, leaseIface.(*trinoCDCRunLease))
 	}
@@ -191,7 +219,7 @@ func (d *TrinoDestination) acquireCDCTargetLocksWithTimings(
 		}
 		return nil
 	}
-	return releaseAll, verifyHeld, nil
+	return releaseAll, verifyHeld, specs, nil
 }
 
 func (d *TrinoDestination) acquireTrinoTableLease(

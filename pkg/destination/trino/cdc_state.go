@@ -519,8 +519,14 @@ func (d *TrinoDestination) checkCDCIncarnation(ctx context.Context, table, expec
 	return nil
 }
 
-func (d *TrinoDestination) claimMarkerTable(claimTable, target string) (catalog, schemaName, tableName string, err error) {
-	catalog, schemaName, _, err = d.resolveTableName(claimTable)
+// claimMarkerTable places the exclusive claim marker in the target's own catalog so connectors whose
+// state lives in different catalogs still contend on the same marker for a shared physical target.
+func (d *TrinoDestination) claimMarkerTable(claimTable, destinationTable, target string) (catalog, schemaName, tableName string, err error) {
+	_, schemaName, _, err = d.resolveTableName(claimTable)
+	if err != nil {
+		return "", "", "", err
+	}
+	catalog, _, _, err = d.resolveTableName(destinationTable)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -550,9 +556,14 @@ func (d *TrinoDestination) ClaimCDCTarget(ctx context.Context, claimTable string
 	if err := d.ensureSchemaExists(ctx, claimCatalog, claimSchema); err != nil {
 		return fmt.Errorf("ensure Trino CDC claim schema: %w", err)
 	}
-	markerCatalog, markerSchema, markerName, err := d.claimMarkerTable(claimTable, target)
+	markerCatalog, markerSchema, markerName, err := d.claimMarkerTable(claimTable, claim.DestinationTable, target)
 	if err != nil {
 		return err
+	}
+	if !strings.EqualFold(markerCatalog, claimCatalog) || !strings.EqualFold(markerSchema, claimSchema) {
+		if err := d.ensureSchemaExists(ctx, markerCatalog, markerSchema); err != nil {
+			return fmt.Errorf("ensure Trino CDC claim marker schema: %w", err)
+		}
 	}
 	markerFQN := qualifyTrinoTable(markerCatalog, markerSchema, markerName)
 
@@ -681,7 +692,7 @@ func (d *TrinoDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Context, cl
 		return "", fmt.Errorf("destination table %q already exists", opts.Table)
 	}
 
-	markerCatalog, markerSchema, markerName, err := d.claimMarkerTable(claimTable, target)
+	markerCatalog, markerSchema, markerName, err := d.claimMarkerTable(claimTable, claim.DestinationTable, target)
 	if err != nil {
 		return "", err
 	}
@@ -923,7 +934,9 @@ func generateTrinoIncarnationMarker() (string, error) {
 }
 
 func trinoIncarnationMarker(comment string) string {
-	marker, found := strings.CutPrefix(strings.TrimSpace(comment), trinoIncarnationCommentPrefix)
+	// Exact match only: the inline SQL guards compare the raw comment, so any normalization here
+	// would let the Go-side check pass while the SQL guard silently filters out every staged row.
+	marker, found := strings.CutPrefix(comment, trinoIncarnationCommentPrefix)
 	if !found || len(marker) != 32 {
 		return ""
 	}
