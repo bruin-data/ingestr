@@ -1130,6 +1130,13 @@ func (d *FabricDestination) swapTable(ctx context.Context, opts destination.Swap
 	if err != nil {
 		return err
 	}
+	if !strings.EqualFold(swapSourceID.database, targetID.database) {
+		if dropSourceAfterCommit {
+			_ = d.DropTable(ctx, swapSource)
+		}
+		return fmt.Errorf("fabric cannot swap %s into %s across warehouses", swapSource, opts.TargetTable)
+	}
+	renamePrefix := targetID.catalogPrefix(d.database)
 
 	tx, err := d.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1169,13 +1176,13 @@ func (d *FabricDestination) swapTable(ctx context.Context, opts destination.Swap
 		backupName := destination.ShortenIdentifier(backupCandidate, backupCandidate, destination.MaxIdentifierLength("fabric"))
 		backupTable := targetID.qualifiedInSchema(d.database, backupName)
 
-		renameOldSQL := buildFabricSPRenameSQL(quoteColumn(targetID.schema)+"."+quoteColumn(targetID.table), backupName)
+		renameOldSQL := buildFabricSPRenameSQLIn(renamePrefix, quoteColumn(targetID.schema)+"."+quoteColumn(targetID.table), backupName)
 		if _, err := tx.ExecContext(ctx, renameOldSQL); err != nil {
 			config.LogFailedQuery(renameOldSQL, err)
 			return fmt.Errorf("failed to rename existing Fabric target table: %w", err)
 		}
 
-		renameNewSQL := buildFabricSPRenameSQL(quoteColumn(swapSourceID.schema)+"."+quoteColumn(swapSourceID.table), targetID.table)
+		renameNewSQL := buildFabricSPRenameSQLIn(renamePrefix, quoteColumn(swapSourceID.schema)+"."+quoteColumn(swapSourceID.table), targetID.table)
 		if _, err := tx.ExecContext(ctx, renameNewSQL); err != nil {
 			config.LogFailedQuery(renameNewSQL, err)
 			return fmt.Errorf("failed to rename Fabric staging table onto target: %w", err)
@@ -1187,7 +1194,7 @@ func (d *FabricDestination) swapTable(ctx context.Context, opts destination.Swap
 			return fmt.Errorf("failed to drop replaced Fabric target table: %w", err)
 		}
 	} else {
-		renameNewSQL := buildFabricSPRenameSQL(quoteColumn(swapSourceID.schema)+"."+quoteColumn(swapSourceID.table), targetID.table)
+		renameNewSQL := buildFabricSPRenameSQLIn(renamePrefix, quoteColumn(swapSourceID.schema)+"."+quoteColumn(swapSourceID.table), targetID.table)
 		if _, err := tx.ExecContext(ctx, renameNewSQL); err != nil {
 			config.LogFailedQuery(renameNewSQL, err)
 			return fmt.Errorf("failed to rename Fabric staging table onto target: %w", err)
@@ -1212,8 +1219,13 @@ func (d *FabricDestination) swapTable(ctx context.Context, opts destination.Swap
 }
 
 func buildFabricSPRenameSQL(oldSchemaAndTable, newTableNameOnly string) string {
+	return buildFabricSPRenameSQLIn("", oldSchemaAndTable, newTableNameOnly)
+}
+
+func buildFabricSPRenameSQLIn(databasePrefix, oldSchemaAndTable, newTableNameOnly string) string {
 	return fmt.Sprintf(
-		"EXEC sys.sp_rename '%s', '%s', 'OBJECT'",
+		"EXEC %ssys.sp_rename '%s', '%s', 'OBJECT'",
+		databasePrefix,
 		strings.ReplaceAll(oldSchemaAndTable, "'", "''"),
 		strings.ReplaceAll(newTableNameOnly, "'", "''"),
 	)
