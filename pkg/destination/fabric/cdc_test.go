@@ -305,6 +305,24 @@ func TestGetTableSchemaIncludesPrimaryKeys(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestGetTableSchemaQueriesTargetWarehouse(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	rows := sqlmock.NewRows([]string{"COLUMN_NAME", "DATA_TYPE", "IS_NULLABLE", "NUMERIC_PRECISION", "NUMERIC_SCALE", "CHARACTER_MAXIMUM_LENGTH", "IS_PRIMARY_KEY"}).
+		AddRow("id", "bigint", "NO", 19, 0, nil, true)
+	mock.ExpectQuery(`FROM \[other_wh\]\.INFORMATION_SCHEMA\.TABLE_CONSTRAINTS tc\s+JOIN \[other_wh\]\.INFORMATION_SCHEMA\.KEY_COLUMN_USAGE kcu[\s\S]+FROM \[other_wh\]\.INFORMATION_SCHEMA\.COLUMNS c\s+JOIN \[other_wh\]\.INFORMATION_SCHEMA\.TABLES t`).
+		WithArgs("dbo", "orders").WillReturnRows(rows)
+
+	dest := &FabricDestination{db: db, database: "wh"}
+	got, err := dest.GetTableSchema(t.Context(), "other_wh.dbo.orders")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, []string{"id"}, got.PrimaryKeys)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestBuildFabricCDCMergeSQLSoftDeleteAndUnchangedCols(t *testing.T) {
 	sqlText := buildFabricMergeSQL(destination.MergeOptions{
 		TargetTable:  "dbo.users",
