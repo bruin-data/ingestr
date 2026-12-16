@@ -502,7 +502,19 @@ func (s *ReplaceStrategy) Execute(ctx context.Context, job *IngestionJob) error 
 		records = wrapWithRowCount(records, &countedRows)
 	}
 
-	if err := job.Destination.WriteParallel(ctx, records, writeOpts); err != nil {
+	// A CDC full refresh can carry source TRUNCATE controls from its catch-up.
+	// With staging they clear the staging table between ordered segments; a
+	// direct write would have to truncate the live target, so it fails instead.
+	var writeErr error
+	switch {
+	case !hasCDCColumns(job.Schema) || writeOpts.PreStaged != nil:
+		writeErr = job.Destination.WriteParallel(ctx, records, writeOpts)
+	case useStaging:
+		_, writeErr = destination.WriteWithTruncateBoundariesAfterCancel(ctx, job.Destination, records, writeOpts, cancelRead)
+	default:
+		writeErr = job.Destination.WriteParallel(ctx, rejectSourceTruncates(records, writeTable), writeOpts)
+	}
+	if err := writeErr; err != nil {
 		cancelRead()
 		source.DrainResults(records, streamAbortDrainTimeout)
 		if useStaging {
@@ -596,10 +608,42 @@ func wrapWithRowCount(records <-chan source.RecordBatchResult, totalRows *atomic
 	go func() {
 		defer close(out)
 		for result := range records {
-			if result.Err == nil && result.Batch != nil {
+			switch {
+			case result.Err != nil:
+			case result.Truncate:
+				totalRows.Store(0)
+			case result.Batch != nil:
 				totalRows.Add(result.Batch.NumRows())
 			}
 			out <- result
+		}
+	}()
+	return out
+}
+
+func releaseRecordBatch(result source.RecordBatchResult) {
+	if result.Batch != nil {
+		result.Batch.Release()
+	}
+}
+
+// rejectSourceTruncates turns a source TRUNCATE control into a write error
+// and drains the rest of the stream, for writes that land on the live target.
+func rejectSourceTruncates(records <-chan source.RecordBatchResult, table string) <-chan source.RecordBatchResult {
+	out := make(chan source.RecordBatchResult, cap(records))
+	go func() {
+		defer close(out)
+		for result := range records {
+			if !result.Truncate {
+				out <- result
+				continue
+			}
+			releaseRecordBatch(result)
+			out <- source.RecordBatchResult{Err: fmt.Errorf("source TRUNCATE during a direct (non-staged) replace of %s cannot be applied without truncating the live target; rerun the full refresh", table)}
+			for rest := range records {
+				releaseRecordBatch(rest)
+			}
+			return
 		}
 	}()
 	return out
