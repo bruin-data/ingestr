@@ -1137,12 +1137,12 @@ func (d *DatabricksDestination) formatValue(v interface{}) string {
 		}
 		return "FALSE"
 	case time.Time:
-		return fmt.Sprintf("TIMESTAMP '%s'", val.UTC().Format("2006-01-02 15:04:05.000000"))
+		return fmt.Sprintf("TIMESTAMP '%s'", val.Format("2006-01-02 15:04:05.000000"))
 	case *time.Time:
 		if val == nil {
 			return "NULL"
 		}
-		return fmt.Sprintf("TIMESTAMP '%s'", val.UTC().Format("2006-01-02 15:04:05.000000"))
+		return fmt.Sprintf("TIMESTAMP '%s'", val.Format("2006-01-02 15:04:05.000000"))
 	case string:
 		return sqlString(val)
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:

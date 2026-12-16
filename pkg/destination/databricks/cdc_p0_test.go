@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/source"
@@ -409,4 +410,12 @@ func TestListStagingTablesOnlyInManagedStagingSchema(t *testing.T) {
 	tables, err = dest.ListStagingTables(ctx, "main.ingestr_staging", "orders_merge_")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"orders_merge_2025"}, tables)
+}
+
+func TestFormatValueKeepsWallClockTimestampBounds(t *testing.T) {
+	dest := &DatabricksDestination{}
+	loc := time.FixedZone("UTC+3", 3*60*60)
+	start := time.Date(2026, 1, 10, 10, 0, 0, 0, loc)
+	assert.Equal(t, "TIMESTAMP '2026-01-10 10:00:00.000000'", dest.formatValue(start))
+	assert.Equal(t, "TIMESTAMP '2026-01-10 10:00:00.000000'", dest.formatValue(&start))
 }
