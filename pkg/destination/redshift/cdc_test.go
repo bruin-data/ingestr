@@ -77,6 +77,7 @@ type fakeRedshiftDB struct {
 	queryHook        func(sql string, args []any) (redshiftRows, bool, error)
 	queryRowErr      error
 	commitHook       func() error
+	caseSensitiveIDs bool
 }
 
 func newFakeRedshiftDB() *fakeRedshiftDB {
@@ -280,6 +281,21 @@ func (f *fakeRedshiftDB) QueryRow(_ context.Context, sql string, args ...any) re
 	switch {
 	case strings.Contains(sql, "FROM pg_catalog.pg_database"):
 		return &fakeRow{vals: []any{f.dbOID}}
+
+	case strings.Contains(sql, "current_setting('enable_case_sensitive_identifier')"):
+		if f.caseSensitiveIDs {
+			return &fakeRow{vals: []any{"on"}}
+		}
+		return &fakeRow{vals: []any{"off"}}
+
+	case strings.Contains(sql, `SELECT "guard_table" FROM`):
+		ts, tt := args[0].(string), args[1].(string)
+		for _, e := range f.evolutionJournal {
+			if e.targetSchema == ts && e.targetTable == tt {
+				return &fakeRow{vals: []any{e.guardTable}}
+			}
+		}
+		return &fakeRow{err: pgx.ErrNoRows}
 
 	case strings.Contains(sql, "SELECT n.nspname, c.relname"):
 		s, t := args[0].(string), args[1].(string)
@@ -2624,4 +2640,105 @@ func dbExpectedInc(db *fakeRedshiftDB) string {
 		return db.evolutionJournal[0].expectedIncarnation
 	}
 	return ""
+}
+
+func TestRedshiftIdentifierResolutionHonorsCaseMode(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("case_insensitive_folds_to_lower_case", func(t *testing.T) {
+		d, db := newConnectedFakeRedshift()
+		db.addTable("public", "orders", []schema.Column{{Name: "id", DataType: schema.TypeInt64}}, nil)
+
+		s, tbl, err := d.resolveSchemaTable(ctx, db, "Public.Orders")
+		require.NoError(t, err)
+		require.Equal(t, "public", s)
+		require.Equal(t, "orders", tbl)
+
+		a, err := d.CanonicalCDCTarget(ctx, "public.Orders")
+		require.NoError(t, err)
+		b, err := d.CanonicalCDCTarget(ctx, "public.orders")
+		require.NoError(t, err)
+		require.Equal(t, a, b, "case variants of one physical table must share a single claim key")
+	})
+
+	t.Run("case_sensitive_never_redirects_to_other_casing", func(t *testing.T) {
+		d, db := newConnectedFakeRedshift()
+		db.caseSensitiveIDs = true
+		db.addTable("public", "Orders", []schema.Column{{Name: "id", DataType: schema.TypeInt64}}, nil)
+
+		s, tbl, err := d.resolveSchemaTable(ctx, db, "public.orders")
+		require.NoError(t, err)
+		require.Equal(t, "public", s)
+		require.Equal(t, "orders", tbl)
+
+		require.NoError(t, d.DropTable(ctx, "public.orders"))
+		joined := strings.Join(db.execLog, "\n")
+		require.Contains(t, joined, `DROP TABLE IF EXISTS "public"."orders"`)
+		require.NotContains(t, joined, `"public"."Orders"`)
+
+		a, err := d.CanonicalCDCTarget(ctx, "public.Orders")
+		require.NoError(t, err)
+		b, err := d.CanonicalCDCTarget(ctx, "public.orders")
+		require.NoError(t, err)
+		require.NotEqual(t, a, b)
+	})
+
+	t.Run("case_sensitive_swap_across_differently_cased_schemas_copies", func(t *testing.T) {
+		d, db := newConnectedFakeRedshift()
+		db.caseSensitiveIDs = true
+		db.addTable("Sales", "orders", []schema.Column{{Name: "id", DataType: schema.TypeInt64}}, nil)
+		db.addTable("sales", "stage", []schema.Column{{Name: "id", DataType: schema.TypeInt64}}, nil)
+
+		err := d.SwapTable(ctx, destination.SwapOptions{TargetTable: `"Sales".orders`, StagingTable: "sales.stage"})
+		require.NoError(t, err)
+		joined := strings.Join(db.execLog, "\n")
+		require.NotContains(t, joined, `RENAME TO "orders"`, "schemas differing only by case must not take the same-schema rename path")
+		require.Contains(t, joined, `CREATE TABLE "Sales"."orders" (LIKE "sales"."stage"`)
+	})
+}
+
+func TestRedshiftQuoteTableEscapesDecodedQuotes(t *testing.T) {
+	s, tbl, err := splitSchemaTableRaw(`public."""orders"", ""customers"""`, "public")
+	require.NoError(t, err)
+	require.Equal(t, `"orders", "customers"`, tbl)
+	require.Equal(t, `"public"."""orders"", ""customers"""`, quoteTable(s, tbl))
+}
+
+func TestRedshiftPrepareTableRefusesTargetHiddenByPendingEvolution(t *testing.T) {
+	ctx := t.Context()
+	d, db := newConnectedFakeRedshift()
+	db.addTable("_bruin_staging", "cdc_evolution_journal", []schema.Column{{Name: "target_schema", DataType: schema.TypeString}}, nil)
+	guardOID := db.addTable("public", "__ingestr_evolve_inflight01", []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64},
+	}, []string{"id"})
+	db.tables["public.__ingestr_evolve_inflight01"].rows = []map[string]any{{"id": int64(1)}}
+	db.evolutionJournal = []fakeEvolutionJournalRow{{
+		targetSchema:        "public",
+		targetTable:         "events",
+		guardTable:          "__ingestr_evolve_inflight01",
+		expectedIncarnation: fmt.Sprintf("42:%d", guardOID),
+		ownerToken:          "other-process",
+		expiresAt:           db.now.Add(30 * time.Second),
+		createdAt:           db.now,
+	}}
+
+	prepare := destination.PrepareOptions{
+		Table:  "public.events",
+		Schema: &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}},
+	}
+	err := d.PrepareTable(ctx, prepare)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "mid schema evolution")
+	_, created := db.tables["public.events"]
+	require.False(t, created, "a fresh target must not be published over a guarded original")
+	require.Len(t, db.evolutionJournal, 1)
+
+	db.mu.Lock()
+	db.now = db.now.Add(31 * time.Second)
+	db.mu.Unlock()
+
+	require.NoError(t, d.PrepareTable(ctx, prepare))
+	require.Equal(t, guardOID, db.tables["public.events"].oid)
+	require.Equal(t, []map[string]any{{"id": int64(1)}}, db.tables["public.events"].rows)
+	require.Empty(t, db.evolutionJournal)
 }

@@ -21,6 +21,9 @@ type RedshiftDestination struct {
 	db                 redshiftDB
 	dbOIDMu            sync.Mutex
 	dbOID              int64
+	caseModeMu         sync.Mutex
+	caseModeKnown      bool
+	caseSensitive      bool
 	evolveMu           sync.Mutex
 	inFlightGuards     map[string]struct{}
 	leaseTTL           time.Duration

@@ -610,6 +610,9 @@ func (d *RedshiftDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Context,
 		if exists {
 			return fmt.Errorf("destination table %q already exists before late CDC target claim", canonicalClaimTarget)
 		}
+		if err := ensureNoPendingEvolution(ctx, tx, resolvedSchema, resolvedTable); err != nil {
+			return err
+		}
 
 		if err := d.claimCDCTargetInTx(ctx, tx, claimRef, canonicalClaimTarget, owner); err != nil {
 			return err
@@ -710,7 +713,7 @@ func (d *RedshiftDestination) CDCConditionalSwapIncarnations(ctx context.Context
 	if err != nil {
 		return "", "", err
 	}
-	if !strings.EqualFold(targetSchema, stagingSchema) {
+	if targetSchema != stagingSchema {
 		return "", "", fmt.Errorf("redshift CDC conditional swap requires staging table %q to share schema %q with target %q", stagingTable, targetSchema, targetTable)
 	}
 	stagingIncarnation, exists, err := d.targetIncarnationInTx(ctx, db, stagingSchema, stagingName)

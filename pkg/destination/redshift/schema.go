@@ -10,7 +10,6 @@ import (
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/bruin-data/ingestr/pkg/tablename"
-	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -27,9 +26,16 @@ func (d *RedshiftDestination) defaultSchema() string {
 
 func quoteTable(schemaName, tableName string) string {
 	if schemaName == "" {
-		return destination.QuoteIdentifier(tableName)
+		return quoteRedshiftIdent(tableName)
 	}
-	return destination.QuoteIdentifier(schemaName) + "." + destination.QuoteIdentifier(tableName)
+	return quoteRedshiftIdent(schemaName) + "." + quoteRedshiftIdent(tableName)
+}
+
+// quoteRedshiftIdent always quotes a raw (already unquoted) identifier.
+// destination.QuoteIdentifier passes through values that look pre-quoted, which
+// would let a decoded name such as `"a", "b"` expand into extra SQL.
+func quoteRedshiftIdent(ident string) string {
+	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
 }
 
 func splitSchemaTableRaw(table, defaultSchema string) (string, string, error) {
@@ -63,59 +69,45 @@ func (d *RedshiftDestination) resolveSchemaTable(ctx context.Context, queryer re
 	if queryer == nil {
 		return schemaName, tableName, nil
 	}
-
-	var resolvedSchema, resolvedTable string
-	err = queryer.QueryRow(ctx, `
-		SELECT n.nspname, c.relname
-		FROM pg_catalog.pg_class c
-		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-		WHERE c.relkind IN ('r', 'p')
-		  AND n.nspname = $1
-		  AND c.relname = $2
-		LIMIT 1
-	`, schemaName, tableName).Scan(&resolvedSchema, &resolvedTable)
-	if err == nil {
-		return resolvedSchema, resolvedTable, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return "", "", fmt.Errorf("failed to resolve Redshift table %q: %w", table, err)
-	}
-
-	rows, err := queryer.Query(ctx, `
-		SELECT n.nspname, c.relname
-		FROM pg_catalog.pg_class c
-		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-		WHERE c.relkind IN ('r', 'p')
-		  AND LOWER(n.nspname) = LOWER($1)
-		  AND LOWER(c.relname) = LOWER($2)
-	`, schemaName, tableName)
-	if err != nil {
-		return "", "", fmt.Errorf("failed to resolve Redshift table %q: %w", table, err)
-	}
-	defer rows.Close()
-
-	var matches [][2]string
-	for rows.Next() {
-		var s, t string
-		if scanErr := rows.Scan(&s, &t); scanErr != nil {
-			return "", "", fmt.Errorf("failed to scan Redshift table %q: %w", table, scanErr)
-		}
-		matches = append(matches, [2]string{s, t})
-	}
-	if rowsErr := rows.Err(); rowsErr != nil {
-		return "", "", fmt.Errorf("failed to iterate Redshift table lookup for %q: %w", table, rowsErr)
-	}
-	if len(matches) == 1 {
-		return matches[0][0], matches[0][1], nil
+	if !d.identifiersCaseSensitive(ctx) {
+		schemaName, tableName = strings.ToLower(schemaName), strings.ToLower(tableName)
 	}
 	return schemaName, tableName, nil
+}
+
+// identifiersCaseSensitive reports whether the session preserves the case of
+// quoted identifiers (enable_case_sensitive_identifier). With the default
+// (off), Redshift folds even quoted identifiers to lower case, so catalog
+// lookups and ownership keys must use the folded spelling; with it on, a
+// differently cased name is a distinct relation and must never be matched.
+func (d *RedshiftDestination) identifiersCaseSensitive(ctx context.Context) bool {
+	d.caseModeMu.Lock()
+	defer d.caseModeMu.Unlock()
+	if d.caseModeKnown {
+		return d.caseSensitive
+	}
+	if d.db == nil {
+		return false
+	}
+	var value string
+	if err := d.db.QueryRow(ctx, `SELECT current_setting('enable_case_sensitive_identifier')`).Scan(&value); err != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "on", "true", "1", "yes":
+		d.caseSensitive = true
+	default:
+		d.caseSensitive = false
+	}
+	d.caseModeKnown = true
+	return d.caseSensitive
 }
 
 func ensureSchemaExists(ctx context.Context, queryer redshiftQueryer, schemaName string) error {
 	if schemaName == "" {
 		return nil
 	}
-	sql := fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", destination.QuoteIdentifier(schemaName))
+	sql := fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", quoteRedshiftIdent(schemaName))
 	if _, err := queryer.Exec(ctx, sql); err != nil {
 		return fmt.Errorf("failed to create schema %q: %w", schemaName, err)
 	}
@@ -293,6 +285,11 @@ func (d *RedshiftDestination) PrepareTable(ctx context.Context, opts destination
 	if !exists {
 		if opts.Schema == nil || len(opts.Schema.Columns) == 0 {
 			return fmt.Errorf("cannot create table %s without schema columns", opts.Table)
+		}
+		if !opts.DropFirst {
+			if err := ensureNoPendingEvolution(ctx, db, schemaName, tableName); err != nil {
+				return err
+			}
 		}
 		createSQL := buildRedshiftCreateTableSQL(schemaName, tableName, opts)
 		if _, err := db.Exec(ctx, createSQL); err != nil {
@@ -496,7 +493,7 @@ func (d *RedshiftDestination) SwapTable(ctx context.Context, opts destination.Sw
 		if opts.CDCExpectedResultIncarnation != opts.CDCExpectedStagingIncarnation {
 			return fmt.Errorf("redshift CDC swap result incarnation %q cannot match staging relation %q", opts.CDCExpectedResultIncarnation, opts.CDCExpectedStagingIncarnation)
 		}
-		if !strings.EqualFold(targetSchema, stagingSchema) {
+		if targetSchema != stagingSchema {
 			return fmt.Errorf("redshift CDC conditional swap requires staging table %q to share schema %q with target %q", opts.StagingTable, targetSchema, opts.TargetTable)
 		}
 	}
@@ -550,14 +547,14 @@ func (d *RedshiftDestination) SwapTable(ctx context.Context, opts destination.Sw
 			}
 		}
 
-		if strings.EqualFold(targetSchema, stagingSchema) {
+		if targetSchema == stagingSchema {
 			if targetExists {
 				if _, err := tx.Exec(ctx, "DROP TABLE IF EXISTS "+targetRef); err != nil {
 					return fmt.Errorf("failed to drop existing target table %s: %w", opts.TargetTable, err)
 				}
 			}
 			// Redshift ALTER TABLE RENAME TO takes an unqualified destination name in the same schema.
-			renameSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", stagingRef, destination.QuoteIdentifier(targetTable))
+			renameSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", stagingRef, quoteRedshiftIdent(targetTable))
 			if _, err := tx.Exec(ctx, renameSQL); err != nil {
 				return fmt.Errorf("failed to rename staging table %s to %s: %w", opts.StagingTable, opts.TargetTable, err)
 			}

@@ -309,7 +309,7 @@ func (d *RedshiftDestination) recoverJournalEntry(ctx context.Context, entry evo
 			return deleteEntry()
 		}
 
-		renameSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", guardRef, destination.QuoteIdentifier(entry.targetTable))
+		renameSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", guardRef, quoteRedshiftIdent(entry.targetTable))
 		if _, err := tx.Exec(ctx, renameSQL); err != nil {
 			return fmt.Errorf("failed to recover interrupted Redshift schema evolution table %s to %s.%s: %w", guardRef, entry.targetSchema, entry.targetTable, err)
 		}
@@ -472,7 +472,7 @@ func (d *RedshiftDestination) ApplySchemaEvolutionIfIncarnation(
 		if _, execErr := tx.Exec(ctx, insertJournalSQL, lockedSchema, lockedTable, guardName, expectedIncarnation, ownerToken); execErr != nil {
 			return fmt.Errorf("failed to persist Redshift schema evolution journal for %q: %w", table, execErr)
 		}
-		renameSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", lockedTargetRef, destination.QuoteIdentifier(guardName))
+		renameSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", lockedTargetRef, quoteRedshiftIdent(guardName))
 		if _, execErr := tx.Exec(ctx, renameSQL); execErr != nil {
 			return fmt.Errorf("failed to stage Redshift CDC target %q for schema evolution: %w", table, execErr)
 		}
@@ -603,7 +603,7 @@ func (d *RedshiftDestination) ApplySchemaEvolutionIfIncarnation(
 			return nil
 		}
 
-		renameBackSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", guardRef, destination.QuoteIdentifier(lockedTable))
+		renameBackSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", guardRef, quoteRedshiftIdent(lockedTable))
 		if _, execErr := tx.Exec(restoreCtx, renameBackSQL); execErr != nil {
 			return fmt.Errorf("failed to restore Redshift CDC target %q after schema evolution: %w", table, execErr)
 		}
@@ -637,4 +637,31 @@ func (d *RedshiftDestination) ApplySchemaEvolutionIfIncarnation(
 // SupportsColumnTypeChanges reports whether this destination can change a column's type.
 func (d *RedshiftDestination) SupportsColumnTypeChanges() bool {
 	return (&Dialect{}).SupportsAlterType()
+}
+
+// ensureNoPendingEvolution refuses to (re)create a target while a schema
+// evolution journal entry still maps it to a guard table holding the original
+// data: creating a fresh table under the original name would publish an empty
+// target and make recovery abandon the guarded original.
+func ensureNoPendingEvolution(ctx context.Context, queryer redshiftQueryer, schemaName, tableName string) error {
+	exists, err := tableExists(ctx, queryer, defaultManagedStagingSchema, cdcEvolutionJournalTableName)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	journalRef := quoteTable(defaultManagedStagingSchema, cdcEvolutionJournalTableName)
+	var guardTable string
+	err = queryer.QueryRow(ctx, fmt.Sprintf(
+		`SELECT "guard_table" FROM %s WHERE "target_schema" = $1 AND "target_table" = $2 LIMIT 1`,
+		journalRef,
+	), schemaName, tableName).Scan(&guardTable)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to check Redshift schema evolution journal for %s.%s: %w", schemaName, tableName, err)
+	}
+	return fmt.Errorf("redshift table %s.%s is mid schema evolution (original data held in %s.%s); retry after the evolution completes or its lease expires", schemaName, tableName, schemaName, guardTable)
 }
