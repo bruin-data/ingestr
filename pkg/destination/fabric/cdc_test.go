@@ -1687,3 +1687,14 @@ func TestBuildFabricMergeSQLUserCDCDeletedColumnUsesPlainMerge(t *testing.T) {
 	})
 	require.Contains(t, cdcSQL, "[_cdc_lsn]")
 }
+
+func TestBuildFabricMergeSQLPlainMergeDropsStagingOnlyColumns(t *testing.T) {
+	sql := buildFabricMergeSQL(destination.MergeOptions{
+		TargetTable:  "dbo.items",
+		StagingTable: "_bruin_staging.items_tmp",
+		PrimaryKeys:  []string{"id"},
+		Columns:      []string{"id", "value", destination.CDCUnchangedColsColumn},
+	})
+	require.NotContains(t, sql, destination.CDCUnchangedColsColumn)
+	require.Contains(t, sql, "target.[value] = source.[value]")
+}
