@@ -974,3 +974,38 @@ func TestFencedSwapRefusesShardedClusters(t *testing.T) {
 	require.Empty(t, cat.execs)
 	requireOriginal(t, cat, "users", targetUUID, "users-orig")
 }
+
+func TestFirstLoadCDCSwapRefusesShardedClusters(t *testing.T) {
+	t.Parallel()
+	cdcSchema := &schema.TableSchema{Columns: []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64},
+		{Name: destination.CDCDeletedColumn, DataType: schema.TypeBoolean},
+	}}
+
+	t.Run("multi-shard cluster", func(t *testing.T) {
+		t.Parallel()
+		cat := newMockCatalogConn()
+		cat.putTable("_bruin_staging", "users_stage", &simTable{uuid: "bbbb2222-2222-2222-2222-222222222222", modTime: "2026-01-01 00:00:00", tag: "stage-new"})
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 2}, database: "warehouse", cluster: "c1"}
+		err := dest.SwapTable(t.Context(), destination.SwapOptions{TargetTable: "warehouse.users", StagingTable: "_bruin_staging.users_stage", Schema: cdcSchema})
+		require.ErrorContains(t, err, `not supported on cluster "c1": it has 2 shards`)
+		require.Empty(t, cat.execs)
+	})
+
+	t.Run("non-CDC replace keeps its behavior", func(t *testing.T) {
+		t.Parallel()
+		cat := newMockCatalogConn()
+		cat.putTable("_bruin_staging", "users_stage", &simTable{uuid: "bbbb2222-2222-2222-2222-222222222222", modTime: "2026-01-01 00:00:00", tag: "stage-new"})
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 2}, database: "warehouse", cluster: "c1"}
+		plain := &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}}
+		require.NoError(t, dest.SwapTable(t.Context(), destination.SwapOptions{TargetTable: "warehouse.users", StagingTable: "_bruin_staging.users_stage", Schema: plain}))
+	})
+
+	t.Run("single-shard cluster", func(t *testing.T) {
+		t.Parallel()
+		cat := newMockCatalogConn()
+		cat.putTable("_bruin_staging", "users_stage", &simTable{uuid: "bbbb2222-2222-2222-2222-222222222222", modTime: "2026-01-01 00:00:00", tag: "stage-new"})
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 1}, database: "warehouse", cluster: "c1"}
+		require.NoError(t, dest.SwapTable(t.Context(), destination.SwapOptions{TargetTable: "warehouse.users", StagingTable: "_bruin_staging.users_stage", Schema: cdcSchema}))
+	})
+}

@@ -270,6 +270,11 @@ func (d *ClickHouseDestination) SwapTable(ctx context.Context, opts destination.
 		config.Debug("[CLICKHOUSE] Fenced table swap completed in %v", time.Since(startSwap))
 		return nil
 	}
+	if opts.Schema != nil && destination.HasCDCDeletedColumn(opts.Schema.ColumnNames()) {
+		if err := d.requireSingleShardCluster(ctx); err != nil {
+			return err
+		}
+	}
 
 	// Replace only PrepareTables the staging side, so the target database may
 	// not exist yet. Both EXCHANGE TABLES and RENAME TABLE require it.

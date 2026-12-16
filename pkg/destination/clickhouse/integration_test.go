@@ -2457,6 +2457,16 @@ func TestClickHouseDestination_CDCShadowPublicationRefusesShardedCluster(t *test
 		Columns: []string{"id", destpkg.CDCLSNColumn, destpkg.CDCDeletedColumn}, CDCExpectedIncarnation: inc,
 	}}})
 	require.ErrorContains(t, err, `not supported on cluster "two_shards": it has 2 shards`)
+
+	firstLoad := fmt.Sprintf("%s.cdc_sharded_first_%d", clickhouseDB, time.Now().UnixNano())
+	err = sharded.SwapTable(ctx, destpkg.SwapOptions{
+		StagingTable: table, TargetTable: firstLoad,
+		Schema: &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}, {Name: destpkg.CDCDeletedColumn, DataType: schema.TypeBoolean}}},
+	})
+	require.ErrorContains(t, err, `not supported on cluster "two_shards": it has 2 shards`)
+	_, exists, err = local.CDCTargetIncarnation(ctx, firstLoad)
+	require.NoError(t, err)
+	require.False(t, exists, "a refused first load must not publish the target")
 }
 
 func TestClickHouseDestination_HardDeleteFullRefreshPurgesCatchUpDeletes(t *testing.T) {
