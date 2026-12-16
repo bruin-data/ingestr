@@ -221,7 +221,7 @@ func buildInsert(table string, columns []string, record interface {
 	Column(int) arrow.Array
 }, startRow, endRow int,
 ) (string, []interface{}) {
-	return buildInsertSQL(destination.QuoteTableName(table), columns, record, startRow, endRow)
+	return buildInsertSQL(quoteRedshiftTableName(table), columns, record, startRow, endRow)
 }
 
 func buildInsertSQL(targetRef string, columns []string, record interface {
@@ -282,7 +282,7 @@ type mergeParts struct {
 func (d *RedshiftDestination) buildMergeSQL(stagingTable, targetTable string, primaryKeys, allColumns []string) string {
 	parts := buildMergeParts(stagingTable, primaryKeys, allColumns)
 	var sql strings.Builder
-	fmt.Fprintf(&sql, "MERGE INTO %s AS target\n", destination.QuoteTableName(targetTable))
+	fmt.Fprintf(&sql, "MERGE INTO %s AS target\n", quoteRedshiftTableName(targetTable))
 	fmt.Fprintf(&sql, "USING %s AS source\n", parts.dedupSource)
 	fmt.Fprintf(&sql, "ON %s\n", parts.joinCondition)
 
@@ -369,7 +369,7 @@ func buildMergeParts(stagingTable string, primaryKeys, allColumns []string) merg
 		strings.Join(stagingQuoted, ", "),
 		strings.Join(stagingQuoted, ", "),
 		strings.Join(quotedPKsForPartition, ", "),
-		destination.QuoteTableName(stagingTable),
+		quoteRedshiftTableName(stagingTable),
 	)
 
 	return mergeParts{
@@ -390,7 +390,7 @@ func buildMergeParts(stagingTable string, primaryKeys, allColumns []string) merg
 // INSERT re-add that row as a duplicate.
 func buildPredicateMergeStatements(stagingTable, targetTable string, primaryKeys, allColumns []string, predicate string) []string {
 	parts := buildMergeParts(stagingTable, primaryKeys, allColumns)
-	target := destination.QuoteTableName(targetTable)
+	target := quoteRedshiftTableName(targetTable)
 	matchCondition := destination.MergeJoinCondition(parts.joinCondition, predicate)
 
 	var statements []string

@@ -2,6 +2,7 @@ package redshift
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -2741,4 +2742,60 @@ func TestRedshiftPrepareTableRefusesTargetHiddenByPendingEvolution(t *testing.T)
 	require.Equal(t, guardOID, db.tables["public.events"].oid)
 	require.Equal(t, []map[string]any{{"id": int64(1)}}, db.tables["public.events"].rows)
 	require.Empty(t, db.evolutionJournal)
+}
+
+func TestRedshiftCaseModeDetectionFailureFailsClosed(t *testing.T) {
+	ctx := t.Context()
+	d, db := newConnectedFakeRedshift()
+	db.caseSensitiveIDs = true
+	db.addTable("public", "Orders", []schema.Column{{Name: "id", DataType: schema.TypeInt64}}, nil)
+	db.addTable("public", "orders", []schema.Column{{Name: "id", DataType: schema.TypeInt64}}, nil)
+
+	db.queryRowErr = errors.New("transient connection reset")
+	_, _, err := d.resolveSchemaTable(ctx, db, `public."Orders"`)
+	require.Error(t, err)
+	db.queryRowErr = nil
+
+	s, tbl, err := d.resolveSchemaTable(ctx, db, `public."Orders"`)
+	require.NoError(t, err)
+	require.Equal(t, "public", s)
+	require.Equal(t, "Orders", tbl)
+}
+
+func TestRedshiftIdentifierFoldingIsASCIIOnly(t *testing.T) {
+	ctx := t.Context()
+	d, db := newConnectedFakeRedshift()
+	_, tbl, err := d.resolveSchemaTable(ctx, db, `public."ÄPFEL"`)
+	require.NoError(t, err)
+	require.Equal(t, "Äpfel", tbl)
+}
+
+func TestRedshiftDialectStrictlyQuotesQuotedTableRefs(t *testing.T) {
+	ref := quoteTable("public", `"orders"`)
+	require.Equal(t, `"public"."""orders"""`, ref)
+	dialect := &Dialect{}
+	require.Equal(t,
+		`ALTER TABLE "public"."""orders""" ADD COLUMN "c" BIGINT`,
+		dialect.AddColumnSQL(ref, schema.Column{Name: "c", DataType: schema.TypeInt64}))
+	require.Equal(t,
+		`ALTER TABLE "public"."orders" ADD COLUMN "c" BIGINT`,
+		dialect.AddColumnSQL("public.orders", schema.Column{Name: "c", DataType: schema.TypeInt64}))
+}
+
+func TestRedshiftActualColNamePrefersExactMatch(t *testing.T) {
+	cols := []string{"Date", "date", "id"}
+	require.Equal(t, "date", actualColName(cols, "date"))
+	require.Equal(t, "Date", actualColName(cols, "Date"))
+	require.Equal(t, "id", actualColName(cols, "ID"))
+}
+
+func TestRedshiftCDCMergeKeepsPayloadColumnDifferingFromPKOnlyByCase(t *testing.T) {
+	stmts := buildCDCMergeStatements(`"public"."stage"`, `"public"."t"`, destination.MergeOptions{
+		PrimaryKeys: []string{"ID"},
+		Columns:     []string{"ID", "id", destination.CDCLSNColumn, destination.CDCDeletedColumn, destination.CDCSyncedAtColumn},
+	})
+	require.NotEmpty(t, stmts)
+	require.Contains(t, stmts[0], `"id" = la."id"`, "payload column must be updated even though it case-folds to the PK name")
+	require.NotContains(t, stmts[0], `SET "ID" =`)
+	require.NotContains(t, stmts[0], `, "ID" = la."ID"`)
 }

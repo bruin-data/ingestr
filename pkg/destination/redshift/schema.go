@@ -31,6 +31,17 @@ func quoteTable(schemaName, tableName string) string {
 	return quoteRedshiftIdent(schemaName) + "." + quoteRedshiftIdent(tableName)
 }
 
+// quoteRedshiftTableName strictly quotes every component of a possibly
+// qualified, possibly quoted table name.
+func quoteRedshiftTableName(table string) string {
+	parts := tablename.SplitRaw(table)
+	quoted := make([]string, len(parts))
+	for i, p := range parts {
+		quoted[i] = quoteRedshiftIdent(unquoteRedshiftIdent(p))
+	}
+	return strings.Join(quoted, ".")
+}
+
 // quoteRedshiftIdent always quotes a raw (already unquoted) identifier.
 // destination.QuoteIdentifier passes through values that look pre-quoted, which
 // would let a decoded name such as `"a", "b"` expand into extra SQL.
@@ -69,10 +80,26 @@ func (d *RedshiftDestination) resolveSchemaTable(ctx context.Context, queryer re
 	if queryer == nil {
 		return schemaName, tableName, nil
 	}
-	if !d.identifiersCaseSensitive(ctx) {
-		schemaName, tableName = strings.ToLower(schemaName), strings.ToLower(tableName)
+	caseSensitive, err := d.identifiersCaseSensitive(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	if !caseSensitive {
+		schemaName, tableName = foldRedshiftIdent(schemaName), foldRedshiftIdent(tableName)
 	}
 	return schemaName, tableName, nil
+}
+
+// foldRedshiftIdent mirrors Redshift's identifier folding, which lower-cases
+// ASCII letters only; Unicode case mapping would merge distinct relations.
+func foldRedshiftIdent(ident string) string {
+	b := []byte(ident)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }
 
 // identifiersCaseSensitive reports whether the session preserves the case of
@@ -80,18 +107,18 @@ func (d *RedshiftDestination) resolveSchemaTable(ctx context.Context, queryer re
 // (off), Redshift folds even quoted identifiers to lower case, so catalog
 // lookups and ownership keys must use the folded spelling; with it on, a
 // differently cased name is a distinct relation and must never be matched.
-func (d *RedshiftDestination) identifiersCaseSensitive(ctx context.Context) bool {
+func (d *RedshiftDestination) identifiersCaseSensitive(ctx context.Context) (bool, error) {
 	d.caseModeMu.Lock()
 	defer d.caseModeMu.Unlock()
 	if d.caseModeKnown {
-		return d.caseSensitive
+		return d.caseSensitive, nil
 	}
 	if d.db == nil {
-		return false
+		return false, nil
 	}
 	var value string
 	if err := d.db.QueryRow(ctx, `SELECT current_setting('enable_case_sensitive_identifier')`).Scan(&value); err != nil {
-		return false
+		return false, fmt.Errorf("failed to read Redshift enable_case_sensitive_identifier: %w", err)
 	}
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "on", "true", "1", "yes":
@@ -100,7 +127,7 @@ func (d *RedshiftDestination) identifiersCaseSensitive(ctx context.Context) bool
 		d.caseSensitive = false
 	}
 	d.caseModeKnown = true
-	return d.caseSensitive
+	return d.caseSensitive, nil
 }
 
 func ensureSchemaExists(ctx context.Context, queryer redshiftQueryer, schemaName string) error {

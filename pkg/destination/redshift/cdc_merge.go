@@ -181,6 +181,11 @@ func containsColFold(cols []string, target string) bool {
 
 func actualColName(cols []string, target string) string {
 	for _, col := range cols {
+		if col == target {
+			return col
+		}
+	}
+	for _, col := range cols {
 		if strings.EqualFold(col, target) {
 			return col
 		}
@@ -220,7 +225,7 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 	pkSet := make(map[string]struct{}, len(primaryKeys))
 	quotedPKs := make([]string, len(primaryKeys))
 	for i, pk := range primaryKeys {
-		pkSet[strings.ToLower(pk)] = struct{}{}
+		pkSet[actualColName(allColumns, pk)] = struct{}{}
 		quotedPKs[i] = destination.QuoteIdentifier(pk)
 	}
 	pkList := strings.Join(quotedPKs, ", ")
@@ -236,7 +241,7 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 
 	var payloadCols []string
 	for _, col := range destCols {
-		if _, isPK := pkSet[strings.ToLower(col)]; !isPK && !destination.IsCDCMetaColumn(col) {
+		if _, isPK := pkSet[col]; !isPK && !destination.IsCDCMetaColumn(col) {
 			payloadCols = append(payloadCols, col)
 		}
 	}
@@ -275,7 +280,7 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 	if hasUnchanged {
 		for i, col := range payloadCols {
 			alias := fmt.Sprintf("__ingestr_v_%d", i)
-			valueAliasByCol[strings.ToLower(col)] = alias
+			valueAliasByCol[col] = alias
 			qCol := destination.QuoteIdentifier(col)
 			memberBytes, _ := json.Marshal(col)
 			member := string(memberBytes)
@@ -302,7 +307,7 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 	buildActiveUpdateSets := func(srcAlias string) string {
 		var sets []string
 		for _, col := range destCols {
-			if _, isPK := pkSet[strings.ToLower(col)]; isPK {
+			if _, isPK := pkSet[col]; isPK {
 				continue
 			}
 			qCol := destination.QuoteIdentifier(col)
@@ -315,7 +320,7 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 				continue
 			}
 			if hasUnchanged {
-				qValAlias := destination.QuoteIdentifier(valueAliasByCol[strings.ToLower(col)])
+				qValAlias := destination.QuoteIdentifier(valueAliasByCol[col])
 				sets = append(sets, fmt.Sprintf(
 					"%s = CASE WHEN %s.%s IS NOT NULL THEN %s.%s ELSE %s.%s END",
 					qCol, qValAlias, firstPKQuoted, qValAlias, qCol, targetRef, qCol,
@@ -331,12 +336,12 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 		vals := make([]string, len(destCols))
 		for i, col := range destCols {
 			qCol := destination.QuoteIdentifier(col)
-			if _, isPK := pkSet[strings.ToLower(col)]; isPK || destination.IsCDCMetaColumn(col) {
+			if _, isPK := pkSet[col]; isPK || destination.IsCDCMetaColumn(col) {
 				vals[i] = srcAlias + "." + qCol
 				continue
 			}
 			if hasUnchanged {
-				qValAlias := destination.QuoteIdentifier(valueAliasByCol[strings.ToLower(col)])
+				qValAlias := destination.QuoteIdentifier(valueAliasByCol[col])
 				vals[i] = qValAlias + "." + qCol
 			} else if payloadFromActive {
 				vals[i] = "la." + qCol
