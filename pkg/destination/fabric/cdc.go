@@ -220,8 +220,9 @@ func buildFabricMergeSQL(opts destination.MergeOptions) string {
 		return buildFabricCDCMergeSQL(opts.TargetTable, opts.StagingTable, opts.PrimaryKeys, opts.Columns, opts.IncrementalPredicate)
 	}
 
-	quotedColumns := quoteColumns(opts.Columns)
-	nonPKColumns := filterColumns(opts.Columns, opts.PrimaryKeys)
+	columns := destination.DestinationColumns(opts.Columns)
+	quotedColumns := quoteColumns(columns)
+	nonPKColumns := filterColumns(columns, opts.PrimaryKeys)
 	return buildMergeSQLWithPredicate(opts.TargetTable, opts.StagingTable, opts.PrimaryKeys, quotedColumns, nonPKColumns, opts.IncrementalPredicate)
 }
 
