@@ -1485,3 +1485,93 @@ func TestBuildFabricCDCMergeSQLWithAllCDCSourcesColumns(t *testing.T) {
 	assert.Contains(t, sqlText, "la.[tenant_id] = act.[tenant_id] AND la.[id] = act.[id]")
 	assert.False(t, strings.Contains(sqlText, "OPENJSON"))
 }
+
+func TestFencedWritesVerifyRunLeaseInsideTransaction(t *testing.T) {
+	expected := destination.CDCTargetKey("wh", "101", "2026-01-01T00:00:00")
+	mergeOpts := destination.MergeOptions{
+		TargetTable:            "dbo.events",
+		StagingTable:           "_bruin_staging.events_tmp",
+		PrimaryKeys:            []string{"id"},
+		Columns:                []string{"id", "val", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at"},
+		CDCExpectedIncarnation: expected,
+	}
+	newLease := func(dest *FabricDestination) *fabricCDCRunLease {
+		lease := &fabricCDCRunLease{
+			d:       dest,
+			schema:  cdcLeaseSchema,
+			name:    "cdc_lease_test",
+			token:   "token-a",
+			done:    make(chan struct{}),
+			stop:    make(chan struct{}),
+			stopped: make(chan struct{}),
+		}
+		lease.lastHeartbeat.Store(time.Now().UnixNano())
+		dest.registerCDCLease(lease)
+		return lease
+	}
+
+	t.Run("merge commits while lease is still owned", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		dest := &FabricDestination{db: db, database: "wh"}
+		newLease(dest)
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT TOP 1 \[token\] FROM \[_bruin_staging\]\.\[cdc_lease_test\]`).
+			WillReturnRows(sqlmock.NewRows([]string{"token"}).AddRow("token-a"))
+		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("dbo", "events").
+			WillReturnRows(sqlmock.NewRows([]string{"object_id", "create_date"}).AddRow(int64(101), "2026-01-01T00:00:00"))
+		mock.ExpectExec("MERGE").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(`SELECT TOP 1 \[token\] FROM \[_bruin_staging\]\.\[cdc_lease_test\]`).
+			WillReturnRows(sqlmock.NewRows([]string{"token"}).AddRow("token-a"))
+		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("dbo", "events").
+			WillReturnRows(sqlmock.NewRows([]string{"object_id", "create_date"}).AddRow(int64(101), "2026-01-01T00:00:00"))
+		mock.ExpectCommit()
+
+		require.NoError(t, dest.MergeTable(t.Context(), mergeOpts))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("stale holder cannot truncate after takeover", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		dest := &FabricDestination{db: db, database: "wh"}
+		lease := newLease(dest)
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT TOP 1 \[token\] FROM \[_bruin_staging\]\.\[cdc_lease_test\]`).
+			WillReturnRows(sqlmock.NewRows([]string{"token"}).AddRow("token-b"))
+		mock.ExpectRollback()
+
+		err = dest.TruncateCDCTableIfIncarnation(t.Context(), "dbo.events", expected)
+		require.ErrorIs(t, err, source.ErrConnectorLeaseLost)
+		require.ErrorIs(t, lease.Err(), source.ErrConnectorLeaseLost)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("stale holder cannot commit atomic truncate merge when lease table is gone", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		dest := &FabricDestination{db: db, database: "wh"}
+		newLease(dest)
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT TOP 1 \[token\] FROM \[_bruin_staging\]\.\[cdc_lease_test\]`).
+			WillReturnRows(sqlmock.NewRows([]string{"token"}))
+		mock.ExpectRollback()
+
+		err = dest.MergeCDCTablesAtomically(t.Context(), []destination.CDCAtomicTableMerge{{Options: mergeOpts, Truncate: true}})
+		require.ErrorIs(t, err, source.ErrConnectorLeaseLost)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("released lease is no longer checked", func(t *testing.T) {
+		dest := &FabricDestination{}
+		lease := newLease(dest)
+		dest.unregisterCDCLease(lease)
+		require.NoError(t, dest.checkCDCLeasesTx(t.Context(), nil))
+	})
+}
