@@ -638,11 +638,7 @@ func TestClaimAndPrepareEmptyCDCTarget(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
-	t.Run("cleans up newly created claim if table creation fails", func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer func() { _ = db.Close() }()
-
+	expectNewClaim := func(mock sqlmock.Sqlmock) {
 		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("dbo", "orders").WillReturnError(sql.ErrNoRows)
 		mock.ExpectQuery(`SELECT \[connector_id\] FROM \[_bruin_staging\]\.\[cdc_targets\]`).WithArgs(canonical).WillReturnError(sql.ErrNoRows)
 		mock.ExpectExec(`CREATE VIEW \[_bruin_staging\]\.\[cdc_claim_`).WillReturnResult(sqlmock.NewResult(0, 0))
@@ -651,19 +647,62 @@ func TestClaimAndPrepareEmptyCDCTarget(t *testing.T) {
 		mock.ExpectQuery(`SELECT \[connector_id\] FROM \[_bruin_staging\]\.\[cdc_targets\]`).WithArgs(canonical).WillReturnError(sql.ErrNoRows)
 		mock.ExpectExec(`INSERT INTO \[_bruin_staging\]\.\[cdc_targets\]`).WithArgs(canonical, ownerID).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectCommit()
-
-		mock.ExpectExec("CREATE TABLE").WillReturnError(mssqldb.Error{Number: 2714, Message: "already exists"})
-		mock.ExpectExec(`DROP VIEW IF EXISTS \[_bruin_staging\]\.\[cdc_claim_`).WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectExec(`DELETE FROM \[_bruin_staging\]\.\[cdc_targets\] WHERE \[destination_table\] = @p1 AND \[connector_id\] = @p2`).
-			WithArgs(canonical, ownerID).WillReturnResult(sqlmock.NewResult(0, 1))
-
-		dest := &FabricDestination{db: db}
-		_, err = dest.ClaimAndPrepareEmptyCDCTarget(t.Context(), "_bruin_staging.cdc_targets", claim, destination.PrepareOptions{
+	}
+	prepare := func(dest *FabricDestination) error {
+		_, err := dest.ClaimAndPrepareEmptyCDCTarget(t.Context(), "_bruin_staging.cdc_targets", claim, destination.PrepareOptions{
 			Table:       "dbo.orders",
 			Schema:      tableSchema,
 			PrimaryKeys: []string{"id"},
 		})
-		require.Error(t, err)
+		return err
+	}
+
+	t.Run("cleans up newly created claim if table creation fails", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		expectNewClaim(mock)
+		mock.ExpectExec("CREATE TABLE").WillReturnError(errors.New("transient failure"))
+		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("dbo", "orders").WillReturnError(sql.ErrNoRows)
+		mock.ExpectExec(`DROP VIEW IF EXISTS \[_bruin_staging\]\.\[cdc_claim_`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(`DELETE FROM \[_bruin_staging\]\.\[cdc_targets\] WHERE \[destination_table\] = @p1 AND \[connector_id\] = @p2`).
+			WithArgs(canonical, ownerID).WillReturnResult(sqlmock.NewResult(0, 1))
+
+		require.Error(t, prepare(&FabricDestination{db: db}))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("keeps claim when the target now exists", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		expectNewClaim(mock)
+		mock.ExpectExec("CREATE TABLE").WillReturnError(mssqldb.Error{Number: 2714, Message: "already exists"})
+		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("dbo", "orders").
+			WillReturnRows(sqlmock.NewRows([]string{"object_id", "create_date"}).AddRow(int64(77), "2026-01-01T00:00:00"))
+
+		require.Error(t, prepare(&FabricDestination{db: db}))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("keeps claim when the run lease was taken over", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		dest := &FabricDestination{db: db}
+		lease := &fabricCDCRunLease{d: dest, schema: cdcLeaseSchema, name: "cdc_lease_test", token: "token-a", done: make(chan struct{})}
+		lease.lastHeartbeat.Store(time.Now().UnixNano())
+		dest.registerCDCLease(lease)
+
+		expectNewClaim(mock)
+		mock.ExpectExec("CREATE TABLE").WillReturnError(errors.New("transient failure"))
+		mock.ExpectQuery(`SELECT TOP 1 \[token\] FROM \[_bruin_staging\]\.\[cdc_lease_test\]`).
+			WillReturnRows(sqlmock.NewRows([]string{"token"}).AddRow("token-b"))
+
+		require.Error(t, prepare(dest))
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
