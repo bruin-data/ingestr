@@ -536,17 +536,43 @@ func missingColumns(source, target []describedColumn) []describedColumn {
 	return missing
 }
 
-// dropSwapBackupIfOwned drops the deterministic swap-old table only while it
-// still holds the table this swap displaced. A concurrent swap of the same
-// target may have moved that table aside and parked its own backup under the
-// same name; dropping that would destroy its only recovery copy.
-func (d *DatabricksDestination) dropSwapBackupIfOwned(ctx context.Context, backupFull, movedID string) {
+// releaseSwapBackup takes the deterministic swap-old table out of the
+// recovery slot right after a successful swap, so a later recovery cannot
+// resurrect a superseded generation. The table is first claimed with an
+// atomic rename to a private name and only then inspected: a concurrent swap
+// of the same target may have parked its own displaced table under the same
+// deterministic name, and that copy is put back instead of being dropped.
+func (d *DatabricksDestination) releaseSwapBackup(ctx context.Context, catalog, schemaName, tableName, backupFull, movedID string) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	_, _, _, id, exists, err := d.tableIdentity(cleanupCtx, backupFull)
-	if err != nil || !exists || id != movedID {
-		config.Debug("[DATABRICKS] Keeping swap backup %s: no longer the displaced table (err=%v)", backupFull, err)
+	op := "swap_drop"
+	if movedID == "" {
+		op = "swap_orphan"
+	}
+	claimName, err := newPrivateTableName(tableName, op)
+	if err != nil {
+		config.Debug("[DATABRICKS] Keeping swap backup %s: %v", backupFull, err)
 		return
 	}
-	_ = d.executeStatement(cleanupCtx, "DROP TABLE IF EXISTS "+backupFull)
+	claimFull := quoteTableParts(catalog, schemaName, claimName)
+	if err := d.executeStatement(cleanupCtx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", backupFull, claimFull)); err != nil {
+		config.Debug("[DATABRICKS] Could not release swap backup %s: %v", backupFull, err)
+		return
+	}
+	if movedID == "" {
+		config.Debug("[DATABRICKS] Preserved swap backup %s of unknown identity as %s", backupFull, claimFull)
+		return
+	}
+	_, _, _, id, exists, err := d.tableIdentity(cleanupCtx, claimFull)
+	if err == nil && exists && id == movedID {
+		_ = d.executeStatement(cleanupCtx, "DROP TABLE IF EXISTS "+claimFull)
+		return
+	}
+	if err == nil && exists {
+		if restoreErr := d.executeStatement(cleanupCtx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", claimFull, backupFull)); restoreErr != nil {
+			config.Debug("[DATABRICKS] Preserved another swap's backup %s as %s: %v", backupFull, claimFull, restoreErr)
+		}
+		return
+	}
+	config.Debug("[DATABRICKS] Preserved swap backup %s as %s (identity unknown: %v)", backupFull, claimFull, err)
 }

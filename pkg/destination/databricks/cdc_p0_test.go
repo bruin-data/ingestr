@@ -2,6 +2,7 @@ package databricks
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -101,7 +102,7 @@ func TestSwapTableKeepsBackupParkedByAnotherSwap(t *testing.T) {
 			published = true
 			return nil
 		}
-		if published && stmt == "DESCRIBE DETAIL "+oldRef {
+		if published && strings.HasPrefix(stmt, "ALTER TABLE "+oldRef+" RENAME TO ") && strings.Contains(stmt, "__ingestr_swap_drop_orders_") {
 			// Another process's swap moved our backup aside and parked its own
 			// displaced table under the same deterministic name.
 			state.tables[oldRef] = mockUCTable{id: "uuid-other-backup", rows: 5}
@@ -118,7 +119,7 @@ func TestSwapTableKeepsBackupParkedByAnotherSwap(t *testing.T) {
 	require.True(t, ok, "another swap's backup must not be dropped")
 	assert.Equal(t, "uuid-other-backup", backup.id)
 	for _, stmt := range *stmts {
-		assert.NotEqual(t, "DROP TABLE IF EXISTS "+oldRef, stmt)
+		assert.False(t, strings.HasPrefix(stmt, "DROP TABLE"), "no backup may be dropped: %s", stmt)
 	}
 
 	uc2 := newMockUCState(map[string]mockUCTable{
@@ -132,7 +133,83 @@ func TestSwapTableKeepsBackupParkedByAnotherSwap(t *testing.T) {
 	}))
 	_, ok = uc2.getTable(oldRef)
 	assert.False(t, ok, "own backup is still dropped after a clean swap")
+	uc2.mu.Lock()
+	for ref, tbl := range uc2.tables {
+		assert.NotEqual(t, "uuid-orig", tbl.id, "displaced table must be dropped, found at %s", ref)
+	}
+	uc2.mu.Unlock()
 }
+
+func TestSwapBackupLeftByFailedCleanupIsNotResurrected(t *testing.T) {
+	ctx := context.Background()
+	stagingRef := "`main`.`ingestr_staging`.`stg_orders`"
+	oldRef := quoteTableParts("main", "analytics", swapOldTableName("main", "analytics", "orders"))
+	uc := newMockUCState(map[string]mockUCTable{
+		liveOrdersRef: {id: "uuid-orig", rows: 10},
+		stagingRef:    {id: "uuid-stg", rows: 50},
+	})
+	published := false
+	uc.onStmt = func(stmt string, _ *mockUCState) error {
+		if strings.HasPrefix(stmt, "ALTER TABLE "+stagingRef+" RENAME TO "+liveOrdersRef) {
+			published = true
+		}
+		if published && strings.HasPrefix(stmt, "DROP TABLE IF EXISTS ") && strings.Contains(stmt, "__ingestr_swap_drop_orders_") {
+			return errors.New("transient warehouse error")
+		}
+		return nil
+	}
+	dest, _ := newTestDatabricksDestination(t, uc.handle)
+	require.NoError(t, dest.SwapTable(ctx, destination.SwapOptions{
+		TargetTable:  "analytics.orders",
+		StagingTable: "ingestr_staging.stg_orders",
+	}))
+	_, ok := uc.getTable(oldRef)
+	require.False(t, ok, "a failed drop must not leave the superseded table in the recovery slot")
+
+	uc.mu.Lock()
+	delete(uc.tables, liveOrdersRef)
+	uc.mu.Unlock()
+	_, exists, err := dest.CDCTargetIncarnation(ctx, "analytics.orders")
+	require.NoError(t, err)
+	assert.False(t, exists, "an intentionally dropped target must stay dropped")
+}
+
+func TestPlainMergeSkipsStagingOnlyCDCColumns(t *testing.T) {
+	dest := &DatabricksDestination{catalog: "main", schemaName: "analytics"}
+	sql := dest.buildNonCDCMergeSQL(destination.MergeOptions{
+		TargetTable:  "analytics.orders",
+		StagingTable: "ingestr_staging.stg_orders",
+		Columns:      []string{"id", "value", destination.CDCUnchangedColsColumn},
+		PrimaryKeys:  []string{"id"},
+	})
+	assert.NotContains(t, sql, destination.CDCUnchangedColsColumn)
+	assert.Contains(t, sql, "target.`value` = source.`value`")
+}
+
+func TestLateClaimIsKeptWhenTargetAppearsOrLeaseIsLost(t *testing.T) {
+	ctx := context.Background()
+	uc := newMockUCState(nil)
+	dest, _ := newTestDatabricksDestination(t, uc.handle)
+
+	assert.True(t, dest.claimCleanupSafe(ctx, "analytics.orders"))
+
+	uc.setTable(liveOrdersRef, mockUCTable{id: "uuid-successor", rows: 1})
+	assert.False(t, dest.claimCleanupSafe(ctx, "analytics.orders"), "a successor's live target keeps the claim")
+
+	uc.mu.Lock()
+	delete(uc.tables, liveOrdersRef)
+	uc.mu.Unlock()
+	lost := &lostLease{done: make(chan struct{})}
+	close(lost.done)
+	leaseCtx := source.WithConnectorLeaseGuard(ctx, source.NewConnectorLeaseGuard(lost))
+	assert.False(t, dest.claimCleanupSafe(leaseCtx, "analytics.orders"), "a run that lost its lease keeps the claim")
+}
+
+type lostLease struct{ done chan struct{} }
+
+func (l *lostLease) Done() <-chan struct{} { return l.done }
+func (l *lostLease) Err() error            { return source.ErrConnectorLeaseLost }
+func (l *lostLease) Release() error        { return nil }
 
 func TestFencedWritesRequireLiveRunLease(t *testing.T) {
 	ctx := context.Background()
