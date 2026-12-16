@@ -519,6 +519,11 @@ func (d *DatabricksDestination) SwapTable(ctx context.Context, opts destination.
 	if opts.CDCExpectedResultIncarnation != "" {
 		resultInc, _, _, exists, err := d.ensureTableIncarnationStampLocked(ctx, opts.TargetTable, opts.CDCExpectedResultIncarnation)
 		if err != nil || !exists || resultInc != opts.CDCExpectedResultIncarnation {
+			if leaseErr := source.ConnectorLeaseLoss(ctx); leaseErr != nil {
+				// A fenced-out run must not roll back: a successor holding the
+				// lease may already have replaced and committed this target.
+				return errors.Join(leaseErr, fmt.Errorf("databricks CDC target %q physical incarnation changed after swap", opts.TargetTable), err)
+			}
 			undoCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			var undoErr, restoreErr error
 			// Claim whatever is live at the target with one atomic rename to a

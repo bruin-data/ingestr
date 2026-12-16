@@ -321,6 +321,7 @@ func TestDescribeParsingKeepsHashPrefixedColumns(t *testing.T) {
 		if strings.HasPrefix(stmt, "DESCRIBE TABLE ") {
 			return makeQueryResponse([]string{"col_name", "data_type", "comment"}, [][]string{
 				{"#tag", "string", ""},
+				{"# status", "string", ""},
 				{"id", "bigint", ""},
 				{"_cdc_lsn", "string", ""},
 				{"", "", ""},
@@ -335,14 +336,56 @@ func TestDescribeParsingKeepsHashPrefixedColumns(t *testing.T) {
 	sch, err := dest.GetTableSchema(ctx, "analytics.orders")
 	require.NoError(t, err)
 	require.NotNil(t, sch)
-	assert.Equal(t, []string{"#tag", "id", "_cdc_lsn"}, sch.ColumnNames())
+	assert.Equal(t, []string{"#tag", "# status", "id", "_cdc_lsn"}, sch.ColumnNames())
 
 	cols, err := dest.describeColumns(ctx, liveOrdersRef)
 	require.NoError(t, err)
-	require.Len(t, cols, 3)
+	require.Len(t, cols, 4)
 	assert.Equal(t, "#tag", cols[0].name)
 
 	assert.True(t, isDescribeSectionRow("# Detailed Table Information", ""))
 	assert.True(t, isDescribeSectionRow("# col_name", "data_type"))
 	assert.False(t, isDescribeSectionRow("#tag", "string"))
+	assert.False(t, isDescribeSectionRow("# status", "string"))
+}
+
+func TestSwapTableFencedOutRunDoesNotRollBackSuccessor(t *testing.T) {
+	ctx := context.Background()
+	stagingRef := "`main`.`ingestr_staging`.`stg_orders`"
+	uc := newMockUCState(map[string]mockUCTable{
+		liveOrdersRef: {id: "uuid-orig", rows: 10},
+		stagingRef:    {id: "uuid-stg", rows: 50},
+	})
+	lease := &lostLease{done: make(chan struct{})}
+	published := false
+	uc.onStmt = func(stmt string, state *mockUCState) error {
+		if strings.HasPrefix(stmt, "ALTER TABLE "+stagingRef+" RENAME TO "+liveOrdersRef) {
+			published = true
+			return nil
+		}
+		if published && strings.HasPrefix(stmt, "DESCRIBE DETAIL "+liveOrdersRef) && state.tables[liveOrdersRef].id == "uuid-stg" {
+			// This run stalls past its lease; a successor replaces the target.
+			state.tables[liveOrdersRef] = mockUCTable{id: "uuid-successor", rows: 99}
+			select {
+			case <-lease.done:
+			default:
+				close(lease.done)
+			}
+		}
+		return nil
+	}
+	dest, _ := newTestDatabricksDestination(t, uc.handle)
+	leaseCtx := source.WithConnectorLeaseGuard(ctx, source.NewConnectorLeaseGuard(lease))
+
+	err := dest.SwapTable(leaseCtx, destination.SwapOptions{
+		TargetTable:                   "analytics.orders",
+		StagingTable:                  "ingestr_staging.stg_orders",
+		CDCExpectedIncarnation:        destination.CDCTargetKey("main", "analytics", "orders", "uuid-orig"),
+		CDCExpectedStagingIncarnation: destination.CDCTargetKey("main", "ingestr_staging", "stg_orders", "uuid-stg"),
+		CDCExpectedResultIncarnation:  destination.CDCTargetKey("main", "analytics", "orders", "uuid-stg"),
+	})
+	require.ErrorIs(t, err, source.ErrConnectorLeaseLost)
+	tbl, ok := uc.getTable(liveOrdersRef)
+	require.True(t, ok)
+	assert.Equal(t, "uuid-successor", tbl.id, "the successor's committed target must stay live")
 }
