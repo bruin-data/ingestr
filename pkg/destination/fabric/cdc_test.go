@@ -1614,3 +1614,22 @@ func TestFencedWritesVerifyRunLeaseInsideTransaction(t *testing.T) {
 		require.NoError(t, dest.checkCDCLeasesTx(t.Context(), nil))
 	})
 }
+
+func TestBuildFabricMergeSQLUserCDCDeletedColumnUsesPlainMerge(t *testing.T) {
+	sql := buildFabricMergeSQL(destination.MergeOptions{
+		TargetTable:  "dbo.items",
+		StagingTable: "_bruin_staging.items_tmp",
+		PrimaryKeys:  []string{"id"},
+		Columns:      []string{"id", "value", "_cdc_deleted"},
+	})
+	require.NotContains(t, sql, "_cdc_lsn")
+	require.Contains(t, sql, "target.[_cdc_deleted] = source.[_cdc_deleted]")
+
+	cdcSQL := buildFabricMergeSQL(destination.MergeOptions{
+		TargetTable:  "dbo.items",
+		StagingTable: "_bruin_staging.items_tmp",
+		PrimaryKeys:  []string{"id"},
+		Columns:      []string{"id", "value", "_cdc_lsn", "_cdc_deleted"},
+	})
+	require.Contains(t, cdcSQL, "[_cdc_lsn]")
+}
