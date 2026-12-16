@@ -202,6 +202,8 @@ func TestPrepareTableRequirePrimaryKeyMatch(t *testing.T) {
 		tableSchema := &schema.TableSchema{Columns: []schema.Column{
 			{Name: "id", DataType: schema.TypeInt64},
 			{Name: "val", DataType: schema.TypeString},
+			{Name: destination.CDCLSNColumn, DataType: schema.TypeString},
+			{Name: destination.CDCDeletedColumn, DataType: schema.TypeBoolean},
 		}}
 		createSQL := buildCreateTableSQL("dbo.events", tableSchema.Columns, []string{"id"})
 		mock.ExpectExec(regexp.QuoteMeta(createSQL)).WillReturnResult(sqlmock.NewResult(0, 0))
@@ -237,6 +239,30 @@ func TestPrepareTableRequirePrimaryKeyMatch(t *testing.T) {
 			RequirePrimaryKeyMatch: true,
 		})
 		require.ErrorContains(t, err, "must have primary key [id]; found [other_id]")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("user _cdc_deleted column without _cdc_lsn skips PK match", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		tableSchema := &schema.TableSchema{Columns: []schema.Column{
+			{Name: "id", DataType: schema.TypeInt64},
+			{Name: "external_id", DataType: schema.TypeString},
+			{Name: destination.CDCDeletedColumn, DataType: schema.TypeBoolean},
+		}}
+		mock.ExpectExec("CREATE TABLE").WillReturnError(mssqldb.Error{Number: 2714, Message: "There is already an object named 'events'"})
+
+		dest := &FabricDestination{db: db}
+		err = dest.PrepareTable(t.Context(), destination.PrepareOptions{
+			Table:                  "dbo.events",
+			Schema:                 tableSchema,
+			PrimaryKeys:            []string{"external_id"},
+			CDCMode:                true,
+			RequirePrimaryKeyMatch: true,
+		})
+		require.NoError(t, err)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -662,14 +688,20 @@ func TestClaimAndPrepareEmptyCDCTarget(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = db.Close() }()
 
+		dest := &FabricDestination{db: db}
+		newTestLease(dest)
 		expectNewClaim(mock)
 		mock.ExpectExec("CREATE TABLE").WillReturnError(errors.New("transient failure"))
+		mock.ExpectBegin()
+		mock.ExpectExec(`UPDATE \[_bruin_staging\]\.\[cdc_lease_test\] SET \[heartbeat\]`).WithArgs("token-a").WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("dbo", "orders").WillReturnError(sql.ErrNoRows)
 		mock.ExpectExec(`DROP VIEW IF EXISTS \[_bruin_staging\]\.\[cdc_claim_`).WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec(`DELETE FROM \[_bruin_staging\]\.\[cdc_targets\] WHERE \[destination_table\] = @p1 AND \[connector_id\] = @p2`).
 			WithArgs(canonical, ownerID).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
 
-		require.Error(t, prepare(&FabricDestination{db: db}))
+		err = prepare(dest)
+		require.ErrorContains(t, err, "transient failure")
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -680,8 +712,10 @@ func TestClaimAndPrepareEmptyCDCTarget(t *testing.T) {
 
 		expectNewClaim(mock)
 		mock.ExpectExec("CREATE TABLE").WillReturnError(mssqldb.Error{Number: 2714, Message: "already exists"})
+		mock.ExpectBegin()
 		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("dbo", "orders").
 			WillReturnRows(sqlmock.NewRows([]string{"object_id", "create_date"}).AddRow(int64(77), "2026-01-01T00:00:00"))
+		mock.ExpectRollback()
 
 		require.Error(t, prepare(&FabricDestination{db: db}))
 		require.NoError(t, mock.ExpectationsWereMet())
@@ -693,18 +727,52 @@ func TestClaimAndPrepareEmptyCDCTarget(t *testing.T) {
 		defer func() { _ = db.Close() }()
 
 		dest := &FabricDestination{db: db}
-		lease := &fabricCDCRunLease{d: dest, schema: cdcLeaseSchema, name: "cdc_lease_test", token: "token-a", done: make(chan struct{})}
-		lease.lastHeartbeat.Store(time.Now().UnixNano())
-		dest.registerCDCLease(lease)
-
+		newTestLease(dest)
 		expectNewClaim(mock)
 		mock.ExpectExec("CREATE TABLE").WillReturnError(errors.New("transient failure"))
-		mock.ExpectQuery(`SELECT TOP 1 \[token\] FROM \[_bruin_staging\]\.\[cdc_lease_test\]`).
-			WillReturnRows(sqlmock.NewRows([]string{"token"}).AddRow("token-b"))
+		mock.ExpectBegin()
+		mock.ExpectExec(`UPDATE \[_bruin_staging\]\.\[cdc_lease_test\] SET \[heartbeat\]`).WithArgs("token-a").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectRollback()
 
-		require.Error(t, prepare(dest))
+		require.ErrorContains(t, prepare(dest), "no longer owned")
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
+
+	t.Run("keeps claim when the run lease is already lost locally", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		dest := &FabricDestination{db: db}
+		lease := newTestLease(dest)
+		expectNewClaim(mock)
+		mock.ExpectExec("CREATE TABLE").WillReturnError(errors.New("transient failure"))
+		lease.markLost(errors.New("expired"))
+		ctx := source.WithConnectorLeaseGuard(t.Context(), source.NewConnectorLeaseGuard(lease))
+
+		_, err = dest.ClaimAndPrepareEmptyCDCTarget(ctx, "_bruin_staging.cdc_targets", claim, destination.PrepareOptions{
+			Table:       "dbo.orders",
+			Schema:      tableSchema,
+			PrimaryKeys: []string{"id"},
+		})
+		require.Error(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func newTestLease(dest *FabricDestination) *fabricCDCRunLease {
+	lease := &fabricCDCRunLease{
+		d:       dest,
+		schema:  cdcLeaseSchema,
+		name:    "cdc_lease_test",
+		token:   "token-a",
+		done:    make(chan struct{}),
+		stop:    make(chan struct{}),
+		stopped: make(chan struct{}),
+	}
+	lease.lastHeartbeat.Store(time.Now().UnixNano())
+	dest.registerCDCLease(lease)
+	return lease
 }
 
 func TestTruncateCDCTableIfIncarnation(t *testing.T) {
@@ -1534,20 +1602,6 @@ func TestFencedWritesVerifyRunLeaseInsideTransaction(t *testing.T) {
 		Columns:                []string{"id", "val", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at"},
 		CDCExpectedIncarnation: expected,
 	}
-	newLease := func(dest *FabricDestination) *fabricCDCRunLease {
-		lease := &fabricCDCRunLease{
-			d:       dest,
-			schema:  cdcLeaseSchema,
-			name:    "cdc_lease_test",
-			token:   "token-a",
-			done:    make(chan struct{}),
-			stop:    make(chan struct{}),
-			stopped: make(chan struct{}),
-		}
-		lease.lastHeartbeat.Store(time.Now().UnixNano())
-		dest.registerCDCLease(lease)
-		return lease
-	}
 
 	t.Run("merge commits while lease is still owned", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
@@ -1555,7 +1609,7 @@ func TestFencedWritesVerifyRunLeaseInsideTransaction(t *testing.T) {
 		defer func() { _ = db.Close() }()
 
 		dest := &FabricDestination{db: db, database: "wh"}
-		newLease(dest)
+		newTestLease(dest)
 		mock.ExpectBegin()
 		mock.ExpectQuery(`SELECT TOP 1 \[token\] FROM \[_bruin_staging\]\.\[cdc_lease_test\]`).
 			WillReturnRows(sqlmock.NewRows([]string{"token"}).AddRow("token-a"))
@@ -1578,7 +1632,7 @@ func TestFencedWritesVerifyRunLeaseInsideTransaction(t *testing.T) {
 		defer func() { _ = db.Close() }()
 
 		dest := &FabricDestination{db: db, database: "wh"}
-		lease := newLease(dest)
+		lease := newTestLease(dest)
 		mock.ExpectBegin()
 		mock.ExpectQuery(`SELECT TOP 1 \[token\] FROM \[_bruin_staging\]\.\[cdc_lease_test\]`).
 			WillReturnRows(sqlmock.NewRows([]string{"token"}).AddRow("token-b"))
@@ -1596,7 +1650,7 @@ func TestFencedWritesVerifyRunLeaseInsideTransaction(t *testing.T) {
 		defer func() { _ = db.Close() }()
 
 		dest := &FabricDestination{db: db, database: "wh"}
-		newLease(dest)
+		newTestLease(dest)
 		mock.ExpectBegin()
 		mock.ExpectQuery(`SELECT TOP 1 \[token\] FROM \[_bruin_staging\]\.\[cdc_lease_test\]`).
 			WillReturnRows(sqlmock.NewRows([]string{"token"}))
@@ -1609,7 +1663,7 @@ func TestFencedWritesVerifyRunLeaseInsideTransaction(t *testing.T) {
 
 	t.Run("released lease is no longer checked", func(t *testing.T) {
 		dest := &FabricDestination{}
-		lease := newLease(dest)
+		lease := newTestLease(dest)
 		dest.unregisterCDCLease(lease)
 		require.NoError(t, dest.checkCDCLeasesTx(t.Context(), nil))
 	})
