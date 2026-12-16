@@ -830,14 +830,19 @@ func (d *FabricDestination) SupportsAtomicSwap() bool { return true }
 func (d *FabricDestination) GetScheme() string { return "fabric" }
 
 func (d *FabricDestination) GetTableSchema(ctx context.Context, table string) (*schema.TableSchema, error) {
-	schemaName, tableName := parseTableName(table)
+	identity, err := d.resolveTargetIdentity(table)
+	if err != nil {
+		return nil, err
+	}
+	schemaName, tableName := identity.schema, identity.table
+	prefix := identity.catalogPrefix(d.database)
 
-	query := `
+	query := fmt.Sprintf(`
 		SELECT c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE,
 		       c.NUMERIC_PRECISION, c.NUMERIC_SCALE, c.CHARACTER_MAXIMUM_LENGTH,
 		       CASE WHEN EXISTS (
-		           SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
-		           JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu
+		           SELECT 1 FROM %[1]sINFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
+		           JOIN %[1]sINFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu
 		             ON tc.CONSTRAINT_CATALOG = kcu.CONSTRAINT_CATALOG
 		            AND tc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA
 		            AND tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME
@@ -847,10 +852,10 @@ func (d *FabricDestination) GetTableSchema(ctx context.Context, table string) (*
 		             AND kcu.TABLE_NAME = c.TABLE_NAME
 		             AND kcu.COLUMN_NAME = c.COLUMN_NAME
 		       ) THEN 1 ELSE 0 END AS IS_PRIMARY_KEY
-		FROM INFORMATION_SCHEMA.COLUMNS c
-		JOIN INFORMATION_SCHEMA.TABLES t ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
+		FROM %[1]sINFORMATION_SCHEMA.COLUMNS c
+		JOIN %[1]sINFORMATION_SCHEMA.TABLES t ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
 		WHERE c.TABLE_SCHEMA = @p1 AND c.TABLE_NAME = @p2
-		ORDER BY c.ORDINAL_POSITION`
+		ORDER BY c.ORDINAL_POSITION`, prefix)
 
 	rows, err := d.db.QueryContext(ctx, query, schemaName, tableName)
 	if err != nil {
