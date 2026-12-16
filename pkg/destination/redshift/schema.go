@@ -54,15 +54,26 @@ func splitSchemaTableRaw(table, defaultSchema string) (string, string, error) {
 		return "", "", err
 	}
 	parts := tablename.SplitRaw(table)
+	var schemaName, tableName string
 	switch len(parts) {
 	case 1:
-		return defaultSchema, unquoteRedshiftIdent(parts[0]), nil
+		schemaName, tableName = defaultSchema, unquoteRedshiftIdent(parts[0])
 	case 2:
-		return unquoteRedshiftIdent(parts[0]), unquoteRedshiftIdent(parts[1]), nil
+		schemaName, tableName = unquoteRedshiftIdent(parts[0]), unquoteRedshiftIdent(parts[1])
 	default:
 		return "", "", fmt.Errorf("invalid Redshift table name %q: expected table or schema.table", table)
 	}
+	// Redshift silently truncates longer identifiers, which would alias a
+	// different relation.
+	for _, ident := range []string{schemaName, tableName} {
+		if len(ident) > redshiftMaxIdentifierLength {
+			return "", "", fmt.Errorf("invalid Redshift table name %q: identifier %q exceeds %d bytes", table, ident, redshiftMaxIdentifierLength)
+		}
+	}
+	return schemaName, tableName, nil
 }
+
+func (d *RedshiftDestination) IdentifierLimit() int { return redshiftMaxIdentifierLength }
 
 func unquoteRedshiftIdent(ident string) string {
 	ident = strings.TrimSpace(ident)
@@ -209,16 +220,20 @@ func redshiftPrimaryKeyColumns(ctx context.Context, queryer redshiftQueryer, sch
 	return cols, nil
 }
 
-func primaryKeySetsEqual(expected, actual []string) bool {
+func primaryKeySetsEqual(expected, actual []string, caseSensitive bool) bool {
 	if len(expected) != len(actual) {
 		return false
 	}
+	norm := foldRedshiftIdent
+	if caseSensitive {
+		norm = func(s string) string { return s }
+	}
 	seen := make(map[string]struct{}, len(expected))
 	for _, col := range expected {
-		seen[strings.ToLower(col)] = struct{}{}
+		seen[norm(col)] = struct{}{}
 	}
 	for _, col := range actual {
-		if _, ok := seen[strings.ToLower(col)]; !ok {
+		if _, ok := seen[norm(col)]; !ok {
 			return false
 		}
 	}
@@ -339,7 +354,14 @@ func (d *RedshiftDestination) ensurePrimaryKey(ctx context.Context, queryer reds
 		return err
 	}
 	if len(actualKeys) > 0 {
-		if requireMatch && !primaryKeySetsEqual(primaryKeys, actualKeys) {
+		if !requireMatch {
+			return nil
+		}
+		caseSensitive, err := d.identifiersCaseSensitive(ctx)
+		if err != nil {
+			return err
+		}
+		if !primaryKeySetsEqual(primaryKeys, actualKeys, caseSensitive) {
 			return fmt.Errorf("primary key mismatch on %s.%s: expected %v, got %v", schemaName, tableName, primaryKeys, actualKeys)
 		}
 		return nil

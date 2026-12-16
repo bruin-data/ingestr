@@ -151,6 +151,7 @@ func (d *RedshiftDestination) Connect(ctx context.Context, uri string) error {
 
 	d.db = db
 	d.dbOID = 0
+	d.resetCaseMode()
 	if err := d.recoverInterruptedSchemaEvolutions(ctx, d.db); err != nil {
 		db.Close()
 		d.db = nil
@@ -164,7 +165,15 @@ func (d *RedshiftDestination) Close(_ context.Context) error {
 		d.db.Close()
 		d.db = nil
 	}
+	d.resetCaseMode()
 	return nil
+}
+
+func (d *RedshiftDestination) resetCaseMode() {
+	d.caseModeMu.Lock()
+	defer d.caseModeMu.Unlock()
+	d.caseModeKnown = false
+	d.caseSensitive = false
 }
 
 func (d *RedshiftDestination) requireDB() (redshiftDB, error) {

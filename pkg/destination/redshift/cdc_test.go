@@ -2799,3 +2799,41 @@ func TestRedshiftCDCMergeKeepsPayloadColumnDifferingFromPKOnlyByCase(t *testing.
 	require.NotContains(t, stmts[0], `SET "ID" =`)
 	require.NotContains(t, stmts[0], `, "ID" = la."ID"`)
 }
+
+func TestRedshiftRejectsIdentifiersRedshiftWouldTruncate(t *testing.T) {
+	long := strings.Repeat("a", redshiftMaxIdentifierLength)
+	_, _, err := splitSchemaTableRaw("public."+long, "public")
+	require.NoError(t, err)
+	_, _, err = splitSchemaTableRaw("public."+long+"_archive", "public")
+	require.Error(t, err)
+	require.Equal(t, redshiftMaxIdentifierLength, destination.IdentifierLimit(NewRedshiftDestination()))
+}
+
+func TestRedshiftPrimaryKeyMatchHonorsCaseMode(t *testing.T) {
+	require.True(t, primaryKeySetsEqual([]string{"ID"}, []string{"id"}, false))
+	require.False(t, primaryKeySetsEqual([]string{"id"}, []string{"ID"}, true))
+	require.True(t, primaryKeySetsEqual([]string{"ID"}, []string{"ID"}, true))
+}
+
+func TestRedshiftCaseModeIsResetOnReconnect(t *testing.T) {
+	ctx := t.Context()
+	insensitive := newFakeRedshiftDB()
+	sensitive := newFakeRedshiftDB()
+	sensitive.caseSensitiveIDs = true
+
+	d := NewRedshiftDestination()
+	next := insensitive
+	d.openDB = func(_ context.Context, _ string) (redshiftDB, error) { return next, nil }
+
+	require.NoError(t, d.Connect(ctx, "redshift://u:p@localhost:5439/dev"))
+	_, tbl, err := d.resolveSchemaTable(ctx, insensitive, `public."Orders"`)
+	require.NoError(t, err)
+	require.Equal(t, "orders", tbl)
+	require.NoError(t, d.Close(ctx))
+
+	next = sensitive
+	require.NoError(t, d.Connect(ctx, "redshift://u:p@localhost:5439/dev"))
+	_, tbl, err = d.resolveSchemaTable(ctx, sensitive, `public."Orders"`)
+	require.NoError(t, err)
+	require.Equal(t, "Orders", tbl)
+}
