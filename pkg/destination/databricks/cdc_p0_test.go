@@ -1,0 +1,182 @@
+package databricks
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/bruin-data/ingestr/pkg/destination"
+	"github.com/bruin-data/ingestr/pkg/source"
+	dbsql "github.com/databricks/databricks-sdk-go/service/sql"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestMergeTableWithUserCDCDeletedColumnUsesPlainMerge(t *testing.T) {
+	var merges []string
+	dest, _ := newTestDatabricksDestination(t, func(stmt string, _ dbsql.ExecuteStatementRequest) (dbsql.StatementResponse, error) {
+		if strings.HasPrefix(stmt, "MERGE INTO ") {
+			merges = append(merges, stmt)
+		}
+		return dbsql.StatementResponse{}, nil
+	})
+
+	require.NoError(t, dest.MergeTable(context.Background(), destination.MergeOptions{
+		TargetTable:  "analytics.orders",
+		StagingTable: "ingestr_staging.stg_orders",
+		Columns:      []string{"id", "value", "_cdc_deleted"},
+		PrimaryKeys:  []string{"id"},
+	}))
+	require.Len(t, merges, 1)
+	assert.NotContains(t, merges[0], "_cdc_lsn")
+	assert.NotContains(t, merges[0], "_cdc_synced_at")
+	assert.Contains(t, merges[0], "target.`_cdc_deleted` = source.`_cdc_deleted`")
+
+	assert.True(t, isCDCMergeColumns([]string{"id", "_CDC_LSN", "_cdc_deleted", "_cdc_synced_at"}))
+	assert.False(t, isCDCMergeColumns([]string{"id", "_cdc_lsn", "_cdc_synced_at"}))
+}
+
+func TestSwapTableRollbackNeverHandsAConcurrentReplacementToStagingCleanup(t *testing.T) {
+	ctx := context.Background()
+	stagingRef := "`main`.`ingestr_staging`.`stg_orders`"
+	oldRef := quoteTableParts("main", "analytics", swapOldTableName("main", "analytics", "orders"))
+	uc := newMockUCState(map[string]mockUCTable{
+		liveOrdersRef: {id: "uuid-orig", rows: 10},
+		stagingRef:    {id: "uuid-stg", rows: 50},
+	})
+	published := false
+	replaced := false
+	uc.onStmt = func(stmt string, state *mockUCState) error {
+		if strings.HasPrefix(stmt, "ALTER TABLE "+stagingRef+" RENAME TO "+liveOrdersRef) {
+			published = true
+			return nil
+		}
+		if published && !replaced {
+			replaced = true
+			state.tables[liveOrdersRef] = mockUCTable{id: "uuid-concurrent", rows: 77}
+		}
+		return nil
+	}
+	dest, _ := newTestDatabricksDestination(t, uc.handle)
+
+	err := dest.SwapTable(ctx, destination.SwapOptions{
+		TargetTable:                   "analytics.orders",
+		StagingTable:                  "ingestr_staging.stg_orders",
+		CDCExpectedIncarnation:        destination.CDCTargetKey("main", "analytics", "orders", "uuid-orig"),
+		CDCExpectedStagingIncarnation: destination.CDCTargetKey("main", "ingestr_staging", "stg_orders", "uuid-stg"),
+		CDCExpectedResultIncarnation:  destination.CDCTargetKey("main", "analytics", "orders", "uuid-stg"),
+	})
+	require.ErrorContains(t, err, "physical incarnation changed after swap")
+	require.True(t, replaced)
+
+	_, inStaging := uc.getTable(stagingRef)
+	assert.False(t, inStaging, "the concurrent table must not be parked where the strategy drops staging")
+
+	uc.mu.Lock()
+	defer uc.mu.Unlock()
+	var concurrentRef string
+	for ref, tbl := range uc.tables {
+		if tbl.id == "uuid-concurrent" {
+			concurrentRef = ref
+		}
+	}
+	require.NotEmpty(t, concurrentRef, "concurrent replacement must be preserved")
+	assert.Contains(t, concurrentRef, "__ingestr_swap_orphan_orders_")
+	assert.Equal(t, "uuid-orig", uc.tables[liveOrdersRef].id)
+	_, oldLeft := uc.tables[oldRef]
+	assert.False(t, oldLeft)
+}
+
+func TestSwapTableKeepsBackupParkedByAnotherSwap(t *testing.T) {
+	ctx := context.Background()
+	stagingRef := "`main`.`ingestr_staging`.`stg_orders`"
+	oldRef := quoteTableParts("main", "analytics", swapOldTableName("main", "analytics", "orders"))
+	uc := newMockUCState(map[string]mockUCTable{
+		liveOrdersRef: {id: "uuid-orig", rows: 10},
+		stagingRef:    {id: "uuid-stg", rows: 50},
+	})
+	published := false
+	uc.onStmt = func(stmt string, state *mockUCState) error {
+		if strings.HasPrefix(stmt, "ALTER TABLE "+stagingRef+" RENAME TO "+liveOrdersRef) {
+			published = true
+			return nil
+		}
+		if published && stmt == "DESCRIBE DETAIL "+oldRef {
+			// Another process's swap moved our backup aside and parked its own
+			// displaced table under the same deterministic name.
+			state.tables[oldRef] = mockUCTable{id: "uuid-other-backup", rows: 5}
+		}
+		return nil
+	}
+	dest, stmts := newTestDatabricksDestination(t, uc.handle)
+
+	require.NoError(t, dest.SwapTable(ctx, destination.SwapOptions{
+		TargetTable:  "analytics.orders",
+		StagingTable: "ingestr_staging.stg_orders",
+	}))
+	backup, ok := uc.getTable(oldRef)
+	require.True(t, ok, "another swap's backup must not be dropped")
+	assert.Equal(t, "uuid-other-backup", backup.id)
+	for _, stmt := range *stmts {
+		assert.NotEqual(t, "DROP TABLE IF EXISTS "+oldRef, stmt)
+	}
+
+	uc2 := newMockUCState(map[string]mockUCTable{
+		liveOrdersRef: {id: "uuid-orig", rows: 10},
+		stagingRef:    {id: "uuid-stg", rows: 50},
+	})
+	dest2, _ := newTestDatabricksDestination(t, uc2.handle)
+	require.NoError(t, dest2.SwapTable(ctx, destination.SwapOptions{
+		TargetTable:  "analytics.orders",
+		StagingTable: "ingestr_staging.stg_orders",
+	}))
+	_, ok = uc2.getTable(oldRef)
+	assert.False(t, ok, "own backup is still dropped after a clean swap")
+}
+
+func TestFencedWritesRequireLiveRunLease(t *testing.T) {
+	ctx := context.Background()
+	uc := newMockUCState(map[string]mockUCTable{
+		liveOrdersRef:                           {id: "uuid-orig", rows: 10},
+		"`main`.`ingestr_staging`.`stg_orders`": {id: "uuid-stg", rows: 3},
+	})
+	dest, stmts := newTestDatabricksDestination(t, uc.handle)
+
+	leaseIface, err := dest.AcquireManagedCDCRunLease(ctx, "conn-guard")
+	require.NoError(t, err)
+	lease := leaseIface.(*databricksCDCRunLease)
+	t.Cleanup(func() { _ = lease.Release() })
+
+	expected := destination.CDCTargetKey("main", "analytics", "orders", "uuid-orig")
+	mergeOpts := destination.MergeOptions{
+		TargetTable:            "analytics.orders",
+		StagingTable:           "ingestr_staging.stg_orders",
+		Columns:                []string{"id", "value", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at"},
+		PrimaryKeys:            []string{"id"},
+		CDCExpectedIncarnation: expected,
+	}
+	require.NoError(t, dest.MergeTable(ctx, mergeOpts))
+	tbl, _ := uc.getTable(liveOrdersRef)
+	require.Equal(t, 20, tbl.rows)
+
+	var atomic string
+	for _, stmt := range *stmts {
+		if strings.HasPrefix(stmt, "BEGIN ATOMIC\n") {
+			atomic = stmt
+		}
+	}
+	assert.Equal(t, 2, strings.Count(atomic, cdcLeaseGuardMarker))
+	assert.Contains(t, atomic, sqlString(lease.comment))
+
+	// A concurrent contender displaced this lease and created its own before
+	// the monitor noticed: fenced DML must refuse to commit.
+	leaseRef := lease.ref()
+	uc.setTable(leaseRef, mockUCTable{id: "uuid-new-lease", comment: cdcLeaseCommentHead + "other-run"})
+
+	err = dest.MergeTable(ctx, mergeOpts)
+	require.ErrorIs(t, err, source.ErrConnectorLeaseLost)
+	err = dest.TruncateCDCTableIfIncarnation(ctx, "analytics.orders", expected)
+	require.ErrorIs(t, err, source.ErrConnectorLeaseLost)
+	tbl, _ = uc.getTable(liveOrdersRef)
+	assert.Equal(t, 20, tbl.rows, "no fenced write may commit after the lease was displaced")
+}

@@ -936,6 +936,8 @@ func parseMockCommentOnTable(stmt string) (ref, comment string, ok bool) {
 
 var mockInfoSchemaPredicate = regexp.MustCompile(`lower\(table_catalog\) = '((?:[^']|'')*)' AND lower\(table_schema\) = '((?:[^']|'')*)' AND lower\(table_name\) = '((?:[^']|'')*)'(?: AND unix_micros\(created\) = (\d+) AND coalesce\(comment, ''\) = ('(?:[^']|'')*'))?`)
 
+var mockLeaseGuardComment = regexp.MustCompile(`AND coalesce\(comment, ''\) = ('(?:[^']|'')*')\) THEN SIGNAL`)
+
 func parseMockInfoSchemaPredicate(t testing.TB, stmt string) (ref, created, comment string, hasGuard bool) {
 	m := mockInfoSchemaPredicate.FindStringSubmatch(stmt)
 	if m == nil {
@@ -1112,6 +1114,18 @@ func (uc *mockUCState) handle(stmt string, _ dbsql.ExecuteStatementRequest) (dbs
 				uc.onAtomicSub(sub, uc)
 			}
 			switch {
+			case strings.HasPrefix(sub, "IF NOT EXISTS (SELECT 1 FROM ") && strings.Contains(sub, cdcLeaseGuardMarker):
+				ref, _, _, _ := parseMockInfoSchemaPredicate(nil, sub)
+				m := mockLeaseGuardComment.FindStringSubmatch(sub)
+				if m == nil {
+					rollback()
+					return dbsql.StatementResponse{}, fmt.Errorf("malformed lease guard: %s", sub)
+				}
+				tbl, ok := uc.tables[ref]
+				if !ok || tbl.comment != unquoteMockSQLString(m[1]) {
+					rollback()
+					return dbsql.StatementResponse{}, fmt.Errorf("[USER_RAISED_EXCEPTION] %s: %s SQLSTATE: 45000", cdcLeaseGuardMarker, ref)
+				}
 			case strings.HasPrefix(sub, "IF NOT EXISTS (SELECT 1 FROM "):
 				ref, created, expectedComment, hasGuard := parseMockInfoSchemaPredicate(nil, sub)
 				tbl, ok := uc.tables[ref]
@@ -1258,7 +1272,11 @@ func (uc *mockUCState) handle(stmt string, _ dbsql.ExecuteStatementRequest) (dbs
 		if _, exists := uc.tables[ref]; exists {
 			return dbsql.StatementResponse{}, errors.New("[TABLE_OR_VIEW_ALREADY_EXISTS] Table already exists")
 		}
-		uc.tables[ref] = mockUCTable{id: "uuid-created-" + strconv.Itoa(len(uc.tables)+1), rows: 0}
+		created := mockUCTable{id: "uuid-created-" + strconv.Itoa(len(uc.tables)+1), rows: 0}
+		if cIdx := strings.LastIndex(stmt, " COMMENT '"); cIdx >= 0 {
+			created.comment = unquoteMockSQLString(stmt[cIdx+len(" COMMENT "):])
+		}
+		uc.tables[ref] = created
 		return dbsql.StatementResponse{}, nil
 
 	default:
