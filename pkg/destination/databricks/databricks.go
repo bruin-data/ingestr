@@ -515,21 +515,30 @@ func (d *DatabricksDestination) SwapTable(ctx context.Context, opts destination.
 		if err != nil || !exists || resultInc != opts.CDCExpectedResultIncarnation {
 			undoCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			var undoErr, restoreErr error
-			// Only a table proven to be this swap's staging goes back to the
-			// staging slot, which the caller drops on failure. Anything else at
-			// the target (a replaced staging table or a concurrent replacement)
-			// is parked under a unique orphan name so no copy is destroyed.
-			undoTo := stagingFull
-			_, _, _, liveID, liveExists, liveErr := d.tableIdentity(undoCtx, targetFull)
-			if liveErr != nil || !liveExists || canonicalIncarnationKey(targetCat, targetSchema, targetName, liveID) != opts.CDCExpectedResultIncarnation {
-				orphan, orphanErr := newPrivateTableName(targetName, "swap_orphan")
-				if orphanErr != nil {
-					undoErr = orphanErr
+			// Claim whatever is live at the target with one atomic rename to a
+			// private name, then inspect the claimed table. Only a table proven
+			// to be this swap's staging returns to the staging slot, which the
+			// caller drops on failure; anything else (a replaced staging table
+			// or a concurrent replacement) stays parked under the orphan name.
+			orphan, orphanErr := newPrivateTableName(targetName, "swap_orphan")
+			if orphanErr != nil {
+				undoErr = orphanErr
+			} else {
+				claimFull := quoteTableParts(targetCat, targetSchema, orphan)
+				claimErr := d.executeStatement(undoCtx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", targetFull, claimFull))
+				switch {
+				case claimErr == nil:
+					_, _, _, claimedID, claimedExists, idErr := d.tableIdentity(undoCtx, claimFull)
+					if idErr == nil && claimedExists && canonicalIncarnationKey(targetCat, targetSchema, targetName, claimedID) == opts.CDCExpectedResultIncarnation {
+						if err := d.executeStatement(undoCtx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", claimFull, stagingFull)); err != nil {
+							config.Debug("[DATABRICKS] Left rolled-back swap staging at %s: %v", claimFull, err)
+						}
+					} else {
+						config.Debug("[DATABRICKS] Preserved unexpected table found at %s as %s during swap rollback", targetFull, claimFull)
+					}
+				case !isDatabricksMissingError(claimErr):
+					undoErr = claimErr
 				}
-				undoTo = quoteTableParts(targetCat, targetSchema, orphan)
-			}
-			if undoErr == nil && (liveErr != nil || liveExists) {
-				undoErr = d.executeStatement(undoCtx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", targetFull, undoTo))
 			}
 			if targetMoved && undoErr == nil {
 				restoreErr = restoreOldTarget()
@@ -546,8 +555,8 @@ func (d *DatabricksDestination) SwapTable(ctx context.Context, opts destination.
 		d.forgetSwapCopy(physicalStaging)
 	}
 
-	if targetMoved && movedID != "" {
-		d.dropSwapBackupIfOwned(ctx, tempFull, movedID)
+	if targetMoved {
+		d.releaseSwapBackup(ctx, targetCat, targetSchema, targetName, tempFull, movedID)
 	}
 
 	config.Debug("[DATABRICKS] Table swap completed in %v", time.Since(startSwap))
@@ -590,6 +599,7 @@ func (d *DatabricksDestination) buildNonCDCMergeSQL(opts destination.MergeOption
 
 func (d *DatabricksDestination) buildNonCDCMergeSQLForTarget(opts destination.MergeOptions, targetFull string) string {
 	stagingFull := d.quoteTableRef(opts.StagingTable)
+	opts.Columns = destination.DestinationColumns(opts.Columns)
 
 	onConditions := make([]string, len(opts.PrimaryKeys))
 	for i, pk := range opts.PrimaryKeys {

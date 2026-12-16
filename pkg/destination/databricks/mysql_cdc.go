@@ -306,7 +306,7 @@ func (d *DatabricksDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Contex
 
 	opts.DropFirst = false
 	if err := d.prepareTable(ctx, opts, true); err != nil {
-		if !claimExisted {
+		if !claimExisted && d.claimCleanupSafe(ctx, opts.Table) {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
 			dropErr := d.executeStatement(cleanupCtx, "DROP VIEW IF EXISTS "+marker)
@@ -796,4 +796,19 @@ func (l *databricksCDCRunLease) guardSQL() string {
 		sqlString(l.comment),
 		sqlString(cdcLeaseGuardMarker+": "+l.ref()),
 	)
+}
+
+// claimCleanupSafe reports whether a claim recorded by a failed late target
+// creation may be withdrawn. A run that lost its lease, or whose target now
+// exists, keeps the claim: a successor of the same connector may already be
+// writing that target, and withdrawing the claim would let another connector
+// take it over.
+func (d *DatabricksDestination) claimCleanupSafe(ctx context.Context, table string) bool {
+	if source.ConnectorLeaseLoss(ctx) != nil {
+		return false
+	}
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	_, exists, err := d.CDCTargetIncarnation(checkCtx, table)
+	return err == nil && !exists
 }
