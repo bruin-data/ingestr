@@ -555,8 +555,22 @@ func (d *DatabricksDestination) releaseSwapBackup(ctx context.Context, catalog, 
 		return
 	}
 	claimFull := quoteTableParts(catalog, schemaName, claimName)
-	if err := d.executeStatement(cleanupCtx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", backupFull, claimFull)); err != nil {
-		config.Debug("[DATABRICKS] Could not release swap backup %s: %v", backupFull, err)
+	releaseSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", backupFull, claimFull)
+	var releaseErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-cleanupCtx.Done():
+			case <-time.After(time.Duration(attempt) * time.Second):
+			}
+		}
+		releaseErr = d.executeStatement(cleanupCtx, releaseSQL)
+		if releaseErr == nil || isDatabricksMissingError(releaseErr) {
+			break
+		}
+	}
+	if releaseErr != nil {
+		config.Debug("[DATABRICKS] Could not release swap backup %s: %v", backupFull, releaseErr)
 		return
 	}
 	if movedID == "" {
@@ -575,4 +589,27 @@ func (d *DatabricksDestination) releaseSwapBackup(ctx context.Context, catalog, 
 		return
 	}
 	config.Debug("[DATABRICKS] Preserved swap backup %s as %s (identity unknown: %v)", backupFull, claimFull, err)
+}
+
+// parkUnownedTable moves a table this process must not destroy out of a slot
+// the caller is about to drop, preserving it under a unique orphan name.
+func (d *DatabricksDestination) parkUnownedTable(ctx context.Context, table, baseName string) error {
+	parkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	orphan, err := newPrivateTableName(baseName, "swap_orphan")
+	if err != nil {
+		return err
+	}
+	cat, sch, _ := d.parseTableParts(table)
+	orphanFull := quoteTableParts(cat, sch, orphan)
+	parkSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", d.quoteTableRef(table), orphanFull)
+	if err := d.executeStatement(parkCtx, parkSQL); err != nil {
+		if isDatabricksMissingError(err) {
+			return nil
+		}
+		config.LogFailedQuery(parkSQL, err)
+		return fmt.Errorf("preserve unowned Databricks table %s: %w", table, err)
+	}
+	config.Debug("[DATABRICKS] Preserved unowned table %s as %s", table, orphanFull)
+	return nil
 }

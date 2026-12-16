@@ -442,7 +442,13 @@ func (d *DatabricksDestination) SwapTable(ctx context.Context, opts destination.
 			return err
 		}
 		if !exists || stageInc != opts.CDCExpectedStagingIncarnation {
-			return fmt.Errorf("databricks CDC staging %q physical incarnation changed", opts.StagingTable)
+			mismatch := fmt.Errorf("databricks CDC staging %q physical incarnation changed", opts.StagingTable)
+			if exists {
+				// The caller drops the staging name on swap failure; park the
+				// table this swap does not own so that drop cannot destroy it.
+				return errors.Join(mismatch, d.parkUnownedTable(ctx, physicalStaging, stageName))
+			}
+			return mismatch
 		}
 	}
 
