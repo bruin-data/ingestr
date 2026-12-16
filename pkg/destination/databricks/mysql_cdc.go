@@ -665,6 +665,12 @@ func (l *databricksCDCRunLease) heartbeat(ctx context.Context) error {
 	return l.d.executeStatement(ctx, fmt.Sprintf("INSERT INTO %s (`owner`, `heartbeat`) VALUES (%s, CURRENT_TIMESTAMP())", l.ref(), sqlString(l.token)))
 }
 
+// renew refreshes this owner's single heartbeat row in place, so a
+// long-running CDC run does not accumulate a Delta row and file per renewal.
+func (l *databricksCDCRunLease) renew(ctx context.Context) error {
+	return l.d.executeStatement(ctx, fmt.Sprintf("UPDATE %s SET `heartbeat` = CURRENT_TIMESTAMP() WHERE `owner` = %s", l.ref(), sqlString(l.token)))
+}
+
 func (l *databricksCDCRunLease) monitor() {
 	defer close(l.stopped)
 	ticker := time.NewTicker(cdcLeaseCheck)
@@ -690,7 +696,7 @@ func (l *databricksCDCRunLease) monitor() {
 		case owner != l.comment:
 			lost = errors.New("the lease was taken over by another run")
 		case time.Since(time.Unix(0, l.lastHeartbeat.Load())) >= cdcLeaseHeartbeat:
-			if err := l.heartbeat(ctx); err != nil {
+			if err := l.renew(ctx); err != nil {
 				config.Debug("[DATABRICKS] CDC lease heartbeat failed: %v", err)
 			} else {
 				l.lastHeartbeat.Store(time.Now().UnixNano())
