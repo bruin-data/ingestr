@@ -2346,6 +2346,26 @@ func TestClickHouseDestination_BackslashIdentifiersAndCDCAppendEngine(t *testing
 		require.Equal(t, uint64(1), count, "table and column must exist under their literal names")
 		require.NoError(t, conn.QueryRowContext(ctx, "SELECT count() FROM system.tables WHERE database = ? AND name LIKE 'bs_%' AND position(name, '\n') > 0", clickhouseDB).Scan(&count))
 		require.Equal(t, uint64(0), count, "no table name may contain a decoded newline")
+
+		ts := &schema.TableSchema{Columns: []schema.Column{
+			{Name: "id", DataType: schema.TypeInt64},
+			{Name: `odd\col`, DataType: schema.TypeString, Nullable: true},
+		}}
+		arrowSchema := arrow.NewSchema([]arrow.Field{
+			{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+			{Name: `odd\col`, Type: arrow.BinaryTypes.String, Nullable: true},
+		}, nil)
+		b := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+		defer b.Release()
+		b.Field(0).(*array.Int64Builder).Append(1)
+		b.Field(1).(*array.StringBuilder).Append("kept")
+		records := make(chan source.RecordBatchResult, 1)
+		records <- source.RecordBatchResult{Batch: b.NewRecordBatch()}
+		close(records)
+		require.NoError(t, dest.Write(ctx, records, destpkg.WriteOptions{Table: clickhouseDB + "." + name, Schema: ts}))
+		var got string
+		require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("SELECT `odd\\col` FROM %s.`%s`", clickhouseDB, strings.ReplaceAll(name, `\`, `\\`))).Scan(&got))
+		require.Equal(t, "kept", got)
 		require.NoError(t, dest.DropTable(ctx, clickhouseDB+"."+name))
 	})
 

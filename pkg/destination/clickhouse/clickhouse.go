@@ -328,7 +328,7 @@ func (d *ClickHouseDestination) SwapTable(ctx context.Context, opts destination.
 // EXCHANGE TABLES and verifies the displaced table is the expected
 // incarnation, exchanging back untouched otherwise. Without one it uses
 // RENAME TABLE, which fails atomically if any table took the target name.
-func (d *ClickHouseDestination) swapTableFenced(ctx context.Context, opts destination.SwapOptions) error {
+func (d *ClickHouseDestination) swapTableFenced(ctx context.Context, opts destination.SwapOptions) (retErr error) {
 	stagingDB, stagingName := d.parseTableName(opts.StagingTable)
 	targetDB, targetName := d.parseTableName(opts.TargetTable)
 	stagingRef := fmt.Sprintf("%s.%s", quoteIdentifier(stagingDB), quoteIdentifier(stagingName))
@@ -405,6 +405,15 @@ func (d *ClickHouseDestination) swapTableFenced(ctx context.Context, opts destin
 		}
 		if !liveExists || live.physicalID() != stagingMeta.physicalID() {
 			return exchangeErr
+		}
+		// On a cluster the error may be a partial ON CLUSTER failure that this
+		// node cannot see, so only verify and revert; never report success.
+		if d.cluster != "" {
+			defer func() {
+				if retErr == nil {
+					retErr = exchangeErr
+				}
+			}()
 		}
 	}
 	displaced, displacedExists, verifyErr := d.readTableMeta(verifyCtx, stagingDB, stagingName)
@@ -1190,7 +1199,40 @@ func mapDataTypeForColumn(col schema.Column, isPrimaryKey bool) string {
 }
 
 func buildInsertSQL(database, table string, columns []string) string {
-	return fmt.Sprintf("INSERT INTO %s.%s (%s)", quoteIdentifier(database), quoteIdentifier(table), strings.Join(quoteColumns(columns), ", "))
+	quoted := make([]string, len(columns))
+	for i, col := range columns {
+		quoted[i] = quoteBatchColumn(col)
+	}
+	return fmt.Sprintf("INSERT INTO %s.%s (%s)", quoteIdentifier(database), quoteIdentifier(table), strings.Join(quoted, ", "))
+}
+
+// quoteBatchColumn quotes a column for a native batch INSERT. clickhouse-go
+// matches the server's columns against the column list with backticks
+// stripped but escapes left in, so a backslash that the server would read
+// literally (an unknown escape such as \c) is written unescaped to keep both
+// sides equal. Any other backslash is escaped: the server then names the
+// right column and the driver fails loudly instead of writing elsewhere.
+func quoteBatchColumn(name string) string {
+	if !strings.Contains(name, `\`) || strings.Contains(name, "`") {
+		return quoteIdentifier(name)
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] != '\\' {
+			continue
+		}
+		if i+1 >= len(name) || !isLiteralEscapeFollower(name[i+1]) {
+			return quoteIdentifier(name)
+		}
+		i++
+	}
+	return "`" + name + "`"
+}
+
+func isLiteralEscapeFollower(c byte) bool {
+	if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+		return false
+	}
+	return !strings.ContainsRune("abefnrtvxN", rune(c))
 }
 
 func (d *ClickHouseDestination) buildDeleteInsertStatements(opts destination.DeleteInsertOptions) (string, string, string, string) {

@@ -695,6 +695,16 @@ func TestFencedSwapResolvesALostExchangeResponse(t *testing.T) {
 		require.Equal(t, "stage-new", stage.tag)
 	})
 
+	t.Run("on a cluster a verified lost exchange is still reported as failed", func(t *testing.T) {
+		t.Parallel()
+		cat := newCatalog(false)
+		dest := &ClickHouseDestination{conn: cat, database: "warehouse", cluster: "c1"}
+		require.ErrorContains(t, dest.SwapTable(t.Context(), opts), "simulated lost response")
+		live, ok := cat.getTable("warehouse", "users")
+		require.True(t, ok)
+		require.Equal(t, "stage-new", live.tag)
+	})
+
 	t.Run("an exchange that took effect and verifies is a success", func(t *testing.T) {
 		t.Parallel()
 		cat := newCatalog(false)
@@ -766,4 +776,16 @@ func TestShadowPublicationRefusesShardedClusters(t *testing.T) {
 		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 1}, database: "warehouse", cluster: "c1"}
 		require.NoError(t, dest.MergeCDCTablesAtomically(t.Context(), merges))
 	})
+}
+
+func TestBuildInsertSQLKeepsBatchColumnsMatchableByTheDriver(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "`odd\\col`", quoteBatchColumn(`odd\col`), "an unknown escape is read literally by the server")
+	require.Equal(t, "`x\\Yz`", quoteBatchColumn(`x\Yz`))
+	require.Equal(t, quoteIdentifier(`a\nb`), quoteBatchColumn(`a\nb`), "a known escape must stay escaped")
+	require.Equal(t, quoteIdentifier(`trailing\`), quoteBatchColumn(`trailing\`))
+	require.Equal(t, quoteIdentifier(`a\\b`), quoteBatchColumn(`a\\b`))
+	require.Equal(t, quoteIdentifier("tick`\\c"), quoteBatchColumn("tick`\\c"))
+	require.Equal(t, "`plain`", quoteBatchColumn("plain"))
+	require.Equal(t, "INSERT INTO `db`.`t\\\\x` (`id`, `odd\\col`)", buildInsertSQL("db", `t\x`, []string{"id", `odd\col`}))
 }
