@@ -248,24 +248,31 @@ func buildRedshiftCreateTableSQLWithMode(schemaName, tableName string, opts dest
 	dialect := &Dialect{}
 	tableRef := quoteTable(schemaName, tableName)
 
+	var colNames []string
+	if opts.Schema != nil {
+		colNames = make([]string, len(opts.Schema.Columns))
+		for i, col := range opts.Schema.Columns {
+			colNames[i] = col.Name
+		}
+	}
 	pkSet := make(map[string]struct{}, len(opts.PrimaryKeys)+len(opts.DeferredPrimaryKeys))
 	for _, pk := range opts.PrimaryKeys {
-		pkSet[strings.ToLower(pk)] = struct{}{}
+		pkSet[actualColName(colNames, pk)] = struct{}{}
 	}
 	for _, pk := range opts.DeferredPrimaryKeys {
-		pkSet[strings.ToLower(pk)] = struct{}{}
+		pkSet[actualColName(colNames, pk)] = struct{}{}
 	}
 	cdcKeySet := make(map[string]struct{}, len(opts.CDCKeys))
 	for _, k := range opts.CDCKeys {
-		cdcKeySet[strings.ToLower(k)] = struct{}{}
+		cdcKeySet[actualColName(colNames, k)] = struct{}{}
 	}
 
 	var colDefs []string
 	if opts.Schema != nil {
 		for _, col := range opts.Schema.Columns {
 			colType := dialect.TypeName(col)
-			_, isPK := pkSet[strings.ToLower(col.Name)]
-			_, isCDCKey := cdcKeySet[strings.ToLower(col.Name)]
+			_, isPK := pkSet[col.Name]
+			_, isCDCKey := cdcKeySet[col.Name]
 
 			notNull := false
 			if isPK || isCDCKey {

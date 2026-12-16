@@ -2892,3 +2892,43 @@ func TestRedshiftEvolutionRecoveryKeepsJournalWhenRenameFoldsCase(t *testing.T) 
 	_, guardStill := db.tables["public.__ingestr_evolve_case01"]
 	require.True(t, guardStill, "the failed recovery transaction must roll back the rename")
 }
+
+func TestRedshiftCDCMergeInsertsPlaceCTEInsideInsertQuery(t *testing.T) {
+	cols := []string{"id", "name", destination.CDCLSNColumn, destination.CDCDeletedColumn, destination.CDCSyncedAtColumn, destination.CDCUnchangedColsColumn}
+	for _, hard := range []bool{false, true} {
+		stmts := buildCDCMergeStatements(`"public"."stg"`, `"public"."dst"`, destination.MergeOptions{
+			PrimaryKeys:   []string{"id"},
+			Columns:       cols,
+			CDCHardDelete: hard,
+		})
+		insert := stmts[len(stmts)-1]
+		require.True(t, strings.HasPrefix(insert, `INSERT INTO "public"."dst" (`), insert)
+		require.Contains(t, insert, `) WITH latest_all AS (`)
+	}
+}
+
+func TestRedshiftCDCMergeUpdateSourceForKeyOnlyTables(t *testing.T) {
+	cols := []string{"id", destination.CDCLSNColumn, destination.CDCDeletedColumn, destination.CDCSyncedAtColumn, destination.CDCUnchangedColsColumn}
+	for _, hard := range []bool{false, true} {
+		stmts := buildCDCMergeStatements(`"public"."stg"`, `"public"."dst"`, destination.MergeOptions{
+			PrimaryKeys:   []string{"id"},
+			Columns:       cols,
+			CDCHardDelete: hard,
+		})
+		require.NotContains(t, stmts[0], `, FROM`)
+		require.Contains(t, stmts[0], `la."_cdc_unchanged_cols" FROM latest_`)
+	}
+}
+
+func TestRedshiftCreateTableNotNullOnlyForExactKeyColumns(t *testing.T) {
+	sql := buildRedshiftCreateTableSQL("public", "t", destination.PrepareOptions{
+		Table:       "public.t",
+		PrimaryKeys: []string{"ID"},
+		Schema: &schema.TableSchema{Columns: []schema.Column{
+			{Name: "ID", DataType: schema.TypeInt64},
+			{Name: "id", DataType: schema.TypeInt64, Nullable: true},
+		}},
+	})
+	require.Contains(t, sql, `"ID" BIGINT NOT NULL`)
+	require.Contains(t, sql, `"id" BIGINT,`)
+}
