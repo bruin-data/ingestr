@@ -1183,6 +1183,17 @@ func (uc *mockUCState) handle(stmt string, _ dbsql.ExecuteStatementRequest) (dbs
 		}
 		return dbsql.StatementResponse{}, nil
 
+	case strings.HasPrefix(stmt, "SELECT 1 FROM ") && strings.HasSuffix(stmt, " LIMIT 1"):
+		ref := normalizeMockUCRef(strings.TrimSuffix(strings.TrimPrefix(stmt, "SELECT 1 FROM "), " LIMIT 1"))
+		tbl, ok := uc.tables[ref]
+		if !ok {
+			return dbsql.StatementResponse{}, errors.New("[TABLE_OR_VIEW_NOT_FOUND] Table or view not found")
+		}
+		if tbl.rows > 0 {
+			return makeQueryResponse([]string{"1"}, [][]string{{"1"}}), nil
+		}
+		return makeQueryResponse([]string{"1"}, nil), nil
+
 	case isMockInfoSchemaQuery(stmt):
 		return mockInfoSchemaResponse(stmt, func(ref string) (string, string, bool) {
 			tbl, ok := uc.tables[normalizeMockUCRef(ref)]
