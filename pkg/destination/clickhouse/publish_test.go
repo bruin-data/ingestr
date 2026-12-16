@@ -861,3 +861,54 @@ func TestFailedExchangeOnAClusterIsNeitherRevertedNorDropped(t *testing.T) {
 		require.Zero(t, exchanges, "no cluster-wide revert after an exchange error")
 	})
 }
+
+func TestShadowCloneSyncsAReplicatedTargetFirst(t *testing.T) {
+	t.Parallel()
+
+	replicatedCatalog := func() (*mockCatalogConn, []destination.CDCAtomicTableMerge) {
+		cat, merges := twoTableCatalog()
+		for _, name := range []string{"users", "orders"} {
+			tbl, _ := cat.getTable("warehouse", name)
+			tbl.engine = "ReplicatedReplacingMergeTree"
+			cat.putTable("warehouse", name, tbl)
+		}
+		return cat, merges
+	}
+
+	t.Run("sync precedes the partition clone", func(t *testing.T) {
+		t.Parallel()
+		cat, merges := replicatedCatalog()
+		dest := &ClickHouseDestination{conn: cat, database: "warehouse"}
+		require.NoError(t, dest.MergeCDCTablesAtomically(t.Context(), merges))
+		syncAt, cloneAt := -1, -1
+		for i, q := range cat.execs {
+			if q == "SYSTEM SYNC REPLICA `warehouse`.`orders`" && syncAt < 0 {
+				syncAt = i
+			}
+			if strings.Contains(q, " REPLACE PARTITION ID ") && strings.HasSuffix(q, "FROM `warehouse`.`orders`") && cloneAt < 0 {
+				cloneAt = i
+			}
+			require.NotEqual(t, "SYSTEM SYNC REPLICA `warehouse`.`users`", q, "a truncated target copies nothing and needs no sync")
+		}
+		require.GreaterOrEqual(t, syncAt, 0)
+		require.Greater(t, cloneAt, syncAt)
+	})
+
+	t.Run("a failed sync aborts before any shadow is built", func(t *testing.T) {
+		t.Parallel()
+		cat, merges := replicatedCatalog()
+		cat.beforeExec = func(norm string, _ *mockCatalogConn) error {
+			if strings.HasPrefix(norm, "SYSTEM SYNC REPLICA ") {
+				return errors.New("ACCESS_DENIED")
+			}
+			return nil
+		}
+		dest := &ClickHouseDestination{conn: cat, database: "warehouse"}
+		require.ErrorContains(t, dest.MergeCDCTablesAtomically(t.Context(), merges), "ACCESS_DENIED")
+		for _, q := range cat.execs {
+			require.False(t, strings.HasPrefix(q, "EXCHANGE TABLES "), q)
+		}
+		requireOriginal(t, cat, "orders", "22222222-2222-2222-2222-222222222222", "orders-orig")
+		require.Empty(t, shadowTables(cat))
+	})
+}
