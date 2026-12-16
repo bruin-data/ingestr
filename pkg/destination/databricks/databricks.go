@@ -870,12 +870,12 @@ func (d *DatabricksDestination) GetTableSchema(ctx context.Context, table string
 			continue
 		}
 		colName := strings.TrimSpace(row[colIdx])
-		if colName == "" || strings.HasPrefix(colName, "#") {
-			break
-		}
 		typeStr := ""
 		if typeIdx < len(row) {
 			typeStr = row[typeIdx]
+		}
+		if isDescribeSectionRow(colName, strings.TrimSpace(typeStr)) {
+			break
 		}
 		col := MapDatabricksTypeToSchema(typeStr)
 		col.Name = colName

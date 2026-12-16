@@ -510,12 +510,12 @@ func (d *DatabricksDestination) describeColumns(ctx context.Context, tableFull s
 			continue
 		}
 		name := strings.TrimSpace(row[colIdx])
-		if name == "" || strings.HasPrefix(name, "#") {
-			break
-		}
 		dataType := ""
 		if typeIdx < len(row) {
 			dataType = strings.TrimSpace(row[typeIdx])
+		}
+		if isDescribeSectionRow(name, dataType) {
+			break
 		}
 		cols = append(cols, describedColumn{name: name, dataType: dataType})
 	}
@@ -612,4 +612,11 @@ func (d *DatabricksDestination) parkUnownedTable(ctx context.Context, table, bas
 	}
 	config.Debug("[DATABRICKS] Preserved unowned table %s as %s", table, orphanFull)
 	return nil
+}
+
+// isDescribeSectionRow reports whether a DESCRIBE TABLE row ends the column
+// list (a blank row or a "# Partition Information"-style header). A real
+// column whose name merely starts with '#' always carries a data type.
+func isDescribeSectionRow(name, dataType string) bool {
+	return name == "" || strings.HasPrefix(name, "# ") || (strings.HasPrefix(name, "#") && dataType == "")
 }

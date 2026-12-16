@@ -314,3 +314,35 @@ func TestSwapBackupReleaseRetriesTransientRenameFailure(t *testing.T) {
 	_, ok := uc.getTable(oldRef)
 	assert.False(t, ok, "a transient release failure is retried so the superseded table leaves the recovery slot")
 }
+
+func TestDescribeParsingKeepsHashPrefixedColumns(t *testing.T) {
+	ctx := context.Background()
+	dest, _ := newTestDatabricksDestination(t, func(stmt string, _ dbsql.ExecuteStatementRequest) (dbsql.StatementResponse, error) {
+		if strings.HasPrefix(stmt, "DESCRIBE TABLE ") {
+			return makeQueryResponse([]string{"col_name", "data_type", "comment"}, [][]string{
+				{"#tag", "string", ""},
+				{"id", "bigint", ""},
+				{"_cdc_lsn", "string", ""},
+				{"", "", ""},
+				{"# Partition Information", "", ""},
+				{"# col_name", "data_type", "comment"},
+				{"id", "bigint", ""},
+			}), nil
+		}
+		return dbsql.StatementResponse{}, nil
+	})
+
+	sch, err := dest.GetTableSchema(ctx, "analytics.orders")
+	require.NoError(t, err)
+	require.NotNil(t, sch)
+	assert.Equal(t, []string{"#tag", "id", "_cdc_lsn"}, sch.ColumnNames())
+
+	cols, err := dest.describeColumns(ctx, liveOrdersRef)
+	require.NoError(t, err)
+	require.Len(t, cols, 3)
+	assert.Equal(t, "#tag", cols[0].name)
+
+	assert.True(t, isDescribeSectionRow("# Detailed Table Information", ""))
+	assert.True(t, isDescribeSectionRow("# col_name", "data_type"))
+	assert.False(t, isDescribeSectionRow("#tag", "string"))
+}
