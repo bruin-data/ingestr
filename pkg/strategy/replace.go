@@ -21,11 +21,12 @@ import (
 
 // replaceShouldDedup reports whether deduplicated replace applies for the
 // destination: it can merge and isn't ClickHouse (which deduplicates natively
-// via its table engine).
-func replaceShouldDedup(dest destination.Destination, primaryKeys []string) bool {
+// via its table engine). ClickHouse still normalises CDC hard-delete
+// replaces, since its engine keeps a delete's tombstone as the live row.
+func replaceShouldDedup(dest destination.Destination, primaryKeys []string, hardDelete bool) bool {
 	return len(primaryKeys) > 0 &&
 		dest.SupportsMergeStrategy() &&
-		dest.GetScheme() != "clickhouse"
+		(dest.GetScheme() != "clickhouse" || hardDelete)
 }
 
 func supportsDirectReplaceDeduplication(dest destination.Destination) bool {
@@ -398,7 +399,7 @@ func (s *ReplaceStrategy) Execute(ctx context.Context, job *IngestionJob) error 
 
 	hardDelete := job.Config.HardDeletesCDC() && hasCDCColumns(job.Schema) && len(job.Config.PrimaryKeys) > 0
 	shouldDedup := (hardDelete || !effectivePrimaryKeysGuaranteedUnique(job)) &&
-		replaceShouldDedup(job.Destination, job.Config.PrimaryKeys)
+		replaceShouldDedup(job.Destination, job.Config.PrimaryKeys, hardDelete)
 	stagedDedup := useStaging && shouldDedup
 	directDedup := !useStaging && shouldDedup && supportsDirectReplaceDeduplication(job.Destination)
 	deferStagingPrimaryKey := useStaging && !hardDelete && replaceShouldDeferStagingPrimaryKey(job)
@@ -678,9 +679,10 @@ func (s *ReplaceStrategy) ExecuteMultiTable(ctx context.Context, job *MultiTable
 				writeTable = replaceStagingTableName(job.Destination, destTable, job.Config.StagingDataset, job.Config.RunID)
 			}
 
-			dedup := directDedup && replaceShouldDedup(job.Destination, ti.PrimaryKeys)
+			hardDelete := job.Config.HardDeletesCDC() && hasCDCColumns(ti.Schema) && len(ti.PrimaryKeys) > 0
+			dedup := directDedup && replaceShouldDedup(job.Destination, ti.PrimaryKeys, hardDelete)
 			prepareOpts := destination.PrepareOptions{Table: writeTable, TargetTable: destTable, Schema: ti.Schema, DropFirst: true}
-			if job.Config.HardDeletesCDC() && hasCDCColumns(ti.Schema) && len(ti.PrimaryKeys) > 0 {
+			if hardDelete {
 				prepareOpts.CDCMode = true
 				prepareOpts.CDCKeys = ti.PrimaryKeys
 			}
@@ -787,7 +789,8 @@ func (s *ReplaceStrategy) ExecuteMultiTable(ctx context.Context, job *MultiTable
 			stagingTable := stagingTables[tableInfo.Name]
 			swapTable := stagingTable
 			swapPrimaryKeys := tableInfo.PrimaryKeys
-			if replaceShouldDedup(job.Destination, tableInfo.PrimaryKeys) {
+			hardDelete := job.Config.HardDeletesCDC() && hasCDCColumns(tableInfo.Schema) && len(tableInfo.PrimaryKeys) > 0
+			if replaceShouldDedup(job.Destination, tableInfo.PrimaryKeys, hardDelete) {
 				normalised, err := deduplicateStaging(ctx, job.Destination, stagingTable, destTable,
 					job.Config.StagingDataset, tableInfo.Schema.IncrementalKey, tableInfo.Schema, tableInfo.PrimaryKeys, "", nil, job.Config.RunID, job.Config.HardDeletesCDC())
 				if err != nil {
@@ -804,7 +807,7 @@ func (s *ReplaceStrategy) ExecuteMultiTable(ctx context.Context, job *MultiTable
 			}
 			swapOpts.PrimaryKeys = swapPrimaryKeys
 			swapOpts.Schema = tableInfo.Schema
-			if job.Config.HardDeletesCDC() && hasCDCColumns(tableInfo.Schema) && len(tableInfo.PrimaryKeys) > 0 {
+			if hardDelete {
 				swapOpts.Schema = destination.DestinationTableSchema(tableInfo.Schema)
 			}
 			if err := job.Destination.SwapTable(ctx, swapOpts); err != nil {

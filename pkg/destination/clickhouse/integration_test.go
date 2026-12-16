@@ -2458,3 +2458,104 @@ func TestClickHouseDestination_CDCShadowPublicationRefusesShardedCluster(t *test
 	}}})
 	require.ErrorContains(t, err, `not supported on cluster "two_shards": it has 2 shards`)
 }
+
+func TestClickHouseDestination_HardDeleteFullRefreshPurgesCatchUpDeletes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	ctx := context.Background()
+	container, uri, err := startClickHouseContainer(ctx)
+	if err != nil {
+		t.Skipf("failed to start ClickHouse container: %v", err)
+	}
+	t.Cleanup(func() { _ = container.Terminate(ctx) })
+
+	dest := chdest.NewClickHouseDestination()
+	require.NoError(t, dest.Connect(ctx, uri))
+	t.Cleanup(func() { _ = dest.Close(ctx) })
+	opts, err := clickhouse.ParseDSN(uri)
+	require.NoError(t, err)
+	conn := clickhouse.OpenDB(opts)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	ts := &schema.TableSchema{Columns: []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64},
+		{Name: "name", DataType: schema.TypeString, Nullable: true},
+		{Name: destpkg.CDCLSNColumn, DataType: schema.TypeString},
+		{Name: destpkg.CDCDeletedColumn, DataType: schema.TypeBoolean},
+	}, PrimaryKeys: []string{"id"}}
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: destpkg.CDCLSNColumn, Type: arrow.BinaryTypes.String},
+		{Name: destpkg.CDCDeletedColumn, Type: arrow.FixedWidthTypes.Boolean},
+	}, nil)
+	writeSnapshotAndCatchUp := func(table string) {
+		b := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+		defer b.Release()
+		for _, row := range []struct {
+			id      int64
+			name    string
+			lsn     string
+			deleted bool
+		}{{7, "snapshot", "0/10", false}, {8, "kept", "0/10", false}, {7, "snapshot", "0/20", true}} {
+			b.Field(0).(*array.Int64Builder).Append(row.id)
+			b.Field(1).(*array.StringBuilder).Append(row.name)
+			b.Field(2).(*array.StringBuilder).Append(row.lsn)
+			b.Field(3).(*array.BooleanBuilder).Append(row.deleted)
+		}
+		records := make(chan source.RecordBatchResult, 1)
+		records <- source.RecordBatchResult{Batch: b.NewRecordBatch()}
+		close(records)
+		require.NoError(t, dest.WriteParallel(ctx, records, destpkg.WriteOptions{Table: table, Schema: ts, StagingTable: true}))
+	}
+	liveIDs := func(table string) []int64 {
+		rows, err := conn.QueryContext(ctx, fmt.Sprintf("SELECT id FROM %s FINAL ORDER BY id", table))
+		require.NoError(t, err)
+		defer func() { _ = rows.Close() }()
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			require.NoError(t, rows.Scan(&id))
+			ids = append(ids, id)
+		}
+		require.NoError(t, rows.Err())
+		return ids
+	}
+	suffix := time.Now().UnixNano()
+
+	t.Run("a keyed staging swapped as-is keeps the deleted row", func(t *testing.T) {
+		target := fmt.Sprintf("%s.hd_unnormalised_%d", clickhouseDB, suffix)
+		staging := fmt.Sprintf("_bruin_staging.hd_unnormalised_stage_%d", suffix)
+		defer cleanupClickHouseTable(ctx, uri, target)
+		require.NoError(t, dest.PrepareTable(ctx, destpkg.PrepareOptions{
+			Table: staging, TargetTable: target, Schema: ts, DropFirst: true,
+			PrimaryKeys: []string{"id"}, CDCMode: true, CDCKeys: []string{"id"},
+		}))
+		writeSnapshotAndCatchUp(staging)
+		require.NoError(t, dest.SwapTable(ctx, destpkg.SwapOptions{StagingTable: staging, TargetTable: target}))
+		require.Equal(t, []int64{7, 8}, liveIDs(target), "the tombstone is a live row, so the hard delete is not applied")
+	})
+
+	t.Run("normalising the raw staging before the swap purges the deleted row", func(t *testing.T) {
+		target := fmt.Sprintf("%s.hd_normalised_%d", clickhouseDB, suffix)
+		raw := fmt.Sprintf("_bruin_staging.hd_raw_%d", suffix)
+		normalised := fmt.Sprintf("_bruin_staging.hd_norm_%d", suffix)
+		defer cleanupClickHouseTable(ctx, uri, target)
+		require.NoError(t, dest.PrepareTable(ctx, destpkg.PrepareOptions{
+			Table: raw, TargetTable: target, Schema: ts, DropFirst: true, CDCMode: true, CDCKeys: []string{"id"},
+		}))
+		writeSnapshotAndCatchUp(raw)
+		require.NoError(t, dest.PrepareTable(ctx, destpkg.PrepareOptions{
+			Table: normalised, TargetTable: target, Schema: ts, DropFirst: true,
+			PrimaryKeys: []string{"id"}, CDCMode: true, CDCKeys: []string{"id"},
+		}))
+		require.NoError(t, dest.MergeTable(ctx, destpkg.MergeOptions{
+			StagingTable: raw, TargetTable: normalised, PrimaryKeys: []string{"id"},
+			Columns: ts.ColumnNames(), IncrementalKey: destpkg.CDCLSNColumn, Schema: ts, CDCHardDelete: true,
+		}))
+		require.NoError(t, dest.DropTable(ctx, raw))
+		require.NoError(t, dest.SwapTable(ctx, destpkg.SwapOptions{StagingTable: normalised, TargetTable: target}))
+		require.Equal(t, []int64{8}, liveIDs(target))
+	})
+}
