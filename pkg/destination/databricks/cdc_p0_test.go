@@ -257,3 +257,60 @@ func TestFencedWritesRequireLiveRunLease(t *testing.T) {
 	tbl, _ = uc.getTable(liveOrdersRef)
 	assert.Equal(t, 20, tbl.rows, "no fenced write may commit after the lease was displaced")
 }
+
+func TestSwapTableParksStagingReplacedBeforePublication(t *testing.T) {
+	ctx := context.Background()
+	stagingRef := "`main`.`ingestr_staging`.`stg_orders`"
+	uc := newMockUCState(map[string]mockUCTable{
+		liveOrdersRef: {id: "uuid-orig", rows: 10},
+		stagingRef:    {id: "uuid-other-stg", rows: 4},
+	})
+	dest, _ := newTestDatabricksDestination(t, uc.handle)
+
+	err := dest.SwapTable(ctx, destination.SwapOptions{
+		TargetTable:                   "analytics.orders",
+		StagingTable:                  "ingestr_staging.stg_orders",
+		CDCExpectedIncarnation:        destination.CDCTargetKey("main", "analytics", "orders", "uuid-orig"),
+		CDCExpectedStagingIncarnation: destination.CDCTargetKey("main", "ingestr_staging", "stg_orders", "uuid-stg"),
+		CDCExpectedResultIncarnation:  destination.CDCTargetKey("main", "analytics", "orders", "uuid-stg"),
+	})
+	require.ErrorContains(t, err, "staging")
+	require.NoError(t, dest.DropTable(ctx, "ingestr_staging.stg_orders"))
+
+	uc.mu.Lock()
+	defer uc.mu.Unlock()
+	var parked string
+	for ref, tbl := range uc.tables {
+		if tbl.id == "uuid-other-stg" {
+			parked = ref
+		}
+	}
+	assert.Contains(t, parked, "__ingestr_swap_orphan_stg_orders_", "the replacement staging table must survive the caller's cleanup drop")
+	assert.Equal(t, "uuid-orig", uc.tables[liveOrdersRef].id)
+}
+
+func TestSwapBackupReleaseRetriesTransientRenameFailure(t *testing.T) {
+	ctx := context.Background()
+	stagingRef := "`main`.`ingestr_staging`.`stg_orders`"
+	oldRef := quoteTableParts("main", "analytics", swapOldTableName("main", "analytics", "orders"))
+	uc := newMockUCState(map[string]mockUCTable{
+		liveOrdersRef: {id: "uuid-orig", rows: 10},
+		stagingRef:    {id: "uuid-stg", rows: 50},
+	})
+	failures := 0
+	uc.onStmt = func(stmt string, _ *mockUCState) error {
+		if strings.HasPrefix(stmt, "ALTER TABLE "+oldRef+" RENAME TO ") && failures < 1 {
+			failures++
+			return errors.New("transient warehouse error")
+		}
+		return nil
+	}
+	dest, _ := newTestDatabricksDestination(t, uc.handle)
+	require.NoError(t, dest.SwapTable(ctx, destination.SwapOptions{
+		TargetTable:  "analytics.orders",
+		StagingTable: "ingestr_staging.stg_orders",
+	}))
+	assert.Equal(t, 1, failures)
+	_, ok := uc.getTable(oldRef)
+	assert.False(t, ok, "a transient release failure is retried so the superseded table leaves the recovery slot")
+}
