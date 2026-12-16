@@ -213,7 +213,7 @@ func (d *FabricDestination) mergeTableWithExecutor(ctx context.Context, exec sql
 }
 
 func buildFabricMergeSQL(opts destination.MergeOptions) string {
-	if destination.HasCDCDeletedColumn(opts.Columns) {
+	if isFabricCDCMergeColumns(opts.Columns) {
 		if opts.CDCHardDelete {
 			return buildFabricCDCHardDeleteMergeSQL(opts.TargetTable, opts.StagingTable, opts.PrimaryKeys, opts.Columns, opts.IncrementalPredicate)
 		}
@@ -223,6 +223,18 @@ func buildFabricMergeSQL(opts destination.MergeOptions) string {
 	quotedColumns := quoteColumns(opts.Columns)
 	nonPKColumns := filterColumns(opts.Columns, opts.PrimaryKeys)
 	return buildMergeSQLWithPredicate(opts.TargetTable, opts.StagingTable, opts.PrimaryKeys, quotedColumns, nonPKColumns, opts.IncrementalPredicate)
+}
+
+func isFabricCDCMergeColumns(columns []string) bool {
+	if !destination.HasCDCDeletedColumn(columns) {
+		return false
+	}
+	for _, col := range columns {
+		if strings.EqualFold(col, destination.CDCLSNColumn) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildFabricCDCMergeSQL(targetTable, stagingTable string, primaryKeys, columns []string, incrementalPredicate string) string {
