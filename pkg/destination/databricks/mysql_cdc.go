@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -67,7 +68,7 @@ func (d *DatabricksDestination) executeFencedMerges(ctx context.Context, merges 
 	fenceSpecs := make([]cdcFenceSpec, 0, len(merges))
 	for _, m := range merges {
 		if len(m.Options.PrimaryKeys) == 0 {
-			if destination.HasCDCDeletedColumn(m.Options.Columns) {
+			if isCDCMergeColumns(m.Options.Columns) {
 				return errors.New("databricks CDC merge requires at least one primary key")
 			}
 			return errors.New("merge requires at least one primary key")
@@ -90,7 +91,7 @@ func (d *DatabricksDestination) executeFencedMerges(ctx context.Context, merges 
 		if m.Truncate {
 			statements = append(statements, "DELETE FROM "+targetRef)
 		}
-		if destination.HasCDCDeletedColumn(m.Options.Columns) {
+		if isCDCMergeColumns(m.Options.Columns) {
 			statements = append(statements, d.buildCDCMergeSQLForTarget(m.Options, targetRef))
 		} else {
 			statements = append(statements, d.buildNonCDCMergeSQLForTarget(m.Options, targetRef))
@@ -110,18 +111,21 @@ func (d *DatabricksDestination) executeFencedMerges(ctx context.Context, merges 
 
 	var sql string
 	if len(fences) > 0 {
-		sql = buildFencedAtomicSQL(fences, statements)
+		sql = buildFencedAtomicSQL(fences, statements, d.heldLeaseGuards()...)
 	} else {
 		sql = buildAtomicStatementsSQL(statements)
 	}
 	config.Debug("[DATABRICKS] Executing merge SQL: %s", sql)
 	if err := d.executeStatement(ctx, sql); err != nil {
 		config.LogFailedQuery(sql, err)
+		if isCDCLeaseGuardError(err) {
+			return leaseGuardError(err, "merge")
+		}
 		if isCDCIncarnationGuardError(err) {
 			return fenceGuardError(err, "merge")
 		}
 		if len(merges) == 1 && !merges[0].Truncate {
-			if destination.HasCDCDeletedColumn(merges[0].Options.Columns) {
+			if isCDCMergeColumns(merges[0].Options.Columns) {
 				return fmt.Errorf("failed to execute CDC merge: %w", err)
 			}
 			return fmt.Errorf("failed to execute merge: %w", err)
@@ -153,9 +157,12 @@ func (d *DatabricksDestination) TruncateCDCTableIfIncarnation(ctx context.Contex
 	}
 
 	fences := []*cdcFence{fence}
-	sql := buildFencedAtomicSQL(fences, []string{"DELETE FROM " + fence.targetFull})
+	sql := buildFencedAtomicSQL(fences, []string{"DELETE FROM " + fence.targetFull}, d.heldLeaseGuards()...)
 	if err := d.executeStatement(ctx, sql); err != nil {
 		config.LogFailedQuery(sql, err)
+		if isCDCLeaseGuardError(err) {
+			return leaseGuardError(err, "truncate")
+		}
 		if isCDCIncarnationGuardError(err) {
 			return fenceGuardError(err, "truncate")
 		}
@@ -242,10 +249,13 @@ func (d *DatabricksDestination) fencedCopyInto(ctx context.Context, table, expec
 	joined := strings.Join(colList, ", ")
 	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) SELECT %s FROM %s", fence.targetFull, joined, joined, loadFull)
 	fences := []*cdcFence{fence}
-	sql := buildFencedAtomicSQL(fences, []string{insertSQL})
+	sql := buildFencedAtomicSQL(fences, []string{insertSQL}, d.heldLeaseGuards()...)
 	config.Debug("[DATABRICKS] Executing fenced append: %s", sql)
 	if err := d.executeStatement(ctx, sql); err != nil {
 		config.LogFailedQuery(sql, err)
+		if isCDCLeaseGuardError(err) {
+			return leaseGuardError(err, "write")
+		}
 		if isCDCIncarnationGuardError(err) {
 			return fenceGuardError(err, "write")
 		}
@@ -485,6 +495,7 @@ func (d *DatabricksDestination) AcquireManagedCDCRunLease(ctx context.Context, c
 		}
 		if acquired {
 			lease.lastHeartbeat.Store(time.Now().UnixNano())
+			d.registerHeldLease(lease)
 			go lease.monitor()
 			return lease, nil
 		}
@@ -533,6 +544,11 @@ func (l *databricksCDCRunLease) tryAcquire(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
+	// Re-read the live owner right before the unconditional rename: if another
+	// contender already took over, the rename would displace its fresh lease.
+	if current, err := l.owner(ctx); err != nil || current != staleOwner {
+		return false, nil
+	}
 	dead := l.name + "_expired_" + l.token
 	if err := l.d.executeStatement(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", l.ref(), l.refOf(dead))); err != nil {
 		return false, nil
@@ -706,6 +722,7 @@ func (l *databricksCDCRunLease) Err() error {
 
 func (l *databricksCDCRunLease) Release() error {
 	l.releaseOnce.Do(func() {
+		l.d.unregisterHeldLease(l)
 		l.stopping.Store(true)
 		close(l.stop)
 		<-l.stopped
@@ -735,4 +752,48 @@ func (l *databricksCDCRunLease) Release() error {
 		}
 	})
 	return l.releaseErr
+}
+
+func (d *DatabricksDestination) registerHeldLease(l *databricksCDCRunLease) {
+	d.leaseMu.Lock()
+	defer d.leaseMu.Unlock()
+	if d.heldLeases == nil {
+		d.heldLeases = map[*databricksCDCRunLease]struct{}{}
+	}
+	d.heldLeases[l] = struct{}{}
+}
+
+func (d *DatabricksDestination) unregisterHeldLease(l *databricksCDCRunLease) {
+	d.leaseMu.Lock()
+	defer d.leaseMu.Unlock()
+	delete(d.heldLeases, l)
+}
+
+// heldLeaseGuards returns SQL guards asserting that every run lease this
+// destination holds is still the live lease table carrying its own token.
+// The lease monitor only notices a takeover on its next tick, so fenced DML
+// re-checks ownership inside the same atomic block that writes the target.
+func (d *DatabricksDestination) heldLeaseGuards() []string {
+	d.leaseMu.Lock()
+	leases := make([]*databricksCDCRunLease, 0, len(d.heldLeases))
+	for l := range d.heldLeases {
+		leases = append(leases, l)
+	}
+	d.leaseMu.Unlock()
+	sort.Slice(leases, func(i, j int) bool { return leases[i].ref() < leases[j].ref() })
+	guards := make([]string, len(leases))
+	for i, l := range leases {
+		guards[i] = l.guardSQL()
+	}
+	return guards
+}
+
+func (l *databricksCDCRunLease) guardSQL() string {
+	return fmt.Sprintf(
+		"IF NOT EXISTS (SELECT 1 FROM %s.`information_schema`.`tables` WHERE %s AND coalesce(comment, '') = %s) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = %s; END IF",
+		quoteIdentifier(l.catalog),
+		infoSchemaTablePredicate(l.catalog, l.schema, l.name),
+		sqlString(l.comment),
+		sqlString(cdcLeaseGuardMarker+": "+l.ref()),
+	)
 }

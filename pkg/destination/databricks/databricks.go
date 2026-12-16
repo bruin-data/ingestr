@@ -45,6 +45,9 @@ type DatabricksDestination struct {
 	preparedSwaps map[string]string
 	keptSwaps     map[string]bool
 	activeSwaps   map[string]int
+
+	leaseMu    sync.Mutex
+	heldLeases map[*databricksCDCRunLease]struct{}
 }
 
 func NewDatabricksDestination() *DatabricksDestination {
@@ -452,6 +455,7 @@ func (d *DatabricksDestination) SwapTable(ctx context.Context, opts destination.
 	}
 
 	targetMoved := false
+	movedID := ""
 	if targetExists {
 		renameOldSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", targetFull, tempFull)
 		if err := d.executeStatement(ctx, renameOldSQL); err != nil {
@@ -466,8 +470,11 @@ func (d *DatabricksDestination) SwapTable(ctx context.Context, opts destination.
 			config.Debug("[DATABRICKS] Target table doesn't exist, proceeding with rename")
 		} else {
 			targetMoved = true
+			_, _, _, tempID, tempExists, idErr := d.tableIdentity(ctx, tempFull)
+			if idErr == nil && tempExists {
+				movedID = tempID
+			}
 			if fenced && opts.CDCExpectedIncarnation != "" {
-				_, _, _, tempID, tempExists, idErr := d.tableIdentity(ctx, tempFull)
 				movedInc := canonicalIncarnationKey(targetCat, targetSchema, targetName, tempID)
 				if idErr != nil || !tempExists || movedInc != opts.CDCExpectedIncarnation {
 					restoreErr := restoreOldTarget()
@@ -507,12 +514,27 @@ func (d *DatabricksDestination) SwapTable(ctx context.Context, opts destination.
 		resultInc, _, _, exists, err := d.ensureTableIncarnationStampLocked(ctx, opts.TargetTable, opts.CDCExpectedResultIncarnation)
 		if err != nil || !exists || resultInc != opts.CDCExpectedResultIncarnation {
 			undoCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			undoErr := d.executeStatement(undoCtx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", targetFull, stagingFull))
-			cancel()
-			var restoreErr error
+			var undoErr, restoreErr error
+			// Only a table proven to be this swap's staging goes back to the
+			// staging slot, which the caller drops on failure. Anything else at
+			// the target (a replaced staging table or a concurrent replacement)
+			// is parked under a unique orphan name so no copy is destroyed.
+			undoTo := stagingFull
+			_, _, _, liveID, liveExists, liveErr := d.tableIdentity(undoCtx, targetFull)
+			if liveErr != nil || !liveExists || canonicalIncarnationKey(targetCat, targetSchema, targetName, liveID) != opts.CDCExpectedResultIncarnation {
+				orphan, orphanErr := newPrivateTableName(targetName, "swap_orphan")
+				if orphanErr != nil {
+					undoErr = orphanErr
+				}
+				undoTo = quoteTableParts(targetCat, targetSchema, orphan)
+			}
+			if undoErr == nil && (liveErr != nil || liveExists) {
+				undoErr = d.executeStatement(undoCtx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", targetFull, undoTo))
+			}
 			if targetMoved && undoErr == nil {
 				restoreErr = restoreOldTarget()
 			}
+			cancel()
 			if err != nil && !errors.Is(err, errCDCIncarnationChanged) {
 				return errors.Join(err, undoErr, restoreErr)
 			}
@@ -524,10 +546,8 @@ func (d *DatabricksDestination) SwapTable(ctx context.Context, opts destination.
 		d.forgetSwapCopy(physicalStaging)
 	}
 
-	if targetMoved {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		_ = d.executeStatement(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS %s", tempFull))
-		cancel()
+	if targetMoved && movedID != "" {
+		d.dropSwapBackupIfOwned(ctx, tempFull, movedID)
 	}
 
 	config.Debug("[DATABRICKS] Table swap completed in %v", time.Since(startSwap))
@@ -538,7 +558,7 @@ func (d *DatabricksDestination) MergeTable(ctx context.Context, opts destination
 	if err := source.ConnectorLeaseLoss(ctx); err != nil {
 		return err
 	}
-	if destination.HasCDCDeletedColumn(opts.Columns) {
+	if isCDCMergeColumns(opts.Columns) {
 		return d.mergeCDC(ctx, opts)
 	}
 

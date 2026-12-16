@@ -289,3 +289,19 @@ func actualColumnName(columns []string, name string) string {
 	}
 	return name
 }
+
+// isCDCMergeColumns requires the full CDC metadata set so an ordinary merge of
+// a user table that merely has a _cdc_deleted column keeps plain upsert
+// semantics instead of the CDC builder, which references _cdc_lsn and
+// _cdc_synced_at.
+func isCDCMergeColumns(columns []string) bool {
+	if !destination.HasCDCDeletedColumn(columns) {
+		return false
+	}
+	var hasLSN, hasSyncedAt bool
+	for _, col := range columns {
+		hasLSN = hasLSN || strings.EqualFold(col, destination.CDCLSNColumn)
+		hasSyncedAt = hasSyncedAt || strings.EqualFold(col, destination.CDCSyncedAtColumn)
+	}
+	return hasLSN && hasSyncedAt
+}

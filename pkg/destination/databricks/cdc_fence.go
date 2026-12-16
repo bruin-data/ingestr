@@ -26,6 +26,11 @@ const (
 	// Catalog table comment so both DROP+CREATE and CREATE OR REPLACE TABLE
 	// invalidate the SQL-visible guard inside BEGIN ATOMIC.
 	cdcIncarnationCommentMarker = "__ingestr_cdc_incarnation="
+
+	// cdcLeaseGuardMarker is raised from inside a fenced BEGIN ATOMIC block
+	// when a run lease held by this destination is no longer the live lease
+	// table, so a displaced owner can never commit fenced DML.
+	cdcLeaseGuardMarker = "INGESTR_CDC_LEASE_LOST"
 )
 
 var errCDCIncarnationChanged = errors.New("physical incarnation changed")
@@ -334,13 +339,16 @@ func (f *cdcFence) guardSQL() string {
 // BEGIN ATOMIC block. The trailing guards catch a replacement that happened
 // between the leading guard and DML name resolution: SIGNAL aborts the block
 // and Databricks rolls back every statement in it.
-func buildFencedAtomicSQL(fences []*cdcFence, statements []string) string {
+func buildFencedAtomicSQL(fences []*cdcFence, statements []string, leaseGuards ...string) string {
 	var b strings.Builder
 	b.WriteString("BEGIN ATOMIC\n")
 	writeStmt := func(stmt string) {
 		b.WriteString("  ")
 		b.WriteString(strings.TrimRight(strings.TrimSpace(stmt), ";"))
 		b.WriteString(";\n")
+	}
+	for _, g := range leaseGuards {
+		writeStmt(g)
 	}
 	for _, f := range fences {
 		writeStmt(f.guardSQL())
@@ -351,8 +359,19 @@ func buildFencedAtomicSQL(fences []*cdcFence, statements []string) string {
 	for _, f := range fences {
 		writeStmt(f.guardSQL())
 	}
+	for _, g := range leaseGuards {
+		writeStmt(g)
+	}
 	b.WriteString("END;")
 	return b.String()
+}
+
+func isCDCLeaseGuardError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), cdcLeaseGuardMarker)
+}
+
+func leaseGuardError(err error, operation string) error {
+	return errors.Join(source.ErrConnectorLeaseLost, fmt.Errorf("databricks CDC run lease is no longer held during %s; the transaction was rolled back: %w", operation, err))
 }
 
 func isCDCIncarnationGuardError(err error) bool {
@@ -515,4 +534,19 @@ func missingColumns(source, target []describedColumn) []describedColumn {
 		}
 	}
 	return missing
+}
+
+// dropSwapBackupIfOwned drops the deterministic swap-old table only while it
+// still holds the table this swap displaced. A concurrent swap of the same
+// target may have moved that table aside and parked its own backup under the
+// same name; dropping that would destroy its only recovery copy.
+func (d *DatabricksDestination) dropSwapBackupIfOwned(ctx context.Context, backupFull, movedID string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	_, _, _, id, exists, err := d.tableIdentity(cleanupCtx, backupFull)
+	if err != nil || !exists || id != movedID {
+		config.Debug("[DATABRICKS] Keeping swap backup %s: no longer the displaced table (err=%v)", backupFull, err)
+		return
+	}
+	_ = d.executeStatement(cleanupCtx, "DROP TABLE IF EXISTS "+backupFull)
 }
