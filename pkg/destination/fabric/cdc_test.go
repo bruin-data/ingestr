@@ -1698,3 +1698,27 @@ func TestBuildFabricMergeSQLPlainMergeDropsStagingOnlyColumns(t *testing.T) {
 	require.NotContains(t, sql, destination.CDCUnchangedColsColumn)
 	require.Contains(t, sql, "target.[value] = source.[value]")
 }
+
+func TestSwapTableRunsRenamesInTargetWarehouse(t *testing.T) {
+	t.Run("renames run through the target warehouse's sp_rename", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(`FROM \[other_wh\]\.sys\.tables`).WithArgs("dbo", "orders").
+			WillReturnRows(sqlmock.NewRows([]string{"object_id", "create_date"}).AddRow(int64(10), "2026-01-01T00:00:00"))
+		mock.ExpectExec(`EXEC \[other_wh\]\.sys\.sp_rename '\[dbo\]\.\[orders\]', 'orders_old_`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(`EXEC \[other_wh\]\.sys\.sp_rename '\[dbo\]\.\[orders_staging_1\]', 'orders', 'OBJECT'`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(`DROP TABLE \[other_wh\]\.\[dbo\]\.\[orders_old_`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectCommit()
+
+		dest := &FabricDestination{db: db, database: "wh"}
+		err = dest.SwapTable(t.Context(), destination.SwapOptions{
+			StagingTable: "other_wh.dbo.orders_staging_1",
+			TargetTable:  "other_wh.dbo.orders",
+		})
+		require.NoError(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
