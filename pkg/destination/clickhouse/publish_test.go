@@ -698,7 +698,7 @@ func TestFencedSwapResolvesALostExchangeResponse(t *testing.T) {
 	t.Run("on a cluster a verified lost exchange is still reported as failed", func(t *testing.T) {
 		t.Parallel()
 		cat := newCatalog(false)
-		dest := &ClickHouseDestination{conn: cat, database: "warehouse", cluster: "c1"}
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 1}, database: "warehouse", cluster: "c1"}
 		require.ErrorContains(t, dest.SwapTable(t.Context(), opts), "simulated lost response")
 		live, ok := cat.getTable("warehouse", "users")
 		require.True(t, ok)
@@ -843,7 +843,7 @@ func TestFailedExchangeOnAClusterIsNeitherRevertedNorDropped(t *testing.T) {
 			}
 			return nil
 		}
-		dest := &ClickHouseDestination{conn: cat, database: "warehouse", cluster: "c1"}
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 1}, database: "warehouse", cluster: "c1"}
 		err := dest.SwapTable(t.Context(), destination.SwapOptions{
 			TargetTable:                   "warehouse.users",
 			StagingTable:                  "_bruin_staging.users_stage",
@@ -953,4 +953,24 @@ func TestReplicaSyncCoversEveryReplicaOnACluster(t *testing.T) {
 	dest := &ClickHouseDestination{conn: cat, database: "warehouse", cluster: "c1"}
 	require.NoError(t, dest.syncReplicaBeforeRead(t.Context(), "_bruin_staging", "users_raw"))
 	require.Equal(t, []string{"SYSTEM SYNC REPLICA ON CLUSTER `c1` `_bruin_staging`.`users_raw`"}, cat.execs)
+}
+
+func TestFencedSwapRefusesShardedClusters(t *testing.T) {
+	t.Parallel()
+	targetUUID := "aaaa1111-1111-1111-1111-111111111111"
+	stagingUUID := "bbbb2222-2222-2222-2222-222222222222"
+	cat := newMockCatalogConn()
+	cat.putTable("warehouse", "users", &simTable{uuid: targetUUID, modTime: "2026-01-01 00:00:00", tag: "users-orig"})
+	cat.putTable("_bruin_staging", "users_stage", &simTable{uuid: stagingUUID, modTime: "2026-01-01 00:00:00", tag: "stage-new"})
+	dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 2}, database: "warehouse", cluster: "c1"}
+	err := dest.SwapTable(t.Context(), destination.SwapOptions{
+		TargetTable:                   "warehouse.users",
+		StagingTable:                  "_bruin_staging.users_stage",
+		CDCExpectedIncarnation:        destination.CDCTargetKey("warehouse", "users", targetUUID),
+		CDCExpectedStagingIncarnation: destination.CDCTargetKey("_bruin_staging", "users_stage", stagingUUID),
+		CDCExpectedResultIncarnation:  destination.CDCTargetKey("warehouse", "users", stagingUUID),
+	})
+	require.ErrorContains(t, err, `not supported on cluster "c1": it has 2 shards`)
+	require.Empty(t, cat.execs)
+	requireOriginal(t, cat, "users", targetUUID, "users-orig")
 }

@@ -338,6 +338,9 @@ func (d *ClickHouseDestination) swapTableFenced(ctx context.Context, opts destin
 	if err := source.ConnectorLeaseLoss(ctx); err != nil {
 		return err
 	}
+	if err := d.requireSingleShardCluster(ctx); err != nil {
+		return err
+	}
 	targetMeta, targetExists, err := d.readTableMeta(ctx, targetDB, targetName)
 	if err != nil {
 		return err

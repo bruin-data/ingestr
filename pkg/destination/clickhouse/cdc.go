@@ -312,7 +312,7 @@ func (d *ClickHouseDestination) requireSingleShardCluster(ctx context.Context) e
 		return fmt.Errorf("read shard count of ClickHouse cluster %q: %w", d.cluster, err)
 	}
 	if shards > 1 {
-		return fmt.Errorf("managed ClickHouse CDC merges are not supported on cluster %q: it has %d shards, and a shadow built from one node's parts would replace the target on every shard", d.cluster, shards)
+		return fmt.Errorf("managed ClickHouse CDC writes are not supported on cluster %q: it has %d shards, and a table built on one node would replace the target on every shard", d.cluster, shards)
 	}
 	return nil
 }
