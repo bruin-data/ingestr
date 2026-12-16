@@ -275,9 +275,11 @@ func (d *ClickHouseDestination) tableDataVersion(ctx context.Context, db, name s
 	return version, nil
 }
 
-// syncReplicaBeforeRead makes this replica fetch every part of a replicated
-// table before it is copied from: a pooled connection may reach a lagging
-// replica, which would otherwise copy and publish a table missing rows.
+// syncReplicaBeforeRead makes replicas fetch every part of a replicated table
+// before it is copied from: a pooled connection may reach a lagging replica,
+// which would otherwise copy and publish a table missing rows. The sync only
+// covers the replica it runs on, and the read may use another connection, so
+// with a cluster configured every replica is synced.
 func (d *ClickHouseDestination) syncReplicaBeforeRead(ctx context.Context, db, name string) error {
 	var engine, sortingKey string
 	err := d.conn.QueryRow(ctx, "SELECT engine, sorting_key FROM system.tables WHERE database = ? AND name = ?", db, name).Scan(&engine, &sortingKey)
@@ -290,7 +292,7 @@ func (d *ClickHouseDestination) syncReplicaBeforeRead(ctx context.Context, db, n
 	if !strings.Contains(engine, "Replicated") && !strings.HasPrefix(engine, "Shared") {
 		return nil
 	}
-	syncSQL := fmt.Sprintf("SYSTEM SYNC REPLICA %s.%s", quoteIdentifier(db), quoteIdentifier(name))
+	syncSQL := fmt.Sprintf("SYSTEM SYNC REPLICA%s %s.%s", onClusterClause(d.cluster), quoteIdentifier(db), quoteIdentifier(name))
 	if err := d.conn.Exec(ctx, syncSQL); err != nil {
 		config.LogFailedQuery(syncSQL, err)
 		return fmt.Errorf("sync replica of ClickHouse table %s.%s before copying it (requires the SYSTEM SYNC REPLICA privilege): %w", db, name, err)

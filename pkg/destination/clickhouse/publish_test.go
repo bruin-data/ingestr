@@ -945,3 +945,12 @@ func TestCDCMergeSyncsAReplicatedStagingFirst(t *testing.T) {
 		})
 	}
 }
+
+func TestReplicaSyncCoversEveryReplicaOnACluster(t *testing.T) {
+	t.Parallel()
+	cat := newMockCatalogConn()
+	cat.putTable("_bruin_staging", "users_raw", &simTable{uuid: "bbbb2222-2222-2222-2222-222222222222", engine: "ReplicatedMergeTree", sortingKey: "tuple()"})
+	dest := &ClickHouseDestination{conn: cat, database: "warehouse", cluster: "c1"}
+	require.NoError(t, dest.syncReplicaBeforeRead(t.Context(), "_bruin_staging", "users_raw"))
+	require.Equal(t, []string{"SYSTEM SYNC REPLICA ON CLUSTER `c1` `_bruin_staging`.`users_raw`"}, cat.execs)
+}
