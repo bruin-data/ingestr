@@ -43,6 +43,9 @@ type FabricDestination struct {
 	writeMode     string
 	swapMu        sync.Mutex
 	preparedSwaps map[string]string
+
+	cdcLeaseMu sync.Mutex
+	cdcLeases  map[*fabricCDCRunLease]struct{}
 }
 
 func NewFabricDestination() *FabricDestination {

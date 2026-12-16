@@ -672,12 +672,50 @@ func (d *FabricDestination) checkCDCIncarnationTx(ctx context.Context, exec sqlE
 	if expected == "" {
 		return nil
 	}
+	if err := d.checkCDCLeasesTx(ctx, exec); err != nil {
+		return err
+	}
 	actual, exists, err := d.cdcTargetIncarnation(ctx, exec, table)
 	if err != nil {
 		return err
 	}
 	if !exists || actual != expected {
 		return fmt.Errorf("fabric CDC target %q physical incarnation changed", table)
+	}
+	return nil
+}
+
+func (d *FabricDestination) registerCDCLease(lease *fabricCDCRunLease) {
+	d.cdcLeaseMu.Lock()
+	defer d.cdcLeaseMu.Unlock()
+	if d.cdcLeases == nil {
+		d.cdcLeases = make(map[*fabricCDCRunLease]struct{})
+	}
+	d.cdcLeases[lease] = struct{}{}
+}
+
+func (d *FabricDestination) unregisterCDCLease(lease *fabricCDCRunLease) {
+	d.cdcLeaseMu.Lock()
+	defer d.cdcLeaseMu.Unlock()
+	delete(d.cdcLeases, lease)
+}
+
+// checkCDCLeasesTx re-reads every held run lease inside the write transaction,
+// so a writer that stalled past the lease TTL cannot commit after a takeover.
+func (d *FabricDestination) checkCDCLeasesTx(ctx context.Context, exec sqlExecutor) error {
+	if err := source.ConnectorLeaseLoss(ctx); err != nil {
+		return err
+	}
+	d.cdcLeaseMu.Lock()
+	leases := make([]*fabricCDCRunLease, 0, len(d.cdcLeases))
+	for lease := range d.cdcLeases {
+		leases = append(leases, lease)
+	}
+	d.cdcLeaseMu.Unlock()
+	for _, lease := range leases {
+		if err := lease.verifyOwnedTx(ctx, exec); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -880,6 +918,9 @@ func (d *FabricDestination) MergeCDCTablesAtomically(ctx context.Context, merges
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := d.checkCDCLeasesTx(ctx, tx); err != nil {
+		return err
+	}
 	for _, merge := range merges {
 		if err := source.ConnectorLeaseLoss(ctx); err != nil {
 			return err
@@ -1173,6 +1214,7 @@ func (d *FabricDestination) AcquireManagedCDCRunLease(ctx context.Context, conne
 		}
 		if acquired {
 			lease.lastHeartbeat.Store(time.Now().UnixNano())
+			d.registerCDCLease(lease)
 			go lease.monitor()
 			return lease, nil
 		}
@@ -1325,6 +1367,24 @@ func (l *fabricCDCRunLease) owner(ctx context.Context, table string) (string, er
 	return token, nil
 }
 
+func (l *fabricCDCRunLease) verifyOwnedTx(ctx context.Context, exec sqlExecutor) error {
+	var token string
+	err := exec.QueryRowContext(ctx, "SELECT TOP 1 [token] FROM "+l.ref()).Scan(&token)
+	var cause error
+	switch {
+	case errors.Is(err, sql.ErrNoRows) || isMissingObjectError(err):
+		cause = errors.New("the lease table no longer exists")
+	case err != nil:
+		return fmt.Errorf("verify Fabric CDC run lease: %w", err)
+	case token != l.token:
+		cause = errors.New("the lease was taken over by another run")
+	default:
+		return nil
+	}
+	l.markLost(cause)
+	return l.Err()
+}
+
 func (l *fabricCDCRunLease) heartbeat(ctx context.Context) (bool, error) {
 	res, err := l.d.db.ExecContext(ctx, "UPDATE "+l.ref()+" SET [heartbeat] = SYSUTCDATETIME() WHERE [token] = @p1", l.token)
 	if err != nil {
@@ -1412,6 +1472,7 @@ func (l *fabricCDCRunLease) Err() error {
 
 func (l *fabricCDCRunLease) Release() error {
 	l.releaseOnce.Do(func() {
+		l.d.unregisterCDCLease(l)
 		l.stopping.Store(true)
 		close(l.stop)
 		<-l.stopped
