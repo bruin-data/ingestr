@@ -912,3 +912,36 @@ func TestShadowCloneSyncsAReplicatedTargetFirst(t *testing.T) {
 		require.Empty(t, shadowTables(cat))
 	})
 }
+
+func TestCDCMergeSyncsAReplicatedStagingFirst(t *testing.T) {
+	t.Parallel()
+	for _, engine := range []string{"ReplicatedMergeTree", "SharedMergeTree", "MergeTree"} {
+		t.Run(engine, func(t *testing.T) {
+			t.Parallel()
+			cat := newMockCatalogConn()
+			cat.putTable("_bruin_staging", "users_norm", &simTable{uuid: "aaaa1111-1111-1111-1111-111111111111", modTime: "2026-01-01 00:00:00", engine: "ReplacingMergeTree", sortingKey: "id", tag: "norm"})
+			cat.putTable("_bruin_staging", "users_raw", &simTable{uuid: "bbbb2222-2222-2222-2222-222222222222", modTime: "2026-01-01 00:00:00", engine: engine, sortingKey: "tuple()", tag: "raw"})
+			dest := &ClickHouseDestination{conn: cat, database: "warehouse"}
+			require.NoError(t, dest.MergeTable(t.Context(), destination.MergeOptions{
+				StagingTable: "_bruin_staging.users_raw", TargetTable: "_bruin_staging.users_norm", PrimaryKeys: []string{"id"},
+				Columns: []string{"id", destination.CDCLSNColumn, destination.CDCDeletedColumn}, CDCHardDelete: true,
+			}))
+			syncAt, insertAt := -1, -1
+			for i, q := range cat.execs {
+				if q == "SYSTEM SYNC REPLICA `_bruin_staging`.`users_raw`" {
+					syncAt = i
+				}
+				if strings.HasPrefix(q, "INSERT INTO `_bruin_staging`.`users_norm`") && insertAt < 0 {
+					insertAt = i
+				}
+			}
+			require.GreaterOrEqual(t, insertAt, 0)
+			if engine == "MergeTree" {
+				require.Equal(t, -1, syncAt, "a non-replicated staging needs no sync")
+				return
+			}
+			require.GreaterOrEqual(t, syncAt, 0)
+			require.Less(t, syncAt, insertAt)
+		})
+	}
+}

@@ -275,13 +275,17 @@ func (d *ClickHouseDestination) tableDataVersion(ctx context.Context, db, name s
 	return version, nil
 }
 
-// syncReplicaBeforeClone makes this replica fetch every part of a replicated
-// target first: the shadow is cloned from the parts this node has, so a
-// lagging replica would otherwise publish a shadow missing committed rows.
-func (d *ClickHouseDestination) syncReplicaBeforeClone(ctx context.Context, db, name string) error {
+// syncReplicaBeforeRead makes this replica fetch every part of a replicated
+// table before it is copied from: a pooled connection may reach a lagging
+// replica, which would otherwise copy and publish a table missing rows.
+func (d *ClickHouseDestination) syncReplicaBeforeRead(ctx context.Context, db, name string) error {
 	var engine, sortingKey string
-	if err := d.conn.QueryRow(ctx, "SELECT engine, sorting_key FROM system.tables WHERE database = ? AND name = ?", db, name).Scan(&engine, &sortingKey); err != nil {
-		return fmt.Errorf("read engine of ClickHouse CDC target %s.%s: %w", db, name, err)
+	err := d.conn.QueryRow(ctx, "SELECT engine, sorting_key FROM system.tables WHERE database = ? AND name = ?", db, name).Scan(&engine, &sortingKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read engine of ClickHouse table %s.%s: %w", db, name, err)
 	}
 	if !strings.Contains(engine, "Replicated") && !strings.HasPrefix(engine, "Shared") {
 		return nil
@@ -289,7 +293,7 @@ func (d *ClickHouseDestination) syncReplicaBeforeClone(ctx context.Context, db, 
 	syncSQL := fmt.Sprintf("SYSTEM SYNC REPLICA %s.%s", quoteIdentifier(db), quoteIdentifier(name))
 	if err := d.conn.Exec(ctx, syncSQL); err != nil {
 		config.LogFailedQuery(syncSQL, err)
-		return fmt.Errorf("sync replica of ClickHouse CDC target %s.%s before copying it (requires the SYSTEM SYNC REPLICA privilege): %w", db, name, err)
+		return fmt.Errorf("sync replica of ClickHouse table %s.%s before copying it (requires the SYSTEM SYNC REPLICA privilege): %w", db, name, err)
 	}
 	return nil
 }
@@ -343,7 +347,7 @@ func (d *ClickHouseDestination) prepareCDCShadowPlan(ctx context.Context, table,
 		return nil, err
 	}
 	if copyData {
-		if err := d.syncReplicaBeforeClone(ctx, targetDB, targetName); err != nil {
+		if err := d.syncReplicaBeforeRead(ctx, targetDB, targetName); err != nil {
 			return nil, err
 		}
 	}
@@ -786,6 +790,9 @@ func (d *ClickHouseDestination) mergeCDC(ctx context.Context, opts destination.M
 }
 
 func (d *ClickHouseDestination) mergeCDCInto(ctx context.Context, targetDB, targetName, stagingDB, stagingName string, opts destination.MergeOptions) error {
+	if err := d.syncReplicaBeforeRead(ctx, stagingDB, stagingName); err != nil {
+		return err
+	}
 	insertSQL := buildCDCMergeInsert(targetDB, targetName, stagingDB, stagingName, opts)
 	config.Debug("[CLICKHOUSE CDC MERGE] Executing INSERT: %s", insertSQL)
 
