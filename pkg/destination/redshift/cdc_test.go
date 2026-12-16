@@ -3029,3 +3029,31 @@ func TestRedshiftSoftDeleteTombstoneInsertKeepsDeleteImage(t *testing.T) {
 	stmts = buildCDCMergeStatements(`"public"."stg"`, `"public"."dst"`, destination.MergeOptions{PrimaryKeys: []string{"id"}, Columns: withUnchanged})
 	require.Contains(t, stmts[2], `CASE WHEN la."id" IS NULL THEN latest."name" ELSE "__ingestr_v_0"."name" END`)
 }
+
+func TestRedshiftWriteReturnsInsertErrorWithoutDrainingSource(t *testing.T) {
+	ctx := t.Context()
+	d, db := newConnectedFakeRedshift()
+	db.addTable("public", "events", []schema.Column{{Name: "id", DataType: schema.TypeInt64}}, nil)
+	db.execHook = func(sql string, _ []any, _ bool) (pgconn.CommandTag, bool, error) {
+		if strings.HasPrefix(strings.TrimSpace(sql), "INSERT INTO") {
+			return pgconn.CommandTag{}, true, errors.New("insert failed")
+		}
+		return pgconn.NewCommandTag(""), false, nil
+	}
+
+	ch := make(chan source.RecordBatchResult)
+	go func() {
+		ch <- source.RecordBatchResult{Batch: makeTestIDBatch(1)}
+		<-ctx.Done()
+		close(ch)
+	}()
+
+	done := make(chan error, 1)
+	go func() { done <- d.Write(ctx, ch, destination.WriteOptions{Table: "public.events"}) }()
+	select {
+	case err := <-done:
+		require.ErrorContains(t, err, "insert failed")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Write blocked draining an open source after an insert error")
+	}
+}
