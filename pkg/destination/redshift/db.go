@@ -9,6 +9,7 @@ import (
 
 	intredshift "github.com/bruin-data/ingestr/internal/redshift"
 	"github.com/bruin-data/ingestr/pkg/destination"
+	"github.com/bruin-data/ingestr/pkg/tablename"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -296,6 +297,16 @@ func (d *RedshiftDestination) ListStagingTables(ctx context.Context, schemaName,
 	if schemaName == "" {
 		schemaName = d.defaultSchema()
 	}
+	if parts := tablename.Split(schemaName); len(parts) == 1 {
+		schemaName = parts[0]
+	}
+	caseSensitive, err := d.identifiersCaseSensitive(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !caseSensitive {
+		schemaName, prefix = foldRedshiftIdent(schemaName), foldRedshiftIdent(prefix)
+	}
 	rows, err := db.Query(ctx,
 		`SELECT table_name FROM information_schema.tables WHERE table_schema = $1 AND table_type = 'BASE TABLE'`,
 		schemaName,
@@ -312,7 +323,7 @@ func (d *RedshiftDestination) ListStagingTables(ctx context.Context, schemaName,
 			return nil, fmt.Errorf("failed to scan Redshift table name: %w", err)
 		}
 		if prefix == "" || strings.HasPrefix(name, prefix) {
-			tables = append(tables, schemaName+"."+name)
+			tables = append(tables, name)
 		}
 	}
 	if err := rows.Err(); err != nil {

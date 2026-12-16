@@ -1904,7 +1904,11 @@ func TestRedshiftNonCDCAndDeleteInsertAndSCD2NoRegressions(t *testing.T) {
 
 	tables, err := dest.ListStagingTables(ctx, "public", "events")
 	require.NoError(t, err)
-	require.ElementsMatch(t, []string{"public.events", "public.events_stg"}, tables)
+	require.ElementsMatch(t, []string{"events", "events_stg"}, tables, "dropStaleStagingTables expects bare names to match its prefix")
+
+	quoted, err := dest.ListStagingTables(ctx, `"Public"`, "Events")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"events", "events_stg"}, quoted)
 
 	require.NoError(t, dest.TruncateTable(ctx, "events"))
 	require.NoError(t, dest.DropTable(ctx, "events"))
