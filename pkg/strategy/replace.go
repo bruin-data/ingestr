@@ -513,7 +513,8 @@ func (s *ReplaceStrategy) Execute(ctx context.Context, job *IngestionJob) error 
 	case useStaging:
 		_, writeErr = destination.WriteWithTruncateBoundariesAfterCancel(ctx, job.Destination, records, writeOpts, cancelRead)
 	default:
-		writeErr = job.Destination.WriteParallel(ctx, rejectSourceTruncates(records, writeTable), writeOpts)
+		records = rejectSourceTruncates(records, writeTable)
+		writeErr = job.Destination.WriteParallel(ctx, records, writeOpts)
 	}
 	if err := writeErr; err != nil {
 		cancelRead()

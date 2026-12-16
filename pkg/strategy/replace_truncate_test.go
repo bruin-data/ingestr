@@ -1,6 +1,7 @@
 package strategy
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/bruin-data/ingestr/internal/config"
@@ -129,4 +130,20 @@ func TestReplaceStrategyDirectWriteRejectsSourceTruncate(t *testing.T) {
 	err := (&ReplaceStrategy{}).Execute(t.Context(), job)
 	require.ErrorContains(t, err, "source TRUNCATE")
 	require.Empty(t, base.truncateCalls, "a direct replace must never truncate the live target")
+}
+
+func TestReplaceStrategyDirectWriteFailureReleasesForwardedBatches(t *testing.T) {
+	job, src, base := cdcReplaceJob()
+	job.Config.CDCDeleteBehavior = config.CDCDeleteSoft
+	base.writeErr = errors.New("open output file")
+	base.writeAbortAfter = 1
+	job.Destination = &directTruncateCapableDestination{truncateCapableDestination: &truncateCapableDestination{fakeDestination: base}}
+	results := make([]source.RecordBatchResult, 0, 8)
+	for i := range int64(8) {
+		results = append(results, source.RecordBatchResult{Batch: intStringRecordBatch(t, "id", []int64{i}, "name", []string{"x"})})
+	}
+	src.readCh = mustClosedRecords(results...)
+
+	err := (&ReplaceStrategy{}).Execute(t.Context(), job)
+	require.ErrorContains(t, err, "open output file")
 }
