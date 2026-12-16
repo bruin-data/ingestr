@@ -1325,6 +1325,7 @@ func TestTrinoCDCIntegration(t *testing.T) {
 		inc, _, err := dest.EnsureCDCTargetIncarnation(ctx, target)
 		require.NoError(t, err)
 		require.NoError(t, dest.Exec(ctx, `INSERT INTO `+targetFQN+` VALUES (1, 'base', '010', false, CURRENT_TIMESTAMP)`))
+		require.NoError(t, dest.ensureSchemaExists(ctx, "iceberg", trinoCDCLeaseSchema))
 		require.NoError(t, dest.ensureAtomicBatchJournalTable(ctx, journalFQN))
 
 		simulateCrashedPublish := func(batchID string, ttlMillis int64, dirtyID int, dirtyVal string) string {
