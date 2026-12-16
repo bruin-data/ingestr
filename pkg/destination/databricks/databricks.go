@@ -800,6 +800,13 @@ func (d *DatabricksDestination) ManagedStagingPolicy() destination.ReplaceStagin
 
 func (d *DatabricksDestination) ListStagingTables(ctx context.Context, schemaName, prefix string) ([]string, error) {
 	catalog, sch, _ := d.parseTableParts(schemaName + ".x")
+	// Stale-staging cleanup drops every listed table matching the run-token
+	// pattern. Only ingestr's managed staging schema is known to hold nothing
+	// but ingestr staging tables; a user-chosen staging dataset may be a
+	// production schema with look-alike names such as orders_merge_2025.
+	if !strings.EqualFold(sch, stagingSchema) {
+		return nil, nil
+	}
 	query := fmt.Sprintf("SHOW TABLES IN %s.%s", quoteIdentifier(catalog), quoteIdentifier(sch))
 	res, err := d.queryStatement(ctx, query)
 	if err != nil {

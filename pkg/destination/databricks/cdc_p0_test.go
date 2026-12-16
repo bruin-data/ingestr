@@ -389,3 +389,24 @@ func TestSwapTableFencedOutRunDoesNotRollBackSuccessor(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "uuid-successor", tbl.id, "the successor's committed target must stay live")
 }
+
+func TestListStagingTablesOnlyInManagedStagingSchema(t *testing.T) {
+	ctx := context.Background()
+	dest, stmts := newTestDatabricksDestination(t, func(stmt string, _ dbsql.ExecuteStatementRequest) (dbsql.StatementResponse, error) {
+		if strings.HasPrefix(stmt, "SHOW TABLES IN ") {
+			return makeQueryResponse([]string{"database", "tableName", "isTemporary"}, [][]string{
+				{"analytics", "orders_merge_2025", "false"},
+			}), nil
+		}
+		return dbsql.StatementResponse{}, nil
+	})
+
+	tables, err := dest.ListStagingTables(ctx, "analytics", "orders_merge_")
+	require.NoError(t, err)
+	assert.Empty(t, tables, "a user staging dataset may be a production schema")
+	assert.Empty(t, *stmts)
+
+	tables, err = dest.ListStagingTables(ctx, "main.ingestr_staging", "orders_merge_")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"orders_merge_2025"}, tables)
+}
