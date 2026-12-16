@@ -1074,3 +1074,45 @@ func TestStrategyAndPipelineCDCInterfaceCompliance(t *testing.T) {
 
 	_ = source.ErrConnectorLeaseLost
 }
+
+func TestEnsureCheckedCDCIncarnation_MigrationDetectsReplacement(t *testing.T) {
+	t.Parallel()
+
+	marker := "13131313131313131313131313131313"
+	inc := trinoTableIncarnation("iceberg", "analytics", "orders", marker)
+	stampSQL := regexp.QuoteMeta(`COMMENT ON TABLE "iceberg"."analytics"."orders" IS '` + trinoIncarnationCommentPrefix + marker + `'`)
+
+	t.Run("original table keeps its column marker", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+
+		expectIncarnationLookupWithComments(mock, "iceberg", "analytics", "orders", true, "", trinoIncarnationCommentPrefix+marker)
+		mock.ExpectExec(stampSQL).WillReturnResult(sqlmock.NewResult(0, 0))
+		expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
+
+		_, got, err := d.ensureCheckedCDCIncarnation(t.Context(), "analytics.orders", inc)
+		require.NoError(t, err)
+		require.Equal(t, marker, got)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("table replaced before the stamp is rejected and unstamped", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+
+		expectIncarnationLookupWithComments(mock, "iceberg", "analytics", "orders", true, "", trinoIncarnationCommentPrefix+marker)
+		mock.ExpectExec(stampSQL).WillReturnResult(sqlmock.NewResult(0, 0))
+		expectIncarnationLookupWithComments(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker, "")
+		mock.ExpectExec(regexp.QuoteMeta(`COMMENT ON TABLE "iceberg"."analytics"."orders" IS NULL`)).WillReturnResult(sqlmock.NewResult(0, 0))
+
+		_, _, err = d.ensureCheckedCDCIncarnation(t.Context(), "analytics.orders", inc)
+		require.ErrorContains(t, err, "physical incarnation changed")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}

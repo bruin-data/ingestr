@@ -471,8 +471,20 @@ func (d *TrinoDestination) ensureCheckedCDCIncarnation(ctx context.Context, tabl
 			return trinoTargetMeta{}, "", fmt.Errorf("persist Trino CDC target incarnation comment for %s: %w", table, err)
 		}
 		meta.tableComment = trinoIncarnationCommentPrefix + marker
-		if err := d.checkCDCIncarnation(ctx, table, expected); err != nil {
+		// COMMENT ON TABLE is unconditional, so a table swapped in before it ran now carries our marker.
+		// Only the original table also still carries the marker on its _cdc_lsn column.
+		stamped, stampedExists, err := d.trinoTargetMetadata(ctx, table)
+		if err != nil {
 			return trinoTargetMeta{}, "", err
+		}
+		if !stampedExists || !stamped.hasLSNColumn || trinoIncarnationMarker(stamped.lsnComment) != marker || trinoIncarnationMarker(stamped.tableComment) != marker {
+			if stampedExists && trinoIncarnationMarker(stamped.tableComment) == marker {
+				clearQuery := fmt.Sprintf("COMMENT ON TABLE %s IS NULL", meta.fqn)
+				if _, clearErr := d.db.ExecContext(context.WithoutCancel(ctx), clearQuery); clearErr != nil {
+					config.LogFailedQuery(clearQuery, clearErr)
+				}
+			}
+			return trinoTargetMeta{}, "", fmt.Errorf("trino CDC target %q physical incarnation changed while its incarnation comment was being restored", table)
 		}
 	}
 	return meta, marker, nil
