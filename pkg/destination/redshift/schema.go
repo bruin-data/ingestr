@@ -34,10 +34,10 @@ func quoteTable(schemaName, tableName string) string {
 // quoteRedshiftTableName strictly quotes every component of a possibly
 // qualified, possibly quoted table name.
 func quoteRedshiftTableName(table string) string {
-	parts := tablename.SplitRaw(table)
+	parts := tablename.Split(table)
 	quoted := make([]string, len(parts))
 	for i, p := range parts {
-		quoted[i] = quoteRedshiftIdent(unquoteRedshiftIdent(p))
+		quoted[i] = quoteRedshiftIdent(p)
 	}
 	return strings.Join(quoted, ".")
 }
@@ -53,13 +53,13 @@ func splitSchemaTableRaw(table, defaultSchema string) (string, string, error) {
 	if err := tablename.TwoLevel("redshift").CheckName(table); err != nil {
 		return "", "", err
 	}
-	parts := tablename.SplitRaw(table)
+	parts := tablename.Split(table)
 	var schemaName, tableName string
 	switch len(parts) {
 	case 1:
-		schemaName, tableName = defaultSchema, unquoteRedshiftIdent(parts[0])
+		schemaName, tableName = defaultSchema, parts[0]
 	case 2:
-		schemaName, tableName = unquoteRedshiftIdent(parts[0]), unquoteRedshiftIdent(parts[1])
+		schemaName, tableName = parts[0], parts[1]
 	default:
 		return "", "", fmt.Errorf("invalid Redshift table name %q: expected table or schema.table", table)
 	}

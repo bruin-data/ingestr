@@ -313,6 +313,16 @@ func (d *RedshiftDestination) recoverJournalEntry(ctx context.Context, entry evo
 		if _, err := tx.Exec(ctx, renameSQL); err != nil {
 			return fmt.Errorf("failed to recover interrupted Redshift schema evolution table %s to %s.%s: %w", guardRef, entry.targetSchema, entry.targetTable, err)
 		}
+		// A session with different identifier case semantics can fold the
+		// rename target; only clear the journal once the exact original name
+		// holds the guarded relation.
+		restoredInc, restored, err := d.targetIncarnationInTx(ctx, tx, entry.targetSchema, entry.targetTable)
+		if err != nil {
+			return err
+		}
+		if !restored || restoredInc != guardInc {
+			return fmt.Errorf("redshift schema evolution recovery could not restore %s to %s.%s under its exact name (check enable_case_sensitive_identifier)", guardRef, entry.targetSchema, entry.targetTable)
+		}
 		return deleteEntry()
 	})
 }

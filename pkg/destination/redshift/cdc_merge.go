@@ -277,10 +277,12 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 	var valueJoinsLA []string
 	var valueJoinsLatest []string
 	valueAliasByCol := make(map[string]string, len(payloadCols))
+	valueIndexByCol := make(map[string]int, len(payloadCols))
 	if hasUnchanged {
 		for i, col := range payloadCols {
 			alias := fmt.Sprintf("__ingestr_v_%d", i)
 			valueAliasByCol[col] = alias
+			valueIndexByCol[col] = i
 			qCol := destination.QuoteIdentifier(col)
 			memberBytes, _ := json.Marshal(col)
 			member := string(memberBytes)
@@ -320,10 +322,13 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 				continue
 			}
 			if hasUnchanged {
-				qValAlias := destination.QuoteIdentifier(valueAliasByCol[col])
+				idx := valueIndexByCol[col]
 				sets = append(sets, fmt.Sprintf(
-					"%s = CASE WHEN %s.%s IS NOT NULL THEN %s.%s ELSE %s.%s END",
-					qCol, qValAlias, firstPKQuoted, qValAlias, qCol, targetRef, qCol,
+					"%s = CASE WHEN %s.%s THEN %s.%s ELSE %s.%s END",
+					qCol,
+					srcAlias, destination.QuoteIdentifier(fmt.Sprintf("__ingestr_has_%d", idx)),
+					srcAlias, destination.QuoteIdentifier(fmt.Sprintf("__ingestr_val_%d", idx)),
+					targetRef, qCol,
 				))
 			} else {
 				sets = append(sets, fmt.Sprintf("%s = %s.%s", qCol, srcAlias, qCol))
@@ -350,6 +355,30 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 			}
 		}
 		return strings.Join(vals, ", ")
+	}
+
+	// Redshift rejects outer joins in UPDATE ... FROM, so the per-column
+	// value lookups are pre-joined into a CTE the UPDATE inner-joins instead.
+	updateSource := func(base string) (cte, from string) {
+		if !hasUnchanged {
+			return "", base
+		}
+		extras := make([]string, 0, 2*len(payloadCols))
+		for i, col := range payloadCols {
+			qAlias := destination.QuoteIdentifier(valueAliasByCol[col])
+			extras = append(extras,
+				fmt.Sprintf("(%s.%s IS NOT NULL) AS %s", qAlias, firstPKQuoted, destination.QuoteIdentifier(fmt.Sprintf("__ingestr_has_%d", i))),
+				fmt.Sprintf("%s.%s AS %s", qAlias, destination.QuoteIdentifier(col), destination.QuoteIdentifier(fmt.Sprintf("__ingestr_val_%d", i))),
+			)
+		}
+		cte = fmt.Sprintf(
+			`, "__ingestr_upd_src" AS (SELECT %s, %s FROM %s AS la %s)`,
+			prefixCols("la", allColumns),
+			strings.Join(extras, ", "),
+			base,
+			strings.Join(valueJoinsLA, " "),
+		)
+		return cte, `"__ingestr_upd_src"`
 	}
 
 	predicate := strings.TrimSpace(opts.IncrementalPredicate)
@@ -382,12 +411,14 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 		cteBlock := "WITH " + strings.Join(ctes, ", ")
 
 		fromSuffix, updateJoin := predicateJoinFor(joinTargetLA)
+		updCTE, updFrom := updateSource("latest_all")
 		updateSQL := fmt.Sprintf(
-			`%s UPDATE %s SET %s FROM latest_all AS la %s%s WHERE %s AND la.%s = false AND %s`,
+			`%s%s UPDATE %s SET %s FROM %s AS la%s WHERE %s AND la.%s = false AND %s`,
 			cteBlock,
+			updCTE,
 			targetRef,
 			buildActiveUpdateSets("la"),
-			strings.Join(valueJoinsLA, " "),
+			updFrom,
 			fromSuffix,
 			updateJoin,
 			qDeleted,
@@ -438,12 +469,14 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 		qLSN, targetRef, qLSN, targetRef, qDeleted,
 		buildJoinCondition(primaryKeys, "la", "latest"), qLSN, qLSN, qDeleted,
 	)
+	updCTE, updFrom := updateSource("latest_active")
 	upsertActiveSQL := fmt.Sprintf(
-		`%s UPDATE %s SET %s FROM latest_active AS la %s%s WHERE %s AND %s`,
+		`%s%s UPDATE %s SET %s FROM %s AS la%s WHERE %s AND %s`,
 		softCTEBlock,
+		updCTE,
 		targetRef,
 		buildActiveUpdateSets("la"),
-		strings.Join(valueJoinsLA, " "),
+		updFrom,
 		fromSuffix,
 		activeJoin,
 		activeCondition,
@@ -475,4 +508,12 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 	)
 
 	return []string{upsertActiveSQL, updateDeletedSQL, insertUnmatchedSQL}
+}
+
+func prefixCols(alias string, cols []string) string {
+	out := make([]string, len(cols))
+	for i, col := range cols {
+		out[i] = alias + "." + destination.QuoteIdentifier(col)
+	}
+	return strings.Join(out, ", ")
 }

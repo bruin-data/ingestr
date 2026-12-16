@@ -79,6 +79,7 @@ type fakeRedshiftDB struct {
 	queryRowErr      error
 	commitHook       func() error
 	caseSensitiveIDs bool
+	foldRenameNames  bool
 }
 
 func newFakeRedshiftDB() *fakeRedshiftDB {
@@ -476,6 +477,9 @@ func (f *fakeRedshiftDB) execInternal(_ context.Context, sql string, args []any,
 		idx := strings.Index(trimmed, "RENAME TO ")
 		srcRef := extractTableRefAfter(trimmed[:idx], "ALTER TABLE ")
 		newName := unquoteRedshiftIdent(strings.TrimSpace(trimmed[idx+len("RENAME TO "):]))
+		if f.foldRenameNames {
+			newName = strings.ToLower(newName)
+		}
 		srcParts := strings.SplitN(srcRef, ".", 2)
 		if tbl, ok := f.tables[srcRef]; ok && len(srcParts) == 2 {
 			dstKey := srcParts[0] + "." + newName
@@ -1428,7 +1432,9 @@ func TestRedshiftCDCMergeSoftAndHardDeletesAndAtomicMultiTable(t *testing.T) {
 		})
 		require.Len(t, stmts, 3)
 		require.Contains(t, stmts[0], `CHARINDEX('["bio"', COALESCE("_cdc_unchanged_cols", '')) = 0`)
-		require.Contains(t, stmts[0], `CASE WHEN "__ingestr_v_1"."id" IS NOT NULL THEN "__ingestr_v_1"."bio" ELSE "public"."dst"."bio" END`)
+		require.Contains(t, stmts[0], `("__ingestr_v_1"."id" IS NOT NULL) AS "__ingestr_has_1", "__ingestr_v_1"."bio" AS "__ingestr_val_1"`)
+		require.Contains(t, stmts[0], `"bio" = CASE WHEN la."__ingestr_has_1" THEN la."__ingestr_val_1" ELSE "public"."dst"."bio" END`)
+		requireNoOuterJoinInUpdateFrom(t, stmts[0])
 		require.Contains(t, stmts[2], `INSERT INTO "public"."dst" ("id", "name", "bio", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at")`)
 	})
 
@@ -1441,6 +1447,8 @@ func TestRedshiftCDCMergeSoftAndHardDeletesAndAtomicMultiTable(t *testing.T) {
 		require.Len(t, stmts, 3)
 		require.Contains(t, stmts[0], `UPDATE "public"."dst" SET`)
 		require.Contains(t, stmts[0], `AND la."_cdc_deleted" = false`)
+		require.Contains(t, stmts[0], `FROM latest_all AS la LEFT JOIN "__ingestr_v_0"`)
+		requireNoOuterJoinInUpdateFrom(t, stmts[0])
 		require.Contains(t, stmts[1], `DELETE FROM "public"."dst" USING latest_all AS latest`)
 		require.NotContains(t, stmts[1], `DELETE FROM "public"."dst" AS`)
 		require.Contains(t, stmts[1], `"_cdc_lsn" >= "public"."dst"."_cdc_lsn"`)
@@ -1458,7 +1466,7 @@ func TestRedshiftCDCMergeSoftAndHardDeletesAndAtomicMultiTable(t *testing.T) {
 		require.Len(t, stmts, 3)
 		require.Contains(t, stmts[0], `(target."event_date" >= CURRENT_DATE - 7)`)
 		require.Contains(t, stmts[1], `(target."event_date" >= CURRENT_DATE - 7)`)
-		require.Contains(t, stmts[0], `FROM latest_all AS la , "public"."dst" AS target`)
+		require.Contains(t, stmts[0], `FROM latest_all AS la, "public"."dst" AS target`)
 		require.Contains(t, stmts[1], `USING latest_all AS latest, "public"."dst" AS target`)
 		// Insert anti-join must check PKs only so updates moving a row outside the predicate window do not insert duplicates.
 		require.NotContains(t, stmts[2], `event_date >= CURRENT_DATE - 7`)
@@ -2698,6 +2706,16 @@ func TestRedshiftIdentifierResolutionHonorsCaseMode(t *testing.T) {
 	})
 }
 
+func TestRedshiftTableNamesDecodeBracketAndBacktickQuoting(t *testing.T) {
+	for _, name := range []string{"public.[orders]", "public.`orders`", `public."orders"`, "public.orders"} {
+		s, tbl, err := splitSchemaTableRaw(name, "public")
+		require.NoError(t, err, name)
+		require.Equal(t, "public", s, name)
+		require.Equal(t, "orders", tbl, name)
+		require.Equal(t, `"public"."orders"`, quoteRedshiftTableName(name), name)
+	}
+}
+
 func TestRedshiftQuoteTableEscapesDecodedQuotes(t *testing.T) {
 	s, tbl, err := splitSchemaTableRaw(`public."""orders"", ""customers"""`, "public")
 	require.NoError(t, err)
@@ -2836,4 +2854,41 @@ func TestRedshiftCaseModeIsResetOnReconnect(t *testing.T) {
 	_, tbl, err = d.resolveSchemaTable(ctx, sensitive, `public."Orders"`)
 	require.NoError(t, err)
 	require.Equal(t, "Orders", tbl)
+}
+
+// requireNoOuterJoinInUpdateFrom asserts the UPDATE's own FROM clause has no
+// outer join: Redshift rejects outer joins in UPDATE ... FROM.
+func requireNoOuterJoinInUpdateFrom(t *testing.T, stmt string) {
+	t.Helper()
+	idx := strings.LastIndex(stmt, ") UPDATE ")
+	require.NotEqual(t, -1, idx)
+	update := stmt[idx:]
+	fromIdx := strings.Index(update, " FROM ")
+	whereIdx := strings.Index(update, " WHERE ")
+	require.True(t, fromIdx != -1 && whereIdx > fromIdx)
+	require.NotContains(t, update[fromIdx:whereIdx], "LEFT JOIN")
+}
+
+func TestRedshiftEvolutionRecoveryKeepsJournalWhenRenameFoldsCase(t *testing.T) {
+	ctx := t.Context()
+	d, db := newConnectedFakeRedshift()
+	db.addTable("_bruin_staging", "cdc_evolution_journal", []schema.Column{{Name: "target_schema", DataType: schema.TypeString}}, nil)
+	guardOID := db.addTable("public", "__ingestr_evolve_case01", []schema.Column{{Name: "id", DataType: schema.TypeInt64}}, nil)
+	db.evolutionJournal = []fakeEvolutionJournalRow{{
+		targetSchema:        "public",
+		targetTable:         "Orders",
+		guardTable:          "__ingestr_evolve_case01",
+		expectedIncarnation: fmt.Sprintf("42:%d", guardOID),
+		ownerToken:          "dead",
+		expiresAt:           db.now.Add(-time.Second),
+		createdAt:           db.now,
+	}}
+	db.foldRenameNames = true
+
+	err := d.recoverInterruptedSchemaEvolutions(ctx, db)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "exact name")
+	require.Len(t, db.evolutionJournal, 1, "the recovery mapping must survive a rename that landed under a folded name")
+	_, guardStill := db.tables["public.__ingestr_evolve_case01"]
+	require.True(t, guardStill, "the failed recovery transaction must roll back the rename")
 }
