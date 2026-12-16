@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"slices"
 	"strings"
 	"sync"
@@ -341,10 +342,10 @@ func arrowJSONValue(arr arrow.Array, idx int) any {
 	switch a := arr.(type) {
 	case *array.Decimal128:
 		dt := a.DataType().(*arrow.Decimal128Type)
-		return json.Number(a.Value(idx).ToString(dt.Scale))
+		return json.Number(decimalText(a.Value(idx).BigInt(), dt.Scale))
 	case *array.Decimal256:
 		dt := a.DataType().(*arrow.Decimal256Type)
-		return json.Number(a.Value(idx).ToString(dt.Scale))
+		return json.Number(decimalText(a.Value(idx).BigInt(), dt.Scale))
 	case array.ExtensionArray:
 		if ext, ok := a.DataType().(arrow.ExtensionType); ok && ext.ExtensionName() == schema.JSONExtensionName {
 			if raw, ok := arrowutil.Value(a.Storage(), idx).(string); ok && json.Valid([]byte(raw)) {
@@ -581,4 +582,25 @@ func redshiftSuperColumns(ctx context.Context, queryer redshiftQueryer, schemaNa
 		return nil, fmt.Errorf("failed to iterate SUPER columns of %s.%s: %w", schemaName, tableName, err)
 	}
 	return cols, nil
+}
+
+// decimalText formats unscaled*10^-scale exactly for any scale; Arrow's
+// ToString panics for scales outside [-38, 38].
+func decimalText(unscaled *big.Int, scale int32) string {
+	digits := new(big.Int).Abs(unscaled).String()
+	sign := ""
+	if unscaled.Sign() < 0 {
+		sign = "-"
+	}
+	if scale <= 0 {
+		if unscaled.Sign() == 0 {
+			return "0"
+		}
+		return sign + digits + strings.Repeat("0", int(-scale))
+	}
+	if len(digits) <= int(scale) {
+		digits = strings.Repeat("0", int(scale)-len(digits)+1) + digits
+	}
+	point := len(digits) - int(scale)
+	return sign + digits[:point] + "." + digits[point:]
 }

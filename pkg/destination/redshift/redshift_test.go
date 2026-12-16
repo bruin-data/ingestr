@@ -1,6 +1,7 @@
 package redshift
 
 import (
+	"math/big"
 	"strings"
 	"testing"
 
@@ -252,4 +253,23 @@ func TestRowsPerInsertRespectsRedshiftParameterLimit(t *testing.T) {
 		require.GreaterOrEqual(t, rowsPerInsertFor(cols), 1)
 	}
 	require.Equal(t, 819, rowsPerInsertFor(40))
+}
+
+func TestDecimalTextHandlesAnyScale(t *testing.T) {
+	require.Equal(t, "12.34", decimalText(big.NewInt(1234), 2))
+	require.Equal(t, "-0.05", decimalText(big.NewInt(-5), 2))
+	require.Equal(t, "0."+strings.Repeat("0", 39)+"1", decimalText(big.NewInt(1), 40))
+	require.Equal(t, "1200", decimalText(big.NewInt(12), -2))
+	require.Equal(t, "0", decimalText(big.NewInt(0), -2))
+	require.Equal(t, "7", decimalText(big.NewInt(7), 0))
+
+	mem := memory.NewGoAllocator()
+	lb := array.NewListBuilder(mem, &arrow.Decimal128Type{Precision: 2, Scale: 40})
+	defer lb.Release()
+	lb.Append(true)
+	lb.ValueBuilder().(*array.Decimal128Builder).Append(decimal128.FromI64(1))
+	arr := lb.NewArray()
+	defer arr.Release()
+	require.NotPanics(t, func() { _ = redshiftArgValue(arr, 0) })
+	require.Equal(t, "[0."+strings.Repeat("0", 39)+"1]", redshiftArgValue(arr, 0))
 }
