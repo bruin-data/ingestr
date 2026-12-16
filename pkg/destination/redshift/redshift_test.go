@@ -219,8 +219,8 @@ func TestBuildInsertBindsExactDecimalsAndStructuredValues(t *testing.T) {
 		names: []string{"amount", "tags", "doc"},
 		rows:  1,
 	}
-	superCols := map[string]struct{}{"tags": {}, "doc": {}}
-	sql, args := buildInsertSQL(`"public"."t"`, rec.names, rec, 0, 1, superCols)
+	isSuper := func(c string) bool { return c == "tags" || c == "doc" }
+	sql, args := buildInsertSQL(`"public"."t"`, rec.names, rec, 0, 1, isSuper)
 	require.Equal(t, `INSERT INTO "public"."t" ("amount", "tags", "doc") VALUES ($1, JSON_PARSE($2), JSON_PARSE($3))`, sql)
 
 	num, ok := args[0].(pgtype.Numeric)

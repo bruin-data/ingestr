@@ -13,6 +13,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/destination"
@@ -2943,4 +2944,63 @@ func TestRedshiftLeaseAndJournalSQLAvoidLeaderNodeOnlyFunctions(t *testing.T) {
 	for _, fn := range []string{"CURRENT_TIMESTAMP", "NOW()", "CURRENT_TIME"} {
 		require.NotContains(t, joined, fn)
 	}
+}
+
+func TestRedshiftWriteParsesJSONIntoFoldedSuperColumns(t *testing.T) {
+	ctx := t.Context()
+	d, db := newConnectedFakeRedshift()
+	db.addTable("public", "events", []schema.Column{{Name: "payload", DataType: schema.TypeJSON}}, nil)
+	db.queryHook = func(sql string, _ []any) (redshiftRows, bool, error) {
+		if strings.Contains(sql, "t.typname = 'super'") {
+			return &fakeRows{data: [][]any{{"payload"}}}, true, nil
+		}
+		return nil, false, nil
+	}
+
+	mem := memory.NewGoAllocator()
+	jb := array.NewExtensionBuilder(mem, schema.JSONArrowType)
+	jb.StorageBuilder().(*array.StringBuilder).Append(`{"amount":42}`)
+	jsonArr := jb.NewArray()
+	jb.Release()
+	recSchema := arrow.NewSchema([]arrow.Field{{Name: "Payload", Type: schema.JSONArrowType, Nullable: true}}, nil)
+	rec := array.NewRecordBatch(recSchema, []arrow.Array{jsonArr}, 1)
+	jsonArr.Release()
+
+	ch := make(chan source.RecordBatchResult, 1)
+	ch <- source.RecordBatchResult{Batch: rec}
+	close(ch)
+
+	require.NoError(t, d.Write(ctx, ch, destination.WriteOptions{Table: "public.events"}))
+	require.Contains(t, strings.Join(db.execLog, "\n"), `INSERT INTO "public"."events" ("Payload") VALUES (JSON_PARSE($1))`)
+}
+
+func TestRedshiftNestedValuesKeepJSONTypes(t *testing.T) {
+	mem := memory.NewGoAllocator()
+
+	decType := &arrow.Decimal128Type{Precision: 5, Scale: 2}
+	lb := array.NewListBuilder(mem, decType)
+	defer lb.Release()
+	vb := lb.ValueBuilder().(*array.Decimal128Builder)
+	lb.Append(true)
+	vb.Append(decimal128.FromI64(1234))
+	vb.Append(decimal128.FromI64(5678))
+	decList := lb.NewArray()
+	defer decList.Release()
+	require.Equal(t, `[12.34,56.78]`, redshiftArgValue(decList, 0))
+
+	jlb := array.NewListBuilder(mem, schema.JSONArrowType)
+	defer jlb.Release()
+	jvb := jlb.ValueBuilder().(*array.ExtensionBuilder)
+	jlb.Append(true)
+	jvb.StorageBuilder().(*array.StringBuilder).Append(`{"a":1}`)
+	jsonList := jlb.NewArray()
+	defer jsonList.Release()
+	require.Equal(t, `[{"a":1}]`, redshiftArgValue(jsonList, 0))
+}
+
+func TestRedshiftPoolPinsSessionTimeZoneToUTC(t *testing.T) {
+	cfg, err := redshiftPoolConfig("redshift://u:p@example.com:5439/dev")
+	require.NoError(t, err)
+	require.NotNil(t, cfg.AfterConnect)
+	require.Equal(t, "SET timezone TO 'UTC'", redshiftSessionSetupSQL)
 }

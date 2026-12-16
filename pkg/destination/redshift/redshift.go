@@ -85,7 +85,7 @@ func (d *RedshiftDestination) Write(ctx context.Context, records <-chan source.R
 	var (
 		db        redshiftDB
 		targetRef string
-		superCols map[string]struct{}
+		isSuper   func(string) bool
 	)
 	resolveTarget := func() error {
 		if db != nil {
@@ -106,9 +106,19 @@ func (d *RedshiftDestination) Write(ctx context.Context, records <-chan source.R
 		if err != nil {
 			return err
 		}
+		caseSensitive, err := d.identifiersCaseSensitive(ctx)
+		if err != nil {
+			return err
+		}
 		db = conn
 		targetRef = quoteTable(schemaName, tableName)
-		superCols = cols
+		isSuper = func(col string) bool {
+			if !caseSensitive {
+				col = foldRedshiftIdent(col)
+			}
+			_, ok := cols[col]
+			return ok
+		}
 		if err := d.verifyCDCIncarnation(ctx, db, schemaName, tableName, opts.Table, opts.CDCExpectedIncarnation); err != nil {
 			return err
 		}
@@ -164,7 +174,7 @@ func (d *RedshiftDestination) Write(ctx context.Context, records <-chan source.R
 		writeChunks := func(execFn func(sql string, args ...any) error) error {
 			for offset := 0; offset < numRows; offset += rowsPerInsert {
 				end := min(offset+rowsPerInsert, numRows)
-				sql, args := buildInsertSQL(targetRef, columns, record, offset, end, superCols)
+				sql, args := buildInsertSQL(targetRef, columns, record, offset, end, isSuper)
 				if err := execFn(sql, args...); err != nil {
 					return fmt.Errorf("failed to insert batch: %w", err)
 				}
@@ -237,7 +247,7 @@ func buildInsertSQL(targetRef string, columns []string, record interface {
 	NumRows() int64
 	NumCols() int64
 	Column(int) arrow.Array
-}, startRow, endRow int, superCols map[string]struct{},
+}, startRow, endRow int, isSuper func(string) bool,
 ) (string, []interface{}) {
 	var b strings.Builder
 
@@ -255,7 +265,7 @@ func buildInsertSQL(targetRef string, columns []string, record interface {
 	numCols := len(columns)
 	parseJSON := make([]bool, numCols)
 	for c := 0; c < numCols; c++ {
-		if _, ok := superCols[columns[c]]; ok && isStructuredArrowType(record.Column(c).DataType()) {
+		if isSuper != nil && isSuper(columns[c]) && isStructuredArrowType(record.Column(c).DataType()) {
 			parseJSON[c] = true
 		}
 	}
@@ -312,13 +322,53 @@ func redshiftArgValue(arr arrow.Array, idx int) any {
 	}
 	switch arr.DataType().(type) {
 	case arrow.ListLikeType, *arrow.StructType:
-		encoded, err := json.Marshal(arr.GetOneForMarshal(idx))
+		encoded, err := json.Marshal(arrowJSONValue(arr, idx))
 		if err != nil {
 			return arr.ValueStr(idx)
 		}
 		return string(encoded)
 	}
 	return arrowutil.Value(arr, idx)
+}
+
+// arrowJSONValue renders one Arrow element as a JSON-marshalable value,
+// keeping decimals numeric and embedding JSON-extension elements as parsed
+// JSON rather than quoted strings.
+func arrowJSONValue(arr arrow.Array, idx int) any {
+	if arr.IsNull(idx) {
+		return nil
+	}
+	switch a := arr.(type) {
+	case *array.Decimal128:
+		dt := a.DataType().(*arrow.Decimal128Type)
+		return json.Number(a.Value(idx).ToString(dt.Scale))
+	case *array.Decimal256:
+		dt := a.DataType().(*arrow.Decimal256Type)
+		return json.Number(a.Value(idx).ToString(dt.Scale))
+	case array.ExtensionArray:
+		if ext, ok := a.DataType().(arrow.ExtensionType); ok && ext.ExtensionName() == schema.JSONExtensionName {
+			if raw, ok := arrowutil.Value(a.Storage(), idx).(string); ok && json.Valid([]byte(raw)) {
+				return json.RawMessage(raw)
+			}
+		}
+		return arrowJSONValue(a.Storage(), idx)
+	case array.ListLike:
+		start, end := a.ValueOffsets(idx)
+		child := a.ListValues()
+		out := make([]any, 0, end-start)
+		for i := start; i < end; i++ {
+			out = append(out, arrowJSONValue(child, int(i)))
+		}
+		return out
+	case *array.Struct:
+		st := a.DataType().(*arrow.StructType)
+		out := make(map[string]any, a.NumField())
+		for f := 0; f < a.NumField(); f++ {
+			out[st.Field(f).Name] = arrowJSONValue(a.Field(f), idx)
+		}
+		return out
+	}
+	return arr.GetOneForMarshal(idx)
 }
 
 func (d *RedshiftDestination) GetScheme() string { return "redshift" }

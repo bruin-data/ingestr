@@ -126,17 +126,10 @@ func (d *RedshiftDestination) Connect(ctx context.Context, uri string) error {
 		}
 		db = opened
 	} else {
-		normalizedURI := intredshift.NormalizeURI(uri)
-		poolConfig, err := pgxpool.ParseConfig(normalizedURI)
+		poolConfig, err := redshiftPoolConfig(uri)
 		if err != nil {
-			return fmt.Errorf("failed to parse Redshift URI: %w", err)
+			return err
 		}
-		if poolConfig.MaxConns == 0 || poolConfig.MaxConns < 16 {
-			poolConfig.MaxConns = 16
-		}
-		poolConfig.MinConns = 1
-		poolConfig.MaxConnLifetime = 30 * time.Minute
-		poolConfig.MaxConnIdleTime = 5 * time.Minute
 
 		pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 		if err != nil {
@@ -158,6 +151,31 @@ func (d *RedshiftDestination) Connect(ctx context.Context, uri string) error {
 		return err
 	}
 	return nil
+}
+
+// redshiftSessionSetupSQL pins every session to UTC: GETDATE() follows the
+// session time zone, and lease/journal expiry compares timestamps written by
+// different sessions, so a non-UTC session could see a live lease as expired.
+const redshiftSessionSetupSQL = "SET timezone TO 'UTC'"
+
+func redshiftPoolConfig(uri string) (*pgxpool.Config, error) {
+	poolConfig, err := pgxpool.ParseConfig(intredshift.NormalizeURI(uri))
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse Redshift URI: %w", err)
+	}
+	if poolConfig.MaxConns == 0 || poolConfig.MaxConns < 16 {
+		poolConfig.MaxConns = 16
+	}
+	poolConfig.MinConns = 1
+	poolConfig.MaxConnLifetime = 30 * time.Minute
+	poolConfig.MaxConnIdleTime = 5 * time.Minute
+	poolConfig.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		if _, err := conn.Exec(ctx, redshiftSessionSetupSQL); err != nil {
+			return fmt.Errorf("failed to pin Redshift session time zone to UTC: %w", err)
+		}
+		return nil
+	}
+	return poolConfig, nil
 }
 
 func (d *RedshiftDestination) Close(_ context.Context) error {
