@@ -328,7 +328,7 @@ func (d *ClickHouseDestination) SwapTable(ctx context.Context, opts destination.
 // EXCHANGE TABLES and verifies the displaced table is the expected
 // incarnation, exchanging back untouched otherwise. Without one it uses
 // RENAME TABLE, which fails atomically if any table took the target name.
-func (d *ClickHouseDestination) swapTableFenced(ctx context.Context, opts destination.SwapOptions) (retErr error) {
+func (d *ClickHouseDestination) swapTableFenced(ctx context.Context, opts destination.SwapOptions) error {
 	stagingDB, stagingName := d.parseTableName(opts.StagingTable)
 	targetDB, targetName := d.parseTableName(opts.TargetTable)
 	stagingRef := fmt.Sprintf("%s.%s", quoteIdentifier(stagingDB), quoteIdentifier(stagingName))
@@ -395,8 +395,11 @@ func (d *ClickHouseDestination) swapTableFenced(ctx context.Context, opts destin
 		config.LogFailedQuery(exchangeSQL, err)
 		exchangeErr := fmt.Errorf("fenced ClickHouse CDC swap of %s requires EXCHANGE TABLES (Atomic, Replicated, or Shared database): %w", opts.TargetTable, err)
 		// A lost response can hide an exchange that took effect; the staging
-		// name then holds the displaced table, which the caller drops.
-		if stagingMeta.uuid == "" || stagingMeta.uuid == clickHouseZeroUUID {
+		// name then holds the displaced table, which the caller drops. On a
+		// cluster the error may instead be a partial ON CLUSTER failure that
+		// this node cannot see, and a cluster-wide revert would swap the
+		// untouched replicas, so it is only resolved without one.
+		if d.cluster != "" || stagingMeta.uuid == "" || stagingMeta.uuid == clickHouseZeroUUID {
 			return exchangeErr
 		}
 		live, liveExists, liveErr := d.readTableMeta(verifyCtx, targetDB, targetName)
@@ -405,15 +408,6 @@ func (d *ClickHouseDestination) swapTableFenced(ctx context.Context, opts destin
 		}
 		if !liveExists || live.physicalID() != stagingMeta.physicalID() {
 			return exchangeErr
-		}
-		// On a cluster the error may be a partial ON CLUSTER failure that this
-		// node cannot see, so only verify and revert; never report success.
-		if d.cluster != "" {
-			defer func() {
-				if retErr == nil {
-					retErr = exchangeErr
-				}
-			}()
 		}
 	}
 	displaced, displacedExists, verifyErr := d.readTableMeta(verifyCtx, stagingDB, stagingName)

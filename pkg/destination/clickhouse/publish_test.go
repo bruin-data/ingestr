@@ -789,3 +789,75 @@ func TestBuildInsertSQLKeepsBatchColumnsMatchableByTheDriver(t *testing.T) {
 	require.Equal(t, "`plain`", quoteBatchColumn("plain"))
 	require.Equal(t, "INSERT INTO `db`.`t\\\\x` (`id`, `odd\\col`)", buildInsertSQL("db", `t\x`, []string{"id", `odd\col`}))
 }
+
+func TestFailedExchangeOnAClusterIsNeitherRevertedNorDropped(t *testing.T) {
+	t.Parallel()
+
+	t.Run("shadow publication", func(t *testing.T) {
+		t.Parallel()
+		cat, merges := twoTableCatalog()
+		var fired atomic.Bool
+		cat.beforeExec = func(norm string, c *mockCatalogConn) error {
+			if strings.HasPrefix(norm, "EXCHANGE TABLES ") && strings.Contains(norm, "`warehouse`.`users`") && fired.CompareAndSwap(false, true) {
+				c.mu.Lock()
+				exchangeInPlace(c, norm)
+				c.mu.Unlock()
+				return errors.New("simulated partial ON CLUSTER failure")
+			}
+			return nil
+		}
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 1}, database: "warehouse", cluster: "c1"}
+		err := dest.MergeCDCTablesAtomically(t.Context(), merges)
+		require.ErrorContains(t, err, "kept on every replica for manual recovery")
+		exchanges := 0
+		for _, q := range cat.execs {
+			if strings.HasPrefix(q, "EXCHANGE TABLES ") {
+				exchanges++
+			}
+		}
+		require.Zero(t, exchanges, "a cluster-wide revert would swap replicas the failed exchange never touched")
+		var kept bool
+		for _, tbl := range shadowTables(cat) {
+			if tbl.tag == "users-orig" {
+				kept = true
+			}
+		}
+		require.True(t, kept, "the table at the shadow name must not be dropped")
+	})
+
+	t.Run("fenced swap", func(t *testing.T) {
+		t.Parallel()
+		targetUUID := "aaaa1111-1111-1111-1111-111111111111"
+		stagingUUID := "bbbb2222-2222-2222-2222-222222222222"
+		cat := newMockCatalogConn()
+		cat.putTable("warehouse", "users", &simTable{uuid: targetUUID, modTime: "2026-01-01 00:00:00", tag: "users-orig"})
+		cat.putTable("_bruin_staging", "users_stage", &simTable{uuid: stagingUUID, modTime: "2026-01-01 00:00:00", tag: "stage-new"})
+		var fired atomic.Bool
+		cat.beforeExec = func(norm string, c *mockCatalogConn) error {
+			if strings.HasPrefix(norm, "EXCHANGE TABLES ") && fired.CompareAndSwap(false, true) {
+				c.mu.Lock()
+				c.tables["warehouse.users"] = &simTable{uuid: "cccc3333-3333-3333-3333-333333333333", modTime: "2026-01-01 00:02:00", tag: "racing-table"}
+				exchangeInPlace(c, norm)
+				c.mu.Unlock()
+				return errors.New("simulated partial ON CLUSTER failure")
+			}
+			return nil
+		}
+		dest := &ClickHouseDestination{conn: cat, database: "warehouse", cluster: "c1"}
+		err := dest.SwapTable(t.Context(), destination.SwapOptions{
+			TargetTable:                   "warehouse.users",
+			StagingTable:                  "_bruin_staging.users_stage",
+			CDCExpectedIncarnation:        destination.CDCTargetKey("warehouse", "users", targetUUID),
+			CDCExpectedStagingIncarnation: destination.CDCTargetKey("_bruin_staging", "users_stage", stagingUUID),
+			CDCExpectedResultIncarnation:  destination.CDCTargetKey("warehouse", "users", stagingUUID),
+		})
+		require.ErrorContains(t, err, "simulated partial ON CLUSTER failure")
+		exchanges := 0
+		for _, q := range cat.execs {
+			if strings.HasPrefix(q, "EXCHANGE TABLES ") {
+				exchanges++
+			}
+		}
+		require.Zero(t, exchanges, "no cluster-wide revert after an exchange error")
+	})
+}

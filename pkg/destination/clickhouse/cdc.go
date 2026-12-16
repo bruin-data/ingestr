@@ -522,6 +522,12 @@ func (d *ClickHouseDestination) publishCDCShadowPlans(ctx context.Context, plans
 // the shadow name is dropped later only if it still holds this run's shadow;
 // anything else there may be a table another writer put at the target.
 func (d *ClickHouseDestination) resolveFailedExchange(ctx context.Context, p *cdcShadowPlan, published []*cdcShadowPlan, publishErr error) ([]*cdcShadowPlan, error) {
+	if d.cluster != "" {
+		// A partial ON CLUSTER failure leaves replicas in different states
+		// that this node cannot see; neither revert nor drop anything here.
+		p.keepShadow = true
+		return published, errors.Join(publishErr, fmt.Errorf("the exchange may have applied on only some replicas of cluster %q; %s is kept on every replica for manual recovery", d.cluster, p.shadowTable()))
+	}
 	live, liveExists, err := d.readTableMeta(ctx, p.targetDB, p.targetName)
 	if err != nil {
 		p.keepShadow = true
