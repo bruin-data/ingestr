@@ -275,6 +275,23 @@ func (d *ClickHouseDestination) tableDataVersion(ctx context.Context, db, name s
 	return version, nil
 }
 
+// requireSingleShardCluster refuses shadow publication on a sharded cluster:
+// the shadow is cloned from the partitions this node sees, but its ON CLUSTER
+// EXCHANGE would replace the target on every shard.
+func (d *ClickHouseDestination) requireSingleShardCluster(ctx context.Context) error {
+	if d.cluster == "" {
+		return nil
+	}
+	var shards uint64
+	if err := d.conn.QueryRow(ctx, "SELECT uniqExact(shard_num) FROM system.clusters WHERE cluster = ?", d.cluster).Scan(&shards); err != nil {
+		return fmt.Errorf("read shard count of ClickHouse cluster %q: %w", d.cluster, err)
+	}
+	if shards > 1 {
+		return fmt.Errorf("managed ClickHouse CDC merges are not supported on cluster %q: it has %d shards, and a shadow built from one node's parts would replace the target on every shard", d.cluster, shards)
+	}
+	return nil
+}
+
 func (d *ClickHouseDestination) prepareCDCShadowPlan(ctx context.Context, table, expectedIncarnation string, copyData bool) (*cdcShadowPlan, error) {
 	if err := source.ConnectorLeaseLoss(ctx); err != nil {
 		return nil, err
@@ -295,6 +312,9 @@ func (d *ClickHouseDestination) prepareCDCShadowPlan(ctx context.Context, table,
 		if actual != expectedIncarnation {
 			return nil, fmt.Errorf("ClickHouse CDC target %q physical incarnation changed", table)
 		}
+	}
+	if err := d.requireSingleShardCluster(ctx); err != nil {
+		return nil, err
 	}
 	if err := d.ensureDatabaseExists(ctx, clickHouseShadowStagingDB); err != nil {
 		return nil, fmt.Errorf("ensure ClickHouse CDC shadow staging database: %w", err)
@@ -554,6 +574,10 @@ func (d *ClickHouseDestination) rollbackPublishedShadows(ctx context.Context, pu
 		}
 		if liveVersion != p.shadowVersion {
 			errs = append(errs, fmt.Errorf("published ClickHouse CDC target %s was written outside this run after it was published; it is left published so that write is kept, and the next run replays the batch", p.table))
+			if displaced, ok, err := d.readTableMeta(rollbackCtx, p.shadowDB, p.shadowName); err != nil || (ok && displaced.physicalID() != p.expectedMeta.physicalID()) {
+				p.keepShadow = true
+				errs = append(errs, errors.Join(fmt.Errorf("the table it displaced is not the one this run replaced and is kept at %s", p.shadowTable()), err))
+			}
 			continue
 		}
 		displaced, displacedExists, displacedErr := d.readTableMeta(rollbackCtx, p.shadowDB, p.shadowName)

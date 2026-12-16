@@ -649,3 +649,121 @@ func TestQuoteIdentifierEscapesBackslashes(t *testing.T) {
 	require.Equal(t, "`a\\\\```", quoteIdentifier("a\\`"))
 	require.Equal(t, quoteIdentifier(`x\y`), (&Dialect{}).QuoteIdentifier(`x\y`))
 }
+
+func TestFencedSwapResolvesALostExchangeResponse(t *testing.T) {
+	t.Parallel()
+
+	targetUUID := "aaaa1111-1111-1111-1111-111111111111"
+	stagingUUID := "bbbb2222-2222-2222-2222-222222222222"
+	opts := destination.SwapOptions{
+		TargetTable:                   "warehouse.users",
+		StagingTable:                  "_bruin_staging.users_stage",
+		CDCExpectedIncarnation:        destination.CDCTargetKey("warehouse", "users", targetUUID),
+		CDCExpectedStagingIncarnation: destination.CDCTargetKey("_bruin_staging", "users_stage", stagingUUID),
+		CDCExpectedResultIncarnation:  destination.CDCTargetKey("warehouse", "users", stagingUUID),
+	}
+	newCatalog := func(race bool) *mockCatalogConn {
+		cat := newMockCatalogConn()
+		cat.putTable("warehouse", "users", &simTable{uuid: targetUUID, modTime: "2026-01-01 00:00:00", tag: "users-orig"})
+		cat.putTable("_bruin_staging", "users_stage", &simTable{uuid: stagingUUID, modTime: "2026-01-01 00:00:00", tag: "stage-new"})
+		var fired atomic.Bool
+		cat.beforeExec = func(norm string, c *mockCatalogConn) error {
+			if strings.HasPrefix(norm, "EXCHANGE TABLES ") && fired.CompareAndSwap(false, true) {
+				c.mu.Lock()
+				if race {
+					c.tables["warehouse.users"] = &simTable{uuid: "cccc3333-3333-3333-3333-333333333333", modTime: "2026-01-01 00:02:00", tag: "racing-table"}
+				}
+				exchangeInPlace(c, norm)
+				c.mu.Unlock()
+				return errors.New("simulated lost response")
+			}
+			return nil
+		}
+		return cat
+	}
+
+	t.Run("an exchange that took effect over a racing replacement is reverted", func(t *testing.T) {
+		t.Parallel()
+		cat := newCatalog(true)
+		dest := &ClickHouseDestination{conn: cat, database: "warehouse"}
+		require.ErrorContains(t, dest.SwapTable(t.Context(), opts), "physical incarnation changed")
+		live, ok := cat.getTable("warehouse", "users")
+		require.True(t, ok)
+		require.Equal(t, "racing-table", live.tag, "the racing table must be back at the target, not left at the staging name to be dropped")
+		stage, ok := cat.getTable("_bruin_staging", "users_stage")
+		require.True(t, ok)
+		require.Equal(t, "stage-new", stage.tag)
+	})
+
+	t.Run("an exchange that took effect and verifies is a success", func(t *testing.T) {
+		t.Parallel()
+		cat := newCatalog(false)
+		dest := &ClickHouseDestination{conn: cat, database: "warehouse"}
+		require.NoError(t, dest.SwapTable(t.Context(), opts))
+		live, ok := cat.getTable("warehouse", "users")
+		require.True(t, ok)
+		require.Equal(t, "stage-new", live.tag)
+	})
+}
+
+func TestShadowRollbackKeepsAForeignDisplacedTableWhenThePublishedTableWasWritten(t *testing.T) {
+	t.Parallel()
+	cat, merges := twoTableCatalog()
+	var fired atomic.Bool
+	cat.beforeExec = func(norm string, c *mockCatalogConn) error {
+		if strings.HasPrefix(norm, "EXCHANGE TABLES ") && strings.Contains(norm, "`warehouse`.`users`") && fired.CompareAndSwap(false, true) {
+			c.mu.Lock()
+			c.tables["warehouse.users"] = &simTable{uuid: "cccc3333-3333-3333-3333-333333333333", modTime: "2026-01-01 00:02:00", tag: "racing-table"}
+			exchangeInPlace(c, norm)
+			c.tables["warehouse.users"].version++
+			c.mu.Unlock()
+			return errors.New("simulated lost response")
+		}
+		return nil
+	}
+	dest := &ClickHouseDestination{conn: cat, database: "warehouse"}
+	err := dest.MergeCDCTablesAtomically(t.Context(), merges)
+	require.ErrorContains(t, err, "left published so that write is kept")
+	require.ErrorContains(t, err, "is not the one this run replaced and is kept")
+	var kept bool
+	for _, tbl := range shadowTables(cat) {
+		if tbl.tag == "racing-table" {
+			kept = true
+		}
+	}
+	require.True(t, kept, "the displaced concurrent replacement must not be dropped")
+}
+
+type shardCountConn struct {
+	*mockCatalogConn
+	shards uint64
+}
+
+func (c *shardCountConn) QueryRow(ctx context.Context, query string, args ...any) driver.Row {
+	if strings.Contains(query, "FROM system.clusters") {
+		return &mockRow{vals: []any{c.shards}}
+	}
+	return c.mockCatalogConn.QueryRow(ctx, query, args...)
+}
+
+func TestShadowPublicationRefusesShardedClusters(t *testing.T) {
+	t.Parallel()
+
+	t.Run("multi-shard cluster", func(t *testing.T) {
+		t.Parallel()
+		cat, merges := twoTableCatalog()
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 2}, database: "warehouse", cluster: "c1"}
+		require.ErrorContains(t, dest.MergeCDCTablesAtomically(t.Context(), merges), `not supported on cluster "c1": it has 2 shards`)
+		for _, q := range cat.execs {
+			require.False(t, strings.HasPrefix(q, "CREATE TABLE ") || strings.HasPrefix(q, "EXCHANGE TABLES "), "nothing may be built or published: %s", q)
+		}
+		requireOriginal(t, cat, "users", "11111111-1111-1111-1111-111111111111", "users-orig")
+	})
+
+	t.Run("single-shard cluster", func(t *testing.T) {
+		t.Parallel()
+		cat, merges := twoTableCatalog()
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 1}, database: "warehouse", cluster: "c1"}
+		require.NoError(t, dest.MergeCDCTablesAtomically(t.Context(), merges))
+	})
+}

@@ -393,7 +393,19 @@ func (d *ClickHouseDestination) swapTableFenced(ctx context.Context, opts destin
 	exchangeSQL := fmt.Sprintf("EXCHANGE TABLES %s AND %s%s", stagingRef, targetRef, onClusterClause(d.cluster))
 	if err := d.conn.Exec(ctx, exchangeSQL); err != nil {
 		config.LogFailedQuery(exchangeSQL, err)
-		return fmt.Errorf("fenced ClickHouse CDC swap of %s requires EXCHANGE TABLES (Atomic, Replicated, or Shared database): %w", opts.TargetTable, err)
+		exchangeErr := fmt.Errorf("fenced ClickHouse CDC swap of %s requires EXCHANGE TABLES (Atomic, Replicated, or Shared database): %w", opts.TargetTable, err)
+		// A lost response can hide an exchange that took effect; the staging
+		// name then holds the displaced table, which the caller drops.
+		if stagingMeta.uuid == "" || stagingMeta.uuid == clickHouseZeroUUID {
+			return exchangeErr
+		}
+		live, liveExists, liveErr := d.readTableMeta(verifyCtx, targetDB, targetName)
+		if liveErr != nil {
+			return errors.Join(exchangeErr, liveErr)
+		}
+		if !liveExists || live.physicalID() != stagingMeta.physicalID() {
+			return exchangeErr
+		}
 	}
 	displaced, displacedExists, verifyErr := d.readTableMeta(verifyCtx, stagingDB, stagingName)
 	if verifyErr == nil && (!displacedExists ||
