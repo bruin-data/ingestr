@@ -10,10 +10,13 @@ import (
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/bruin-data/ingestr/internal/arrowutil"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/destination/postgres"
+	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type RedshiftDestination struct {
@@ -82,6 +85,7 @@ func (d *RedshiftDestination) Write(ctx context.Context, records <-chan source.R
 	var (
 		db        redshiftDB
 		targetRef string
+		superCols map[string]struct{}
 	)
 	resolveTarget := func() error {
 		if db != nil {
@@ -98,8 +102,13 @@ func (d *RedshiftDestination) Write(ctx context.Context, records <-chan source.R
 		if err != nil {
 			return err
 		}
+		cols, err := redshiftSuperColumns(ctx, conn, schemaName, tableName)
+		if err != nil {
+			return err
+		}
 		db = conn
 		targetRef = quoteTable(schemaName, tableName)
+		superCols = cols
 		if err := d.verifyCDCIncarnation(ctx, db, schemaName, tableName, opts.Table, opts.CDCExpectedIncarnation); err != nil {
 			return err
 		}
@@ -150,19 +159,12 @@ func (d *RedshiftDestination) Write(ctx context.Context, records <-chan source.R
 			columns[i] = record.ColumnName(i)
 		}
 
-		const maxParams = 65535
-		rowsPerInsert := maxParams / max(1, numCols)
-		if rowsPerInsert > 1000 {
-			rowsPerInsert = 1000
-		}
-		if rowsPerInsert < 1 {
-			rowsPerInsert = 1
-		}
+		rowsPerInsert := rowsPerInsertFor(numCols)
 
 		writeChunks := func(execFn func(sql string, args ...any) error) error {
 			for offset := 0; offset < numRows; offset += rowsPerInsert {
 				end := min(offset+rowsPerInsert, numRows)
-				sql, args := buildInsertSQL(targetRef, columns, record, offset, end)
+				sql, args := buildInsertSQL(targetRef, columns, record, offset, end, superCols)
 				if err := execFn(sql, args...); err != nil {
 					return fmt.Errorf("failed to insert batch: %w", err)
 				}
@@ -221,14 +223,21 @@ func buildInsert(table string, columns []string, record interface {
 	Column(int) arrow.Array
 }, startRow, endRow int,
 ) (string, []interface{}) {
-	return buildInsertSQL(quoteRedshiftTableName(table), columns, record, startRow, endRow)
+	return buildInsertSQL(quoteRedshiftTableName(table), columns, record, startRow, endRow, nil)
+}
+
+// redshiftMaxParams is Redshift's prepared-statement parameter limit.
+const redshiftMaxParams = 32767
+
+func rowsPerInsertFor(numCols int) int {
+	return min(1000, max(1, redshiftMaxParams/max(1, numCols)))
 }
 
 func buildInsertSQL(targetRef string, columns []string, record interface {
 	NumRows() int64
 	NumCols() int64
 	Column(int) arrow.Array
-}, startRow, endRow int,
+}, startRow, endRow int, superCols map[string]struct{},
 ) (string, []interface{}) {
 	var b strings.Builder
 
@@ -239,13 +248,18 @@ func buildInsertSQL(targetRef string, columns []string, record interface {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		b.WriteString(`"`)
-		b.WriteString(col)
-		b.WriteString(`"`)
+		b.WriteString(quoteRedshiftIdent(col))
 	}
 	b.WriteString(") VALUES ")
 
 	numCols := len(columns)
+	parseJSON := make([]bool, numCols)
+	for c := 0; c < numCols; c++ {
+		if _, ok := superCols[columns[c]]; ok && isStructuredArrowType(record.Column(c).DataType()) {
+			parseJSON[c] = true
+		}
+	}
+
 	args := make([]interface{}, 0, (endRow-startRow)*numCols)
 	argIdx := 1
 
@@ -258,14 +272,53 @@ func buildInsertSQL(targetRef string, columns []string, record interface {
 			if c > 0 {
 				b.WriteString(", ")
 			}
-			fmt.Fprintf(&b, "$%d", argIdx)
+			if parseJSON[c] {
+				fmt.Fprintf(&b, "JSON_PARSE($%d)", argIdx)
+			} else {
+				fmt.Fprintf(&b, "$%d", argIdx)
+			}
 			argIdx++
-			args = append(args, arrowutil.Value(record.Column(c), r))
+			args = append(args, redshiftArgValue(record.Column(c), r))
 		}
 		b.WriteString(")")
 	}
 
 	return b.String(), args
+}
+
+func isStructuredArrowType(dt arrow.DataType) bool {
+	switch t := dt.(type) {
+	case arrow.ExtensionType:
+		return t.ExtensionName() == schema.JSONExtensionName
+	case arrow.ListLikeType, *arrow.StructType:
+		return true
+	}
+	return false
+}
+
+// redshiftArgValue binds values exactly: decimals keep full precision and
+// nested Arrow values are serialized to JSON text instead of becoming NULL.
+func redshiftArgValue(arr arrow.Array, idx int) any {
+	if arr.IsNull(idx) {
+		return nil
+	}
+	switch a := arr.(type) {
+	case *array.Decimal128:
+		dt := a.DataType().(*arrow.Decimal128Type)
+		return pgtype.Numeric{Int: a.Value(idx).BigInt(), Exp: -dt.Scale, Valid: true}
+	case *array.Decimal256:
+		dt := a.DataType().(*arrow.Decimal256Type)
+		return pgtype.Numeric{Int: a.Value(idx).BigInt(), Exp: -dt.Scale, Valid: true}
+	}
+	switch arr.DataType().(type) {
+	case arrow.ListLikeType, *arrow.StructType:
+		encoded, err := json.Marshal(arr.GetOneForMarshal(idx))
+		if err != nil {
+			return arr.ValueStr(idx)
+		}
+		return string(encoded)
+	}
+	return arrowutil.Value(arr, idx)
 }
 
 func (d *RedshiftDestination) GetScheme() string { return "redshift" }
@@ -451,4 +504,31 @@ func cdcMergeAssign(col, targetExpr, sourceExpr, unchangedColsExpr string) strin
 		`"%s" = CASE WHEN CHARINDEX('%s', COALESCE(%s, '[]')) > 0 OR CHARINDEX('%s', COALESCE(%s, '[]')) > 0 THEN %s ELSE %s END`,
 		col, first, unchangedColsExpr, second, unchangedColsExpr, targetExpr, sourceExpr,
 	)
+}
+
+func redshiftSuperColumns(ctx context.Context, queryer redshiftQueryer, schemaName, tableName string) (map[string]struct{}, error) {
+	rows, err := queryer.Query(ctx, `
+		SELECT a.attname
+		FROM pg_catalog.pg_attribute a
+		JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+		WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped AND t.typname = 'super'
+	`, schemaName, tableName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read SUPER columns of %s.%s: %w", schemaName, tableName, err)
+	}
+	defer rows.Close()
+	cols := make(map[string]struct{})
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("failed to scan SUPER column of %s.%s: %w", schemaName, tableName, err)
+		}
+		cols[name] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate SUPER columns of %s.%s: %w", schemaName, tableName, err)
+	}
+	return cols, nil
 }

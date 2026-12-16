@@ -137,7 +137,7 @@ func renewEvolutionJournalLease(
 	ttlSeconds int,
 ) (bool, error) {
 	updateSQL := fmt.Sprintf(
-		`UPDATE %s SET "expires_at" = DATEADD(second, %d, CURRENT_TIMESTAMP) WHERE "target_schema" = $1 AND "target_table" = $2 AND "guard_table" = $3 AND "owner_token" = $4 AND "expires_at" > CURRENT_TIMESTAMP`,
+		`UPDATE %s SET "expires_at" = DATEADD(second, %d, GETDATE()) WHERE "target_schema" = $1 AND "target_table" = $2 AND "guard_table" = $3 AND "owner_token" = $4 AND "expires_at" > GETDATE()`,
 		journalRef, ttlSeconds,
 	)
 	tag, err := db.Exec(ctx, updateSQL, targetSchema, targetTable, guardTable, ownerToken)
@@ -151,7 +151,7 @@ func expireEvolutionJournalLeaseBestEffort(db redshiftDB, journalRef, targetSche
 	expCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	expireSQL := fmt.Sprintf(
-		`UPDATE %s SET "expires_at" = CURRENT_TIMESTAMP WHERE "target_schema" = $1 AND "target_table" = $2 AND "guard_table" = $3 AND "owner_token" = $4`,
+		`UPDATE %s SET "expires_at" = GETDATE() WHERE "target_schema" = $1 AND "target_table" = $2 AND "guard_table" = $3 AND "owner_token" = $4`,
 		journalRef,
 	)
 	_, _ = db.Exec(expCtx, expireSQL, targetSchema, targetTable, guardTable, ownerToken)
@@ -210,7 +210,7 @@ func (d *RedshiftDestination) recoverInterruptedSchemaEvolutions(ctx context.Con
 		return err
 	}
 	rows, err := db.Query(ctx, fmt.Sprintf(
-		`SELECT "target_schema", "target_table", "guard_table", "expected_incarnation" FROM %s WHERE "expires_at" <= CURRENT_TIMESTAMP ORDER BY "created_at" DESC`,
+		`SELECT "target_schema", "target_table", "guard_table", "expected_incarnation" FROM %s WHERE "expires_at" <= GETDATE() ORDER BY "created_at" DESC`,
 		journalRef,
 	))
 	if err != nil {
@@ -254,7 +254,7 @@ func (d *RedshiftDestination) recoverJournalEntry(ctx context.Context, entry evo
 		var currentExpectedInc string
 		var expired bool
 		err := tx.QueryRow(ctx, fmt.Sprintf(
-			`SELECT "expected_incarnation", ("expires_at" <= CURRENT_TIMESTAMP) FROM %s WHERE "target_schema" = $1 AND "target_table" = $2 AND "guard_table" = $3 LIMIT 1`,
+			`SELECT "expected_incarnation", ("expires_at" <= GETDATE()) FROM %s WHERE "target_schema" = $1 AND "target_table" = $2 AND "guard_table" = $3 LIMIT 1`,
 			journalRef,
 		), entry.targetSchema, entry.targetTable, entry.guardTable).Scan(&currentExpectedInc, &expired)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -476,7 +476,7 @@ func (d *RedshiftDestination) ApplySchemaEvolutionIfIncarnation(
 			return leaseErr
 		}
 		insertJournalSQL := fmt.Sprintf(
-			`INSERT INTO %s ("target_schema", "target_table", "guard_table", "expected_incarnation", "owner_token", "expires_at", "created_at") VALUES ($1, $2, $3, $4, $5, DATEADD(second, %d, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP)`,
+			`INSERT INTO %s ("target_schema", "target_table", "guard_table", "expected_incarnation", "owner_token", "expires_at", "created_at") VALUES ($1, $2, $3, $4, $5, DATEADD(second, %d, GETDATE()), GETDATE())`,
 			journalRef, ttlSeconds,
 		)
 		if _, execErr := tx.Exec(ctx, insertJournalSQL, lockedSchema, lockedTable, guardName, expectedIncarnation, ownerToken); execErr != nil {

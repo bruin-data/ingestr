@@ -6,7 +6,10 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/bruin-data/ingestr/pkg/schema"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/stretchr/testify/require"
 )
 
@@ -185,4 +188,68 @@ func TestBuildInsert_SupportsWindowedRows(t *testing.T) {
 	if len(args) != 2 || args[0] != "r1" || args[1] != "r2" {
 		t.Fatalf("args = %#v, want [r1 r2]", args)
 	}
+}
+
+func TestBuildInsertBindsExactDecimalsAndStructuredValues(t *testing.T) {
+	mem := memory.NewGoAllocator()
+
+	decType := &arrow.Decimal128Type{Precision: 20, Scale: 0}
+	db := array.NewDecimal128Builder(mem, decType)
+	defer db.Release()
+	db.Append(decimal128.FromI64(9007199254740993))
+	decArr := db.NewArray()
+	defer decArr.Release()
+
+	lb := array.NewListBuilder(mem, arrow.PrimitiveTypes.Int64)
+	defer lb.Release()
+	vb := lb.ValueBuilder().(*array.Int64Builder)
+	lb.Append(true)
+	vb.AppendValues([]int64{1, 2, 3}, nil)
+	listArr := lb.NewArray()
+	defer listArr.Release()
+
+	jb := array.NewExtensionBuilder(mem, schema.JSONArrowType)
+	defer jb.Release()
+	jb.StorageBuilder().(*array.StringBuilder).Append(`{"amount":42}`)
+	jsonArr := jb.NewArray()
+	defer jsonArr.Release()
+
+	rec := &testRecord{
+		cols:  []arrow.Array{decArr, listArr, jsonArr},
+		names: []string{"amount", "tags", "doc"},
+		rows:  1,
+	}
+	superCols := map[string]struct{}{"tags": {}, "doc": {}}
+	sql, args := buildInsertSQL(`"public"."t"`, rec.names, rec, 0, 1, superCols)
+	require.Equal(t, `INSERT INTO "public"."t" ("amount", "tags", "doc") VALUES ($1, JSON_PARSE($2), JSON_PARSE($3))`, sql)
+
+	num, ok := args[0].(pgtype.Numeric)
+	require.True(t, ok)
+	require.Equal(t, "9007199254740993", num.Int.String())
+	require.Equal(t, int32(0), num.Exp)
+	require.Equal(t, "[1,2,3]", args[1])
+	require.Equal(t, `{"amount":42}`, args[2])
+
+	sql, _ = buildInsertSQL(`"public"."t"`, rec.names, rec, 0, 1, nil)
+	require.Equal(t, `INSERT INTO "public"."t" ("amount", "tags", "doc") VALUES ($1, $2, $3)`, sql)
+}
+
+func TestBuildInsertQuotesColumnNames(t *testing.T) {
+	mem := memory.NewGoAllocator()
+	sb := array.NewStringBuilder(mem)
+	defer sb.Release()
+	sb.Append("x")
+	arr := sb.NewArray()
+	defer arr.Release()
+	rec := &testRecord{cols: []arrow.Array{arr}, names: []string{`a"b`}, rows: 1}
+	sql, _ := buildInsertSQL(`"t"`, rec.names, rec, 0, 1, nil)
+	require.Equal(t, `INSERT INTO "t" ("a""b") VALUES ($1)`, sql)
+}
+
+func TestRowsPerInsertRespectsRedshiftParameterLimit(t *testing.T) {
+	for _, cols := range []int{1, 40, 100, 33, 40000} {
+		require.LessOrEqual(t, rowsPerInsertFor(cols)*cols, max(redshiftMaxParams, cols))
+		require.GreaterOrEqual(t, rowsPerInsertFor(cols), 1)
+	}
+	require.Equal(t, 819, rowsPerInsertFor(40))
 }

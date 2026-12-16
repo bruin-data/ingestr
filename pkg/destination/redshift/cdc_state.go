@@ -218,8 +218,7 @@ func (d *RedshiftDestination) WriteCDCState(ctx context.Context, records <-chan 
 			for i := 0; i < numCols; i++ {
 				columns[i] = record.ColumnName(i)
 			}
-			const maxParams = 65535
-			rowsPerInsert := min(1000, max(1, maxParams/max(1, numCols)))
+			rowsPerInsert := rowsPerInsertFor(numCols)
 			for offset := 0; offset < numRows; offset += rowsPerInsert {
 				end := min(offset+rowsPerInsert, numRows)
 				sql, args := buildInsert(opts.Table, columns, record, offset, end)
@@ -525,7 +524,7 @@ func (d *RedshiftDestination) claimCDCTargetInTx(ctx context.Context, tx redshif
 	}
 
 	insertSQL := fmt.Sprintf(
-		`INSERT INTO %s ("destination_table", "connector_id", "claimed_at") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+		`INSERT INTO %s ("destination_table", "connector_id", "claimed_at") VALUES ($1, $2, GETDATE())`,
 		claimRef,
 	)
 	if _, err := tx.Exec(ctx, insertSQL, canonicalTarget, owner); err != nil {
@@ -835,7 +834,7 @@ func (d *RedshiftDestination) AcquireManagedCDCRunLease(ctx context.Context, con
 		var existingToken string
 		var active bool
 		scanErr := tx.QueryRow(ctx, fmt.Sprintf(
-			`SELECT "lease_token", ("expires_at" > CURRENT_TIMESTAMP) FROM %s WHERE "connector_id" = $1 LIMIT 1`,
+			`SELECT "lease_token", ("expires_at" > GETDATE()) FROM %s WHERE "connector_id" = $1 LIMIT 1`,
 			leaseRef,
 		), connectorID).Scan(&existingToken, &active)
 		if scanErr == nil && active {
@@ -850,7 +849,7 @@ func (d *RedshiftDestination) AcquireManagedCDCRunLease(ctx context.Context, con
 		}
 		acquiredAt = d.now()
 		insertSQL := fmt.Sprintf(
-			`INSERT INTO %s ("connector_id", "lease_token", "acquired_at", "expires_at") VALUES ($1, $2, CURRENT_TIMESTAMP, DATEADD(second, %d, CURRENT_TIMESTAMP))`,
+			`INSERT INTO %s ("connector_id", "lease_token", "acquired_at", "expires_at") VALUES ($1, $2, GETDATE(), DATEADD(second, %d, GETDATE()))`,
 			leaseRef, ttlSeconds,
 		)
 		if _, execErr := tx.Exec(ctx, insertSQL, connectorID, token); execErr != nil {
@@ -926,7 +925,7 @@ func (l *redshiftManagedCDCRunLease) renew(ctx context.Context) (bool, time.Time
 		}
 		renewedAt = l.d.now()
 		updateSQL := fmt.Sprintf(
-			`UPDATE %s SET "expires_at" = DATEADD(second, %d, CURRENT_TIMESTAMP) WHERE "connector_id" = $1 AND "lease_token" = $2 AND "expires_at" > CURRENT_TIMESTAMP`,
+			`UPDATE %s SET "expires_at" = DATEADD(second, %d, GETDATE()) WHERE "connector_id" = $1 AND "lease_token" = $2 AND "expires_at" > GETDATE()`,
 			l.leaseRef, l.ttlSeconds,
 		)
 		tag, err := tx.Exec(ctx, updateSQL, l.connectorID, l.token)
@@ -1035,7 +1034,7 @@ func (l *redshiftManagedCDCRunLease) Release() error {
 				return err
 			}
 			tag, err := tx.Exec(ctx, fmt.Sprintf(
-				`DELETE FROM %s WHERE "connector_id" = $1 AND "lease_token" = $2 AND "expires_at" > CURRENT_TIMESTAMP`,
+				`DELETE FROM %s WHERE "connector_id" = $1 AND "lease_token" = $2 AND "expires_at" > GETDATE()`,
 				l.leaseRef,
 			), l.connectorID, l.token)
 			if err != nil {

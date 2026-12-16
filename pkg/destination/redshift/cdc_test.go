@@ -250,7 +250,7 @@ func (f *fakeRedshiftDB) Query(_ context.Context, sql string, args ...any) (reds
 		})
 		var out [][]any
 		for _, e := range sorted {
-			if strings.Contains(sql, `"expires_at" <= CURRENT_TIMESTAMP`) && e.expiresAt.After(f.now) {
+			if strings.Contains(sql, `"expires_at" <= GETDATE()`) && e.expiresAt.After(f.now) {
 				continue
 			}
 			out = append(out, []any{e.targetSchema, e.targetTable, e.guardTable, e.expectedIncarnation})
@@ -379,7 +379,7 @@ func (f *fakeRedshiftDB) QueryRow(_ context.Context, sql string, args ...any) re
 		}
 		return &fakeRow{err: pgx.ErrNoRows}
 
-	case strings.Contains(sql, `SELECT "expected_incarnation", ("expires_at" <= CURRENT_TIMESTAMP) FROM`):
+	case strings.Contains(sql, `SELECT "expected_incarnation", ("expires_at" <= GETDATE()) FROM`):
 		ts, tt, gt := args[0].(string), args[1].(string), args[2].(string)
 		for _, e := range f.evolutionJournal {
 			if e.targetSchema == ts && e.targetTable == tt && e.guardTable == gt {
@@ -397,7 +397,7 @@ func (f *fakeRedshiftDB) QueryRow(_ context.Context, sql string, args ...any) re
 		}
 		return &fakeRow{err: pgx.ErrNoRows}
 
-	case strings.Contains(sql, `SELECT "lease_token", ("expires_at" > CURRENT_TIMESTAMP)`):
+	case strings.Contains(sql, `SELECT "lease_token", ("expires_at" > GETDATE())`):
 		connID := args[0].(string)
 		if l, ok := f.leases[connID]; ok {
 			return &fakeRow{vals: []any{l.token, l.expiresAt.After(f.now)}}
@@ -567,7 +567,7 @@ func (f *fakeRedshiftDB) execInternal(_ context.Context, sql string, args []any,
 
 	case strings.HasPrefix(trimmed, `UPDATE "_bruin_staging"."cdc_evolution_journal"`):
 		ts, tt, gt, tok := args[0].(string), args[1].(string), args[2].(string), args[3].(string)
-		expireNow := strings.Contains(trimmed, `SET "expires_at" = CURRENT_TIMESTAMP`)
+		expireNow := strings.Contains(trimmed, `SET "expires_at" = GETDATE()`)
 		ttlSec := parseDateAddSeconds(trimmed, 45)
 		for i := range f.evolutionJournal {
 			e := &f.evolutionJournal[i]
@@ -578,7 +578,7 @@ func (f *fakeRedshiftDB) execInternal(_ context.Context, sql string, args []any,
 				e.expiresAt = f.now
 				return pgconn.NewCommandTag("UPDATE 1"), nil
 			}
-			if strings.Contains(trimmed, `"expires_at" > CURRENT_TIMESTAMP`) && !e.expiresAt.After(f.now) {
+			if strings.Contains(trimmed, `"expires_at" > GETDATE()`) && !e.expiresAt.After(f.now) {
 				return pgconn.NewCommandTag("UPDATE 0"), nil
 			}
 			e.expiresAt = f.now.Add(time.Duration(ttlSec) * time.Second)
@@ -618,7 +618,7 @@ func (f *fakeRedshiftDB) execInternal(_ context.Context, sql string, args []any,
 		}
 		tok := args[1].(string)
 		if l, ok := f.leases[connID]; ok && l.token == tok {
-			if strings.Contains(trimmed, `"expires_at" > CURRENT_TIMESTAMP`) && !l.expiresAt.After(f.now) {
+			if strings.Contains(trimmed, `"expires_at" > GETDATE()`) && !l.expiresAt.After(f.now) {
 				return pgconn.NewCommandTag("DELETE 0"), nil
 			}
 			delete(f.leases, connID)
@@ -634,7 +634,7 @@ func (f *fakeRedshiftDB) execInternal(_ context.Context, sql string, args []any,
 	case strings.HasPrefix(trimmed, `UPDATE "_bruin_staging"."cdc_run_leases"`):
 		connID, tok := args[0].(string), args[1].(string)
 		if l, ok := f.leases[connID]; ok && l.token == tok {
-			if strings.Contains(trimmed, `"expires_at" > CURRENT_TIMESTAMP`) && !l.expiresAt.After(f.now) {
+			if strings.Contains(trimmed, `"expires_at" > GETDATE()`) && !l.expiresAt.After(f.now) {
 				return pgconn.NewCommandTag("UPDATE 0"), nil
 			}
 			l.expiresAt = f.now.Add(45 * time.Second)
@@ -2931,4 +2931,16 @@ func TestRedshiftCreateTableNotNullOnlyForExactKeyColumns(t *testing.T) {
 	})
 	require.Contains(t, sql, `"ID" BIGINT NOT NULL`)
 	require.Contains(t, sql, `"id" BIGINT,`)
+}
+
+func TestRedshiftLeaseAndJournalSQLAvoidLeaderNodeOnlyFunctions(t *testing.T) {
+	ctx := t.Context()
+	d, db := newConnectedFakeRedshift()
+	db.addTable("_bruin_staging", "cdc_evolution_journal", []schema.Column{{Name: "target_schema", DataType: schema.TypeString}}, nil)
+	require.NoError(t, d.recoverInterruptedSchemaEvolutions(ctx, db))
+	joined := strings.Join(db.execLog, "\n")
+	require.Contains(t, joined, `"expires_at" <= GETDATE()`)
+	for _, fn := range []string{"CURRENT_TIMESTAMP", "NOW()", "CURRENT_TIME"} {
+		require.NotContains(t, joined, fn)
+	}
 }
