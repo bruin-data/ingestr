@@ -867,17 +867,11 @@ func (d *FabricDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Context, c
 
 	opts.DropFirst = false
 	if err := d.prepareTable(ctx, opts, true); err != nil {
-		if newlyClaimed {
+		if newlyClaimed && source.ConnectorLeaseLoss(ctx) == nil {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
-			if !d.canReleaseFailedCDCClaim(ctx, cleanupCtx, opts.Table) {
-				return "", err
-			}
 			ownerID, _ := claim.OwnerID()
-			marker := d.claimMarker(claimTable, target)
-			_, dropErr := d.db.ExecContext(cleanupCtx, "DROP VIEW IF EXISTS "+marker)
-			_, deleteErr := d.db.ExecContext(cleanupCtx, fmt.Sprintf("DELETE FROM %s WHERE [destination_table] = @p1 AND [connector_id] = @p2", quoteTable(claimTable)), target, ownerID)
-			return "", errors.Join(err, dropErr, deleteErr)
+			return "", errors.Join(err, d.releaseFailedCDCClaim(cleanupCtx, claimTable, target, ownerID, opts.Table))
 		}
 		return "", err
 	}
@@ -892,17 +886,49 @@ func (d *FabricDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Context, c
 	return incarnation, nil
 }
 
-// canReleaseFailedCDCClaim keeps the claim when the target exists or the run
-// lease is gone: a successor of this connector may already own the target.
-func (d *FabricDestination) canReleaseFailedCDCClaim(ctx, cleanupCtx context.Context, table string) bool {
-	if source.ConnectorLeaseLoss(ctx) != nil {
-		return false
+// releaseFailedCDCClaim drops a claim this run just created for a target it
+// failed to create. It renews every held run lease inside the same transaction,
+// so a takeover either completes first (the renewal matches no row and the
+// claim is kept) or waits until this release commits. The claim is also kept
+// when the target exists, since a successor of this connector may own it.
+func (d *FabricDestination) releaseFailedCDCClaim(ctx context.Context, claimTable, canonicalTarget, ownerID, table string) error {
+	tx, err := d.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin Fabric CDC claim release: %w", err)
 	}
-	if d.checkCDCLeasesTx(cleanupCtx, d.db) != nil {
-		return false
+	defer func() { _ = tx.Rollback() }()
+
+	d.cdcLeaseMu.Lock()
+	leases := make([]*fabricCDCRunLease, 0, len(d.cdcLeases))
+	for lease := range d.cdcLeases {
+		leases = append(leases, lease)
 	}
-	_, exists, err := d.CDCTargetIncarnation(cleanupCtx, table)
-	return err == nil && !exists
+	d.cdcLeaseMu.Unlock()
+	for _, lease := range leases {
+		res, err := tx.ExecContext(ctx, "UPDATE "+lease.ref()+" SET [heartbeat] = SYSUTCDATETIME() WHERE [token] = @p1", lease.token)
+		if err != nil {
+			return fmt.Errorf("renew Fabric CDC run lease before claim release: %w", err)
+		}
+		if affected, err := res.RowsAffected(); err != nil || affected != 1 {
+			return errors.New("fabric CDC run lease is no longer owned; keeping target claim")
+		}
+	}
+	if _, exists, err := d.cdcTargetIncarnation(ctx, tx, table); err != nil {
+		return err
+	} else if exists {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, "DROP VIEW IF EXISTS "+d.claimMarker(claimTable, canonicalTarget)); err != nil {
+		return fmt.Errorf("drop Fabric CDC target claim lock: %w", err)
+	}
+	deleteSQL := fmt.Sprintf("DELETE FROM %s WHERE [destination_table] = @p1 AND [connector_id] = @p2", quoteTable(claimTable))
+	if _, err := tx.ExecContext(ctx, deleteSQL, canonicalTarget, ownerID); err != nil {
+		return fmt.Errorf("delete Fabric CDC target claim: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit Fabric CDC claim release: %w", err)
+	}
+	return nil
 }
 
 func (d *FabricDestination) TruncateCDCTable(ctx context.Context, table string) error {

@@ -211,11 +211,14 @@ func (d *FabricDestination) prepareTable(ctx context.Context, opts destination.P
 		}
 	}
 
+	requirePrimaryKeyMatch := opts.RequirePrimaryKeyMatch &&
+		(opts.Schema == nil || isFabricCDCMergeColumns(opts.Schema.ColumnNames()))
+
 	if opts.Schema != nil {
 		createSQL := buildCreateTableSQLWithOptions(opts.Table, opts.Schema.Columns, opts.PrimaryKeys, opts.DeferredPrimaryKeys, strictCreate)
 		if _, err := d.db.ExecContext(ctx, createSQL); err != nil {
 			alreadyExists := isObjectAlreadyExistsError(err)
-			if alreadyExists && !opts.RequirePrimaryKeyMatch && !strictCreate {
+			if alreadyExists && !requirePrimaryKeyMatch && !strictCreate {
 				return nil
 			}
 			if !alreadyExists || strictCreate {
@@ -225,7 +228,7 @@ func (d *FabricDestination) prepareTable(ctx context.Context, opts destination.P
 		}
 	}
 
-	if opts.RequirePrimaryKeyMatch {
+	if requirePrimaryKeyMatch {
 		if err := d.validateTargetPrimaryKey(ctx, opts.Table, opts.PrimaryKeys); err != nil {
 			return err
 		}
