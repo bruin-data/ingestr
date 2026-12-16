@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -68,7 +69,7 @@ func TestRestoreAtomicTargetEntry_SnapshotLineage(t *testing.T) {
 		mock.ExpectQuery(`EXCEPT ALL`).
 			WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d"}).AddRow(int64(5), int64(4), int64(1), int64(0)))
 
-		err = d.restoreAtomicTargetEntry(t.Context(), "iceberg", trinoRecoveryTestEntry(marker))
+		err = d.restoreAtomicTargetEntry(t.Context(), "iceberg", trinoRecoveryTestEntry(marker), false)
 		require.ErrorContains(t, err, "refusing to roll back")
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
@@ -89,7 +90,7 @@ func TestRestoreAtomicTargetEntry_SnapshotLineage(t *testing.T) {
 		mock.ExpectQuery(`EXCEPT ALL`).
 			WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d"}).AddRow(int64(4), int64(4), int64(0), int64(0)))
 
-		require.NoError(t, d.restoreAtomicTargetEntry(t.Context(), "iceberg", trinoRecoveryTestEntry(marker)))
+		require.NoError(t, d.restoreAtomicTargetEntry(t.Context(), "iceberg", trinoRecoveryTestEntry(marker), false))
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -109,7 +110,7 @@ func TestRestoreAtomicTargetEntry_SnapshotLineage(t *testing.T) {
 		expectTrinoSwapColumns(mock, "iceberg")
 		mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."t1" AS t`).WillReturnResult(sqlmock.NewResult(0, 2))
 
-		require.NoError(t, d.restoreAtomicTargetEntry(t.Context(), "iceberg", trinoRecoveryTestEntry(marker)))
+		require.NoError(t, d.restoreAtomicTargetEntry(t.Context(), "iceberg", trinoRecoveryTestEntry(marker), false))
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
@@ -144,9 +145,10 @@ func TestAcquireCDCTargetLocks_SettlesPendingAtomicBatches(t *testing.T) {
 				AddRow("crashed", int64(-1), "own", "", "", "", "", "", "", false, false, int64(0), "", "", "")
 		}
 		mock.ExpectQuery(`FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"\s+WHERE "batch_id" = 'crashed'\s+ORDER BY`).WillReturnRows(journalRows())
-		mock.ExpectExec(`UPDATE "[a-z]+"."_bruin_staging"."__ingestr_cdc_batch_journal" SET "expires_at_ms" = .*\s+WHERE "batch_id" = .* AND "expires_at_ms" <=`).
+		expectRecoveryClaim(mock).
 			WillReturnResult(sqlmock.NewResult(0, 2))
 		mock.ExpectQuery(`FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"\s+WHERE "batch_id" = 'crashed'\s+ORDER BY`).WillReturnRows(journalRows())
+		expectPublishSettled(mock)
 		expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+marker)
 		mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."t1\$refs"`).
 			WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(int64(109)))
@@ -243,8 +245,6 @@ func TestMergeCDCTablesAtomically_CommitPointAmbiguity(t *testing.T) {
 			expectIncarnationLookup(mock, "iceberg", "analytics", tbl.name, true, trinoIncarnationCommentPrefix+tbl.marker)
 			expectIncarnationLookup(mock, "iceberg", "analytics", tbl.name, true, trinoIncarnationCommentPrefix+tbl.marker)
 		}
-		mock.ExpectExec(`DELETE FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).
-			WillReturnError(errors.New("Error reading response: connection reset by peer"))
 	}
 
 	merges := []destination.CDCAtomicTableMerge{
@@ -260,8 +260,10 @@ func TestMergeCDCTablesAtomically_CommitPointAmbiguity(t *testing.T) {
 		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics", newLeaseToken: deterministicTokenGen("amb-a", "amb-b")}
 
 		expectPublishedBatch(mock, "amb-a", "amb-b")
-		expectJournalFence(mock).
-			WillReturnResult(sqlmock.NewResult(0, 0))
+		expectJournalCommit(mock).WillReturnError(errors.New("Error reading response: connection reset by peer"))
+		expectJournalCommit(mock).WillReturnResult(sqlmock.NewResult(0, 3))
+		mock.ExpectExec(`DELETE FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal" WHERE .*"owner_token" = 'committed'`).
+			WillReturnResult(sqlmock.NewResult(0, 3))
 		for range 2 {
 			mock.ExpectExec(`DROP TABLE IF EXISTS "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 0))
 			mock.ExpectExec(`DROP TABLE IF EXISTS "iceberg"."_bruin_staging"."__ingestr_cdc_bak_`).WillReturnResult(sqlmock.NewResult(0, 0))
@@ -281,8 +283,8 @@ func TestMergeCDCTablesAtomically_CommitPointAmbiguity(t *testing.T) {
 		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics", newLeaseToken: deterministicTokenGen("unk-a", "unk-b")}
 
 		expectPublishedBatch(mock, "unk-a", "unk-b")
-		expectJournalFence(mock).
-			WillReturnError(errors.New("Error reading response: connection reset by peer"))
+		expectJournalCommit(mock).WillReturnError(errors.New("Error reading response: connection reset by peer"))
+		expectJournalCommit(mock).WillReturnError(errors.New("Error reading response: connection reset by peer"))
 		expectTargetLockRelease(mock, "iceberg", "analytics", secondTable, "unk-b")
 		expectTargetLockRelease(mock, "iceberg", "analytics", firstTable, "unk-a")
 
@@ -290,16 +292,48 @@ func TestMergeCDCTablesAtomically_CommitPointAmbiguity(t *testing.T) {
 		require.ErrorContains(t, err, "commit outcome is unknown")
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
+
+	t.Run("commit compare-and-set that finds the batch claimed by recovery keeps everything for the recoverer", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics", newLeaseToken: deterministicTokenGen("tko-a", "tko-b")}
+
+		expectPublishedBatch(mock, "tko-a", "tko-b")
+		expectJournalCommit(mock).WillReturnResult(sqlmock.NewResult(0, 0))
+		expectTargetLockRelease(mock, "iceberg", "analytics", secondTable, "tko-b")
+		expectTargetLockRelease(mock, "iceberg", "analytics", firstTable, "tko-a")
+
+		err = d.MergeCDCTablesAtomically(t.Context(), merges)
+		require.ErrorContains(t, err, "taken over by crash recovery")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }
 
 func expectPublishLineage(mock sqlmock.Sqlmock, catalog, schemaName, table string, snapshotID, parentID int64) {
 	expectSnapshotLineage(mock, catalog, schemaName, table, snapshotID, parentID, "overwrite")
-	mock.ExpectQuery(`FROM "` + catalog + `".information_schema.columns`).
-		WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}))
+	expectTrinoSwapColumns(mock, catalog)
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM "`+catalog+`"."`+schemaName+`"."`+table+`" FOR VERSION AS OF `) + strconv.FormatInt(snapshotID, 10) + ` EXCEPT ALL`).
+		WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d"}).AddRow(int64(2), int64(2), int64(0), int64(0)))
 }
 
-func expectJournalFence(mock sqlmock.Sqlmock) *sqlmock.ExpectedExec {
-	return mock.ExpectExec(`UPDATE "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal" SET "expires_at_ms" = CAST\(to_unixtime.* AND "owner_token" = `)
+func expectNoSnapshotRefs(mock sqlmock.Sqlmock, catalog, schemaName, table string) {
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT snapshot_id FROM "` + catalog + `"."` + schemaName + `"."` + table + `$refs"`)).
+		WillReturnError(errors.New("TABLE_NOT_FOUND: Table '" + table + "$refs' does not exist"))
+}
+
+func expectPublishSettled(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM system.runtime.queries`).
+		WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(int64(0)))
+}
+
+func expectRecoveryClaim(mock sqlmock.Sqlmock) *sqlmock.ExpectedExec {
+	return mock.ExpectExec(`UPDATE "[a-z]+"."_bruin_staging"."__ingestr_cdc_batch_journal" SET "owner_token" = '[0-9a-f]+', "expires_at_ms"`)
+}
+
+func expectJournalCommit(mock sqlmock.Sqlmock) *sqlmock.ExpectedExec {
+	return mock.ExpectExec(`UPDATE "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal" SET "owner_token" = 'committed', "expires_at_ms" = BIGINT '0'`)
 }
 
 func TestTrinoIncarnationMarker_RequiresExactComment(t *testing.T) {
@@ -350,7 +384,7 @@ func TestRestoreAtomicTargetEntry_RejectsUnrelatedChildOfPreSnapshot(t *testing.
 	mock.ExpectQuery(`EXCEPT ALL`).
 		WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d"}).AddRow(int64(3), int64(2), int64(1), int64(0)))
 
-	err = d.restoreAtomicTargetEntry(t.Context(), "iceberg", trinoRecoveryTestEntry(marker))
+	err = d.restoreAtomicTargetEntry(t.Context(), "iceberg", trinoRecoveryTestEntry(marker), false)
 	require.ErrorContains(t, err, "refusing to roll back")
 	require.NoError(t, mock.ExpectationsWereMet())
 }

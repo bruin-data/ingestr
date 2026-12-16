@@ -133,6 +133,7 @@ func TestMergeCDC_ExecutesWithIncarnationFencing(t *testing.T) {
 
 	expectTargetLockAcquire(mock, "iceberg", "analytics", "orders", "locktok01")
 	expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
+	expectNoSnapshotRefs(mock, "iceberg", "analytics", "orders")
 	mock.ExpectExec("MERGE INTO .* " + regexp.QuoteMeta(expectedGuard)).WillReturnResult(sqlmock.NewResult(0, 3))
 	expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
 	expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
@@ -204,6 +205,7 @@ func TestMergeTable_FencedNonCDC(t *testing.T) {
 
 	expectTargetLockAcquire(mock, "iceberg", "analytics", "orders", "locktok-noncdc")
 	expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
+	expectNoSnapshotRefs(mock, "iceberg", "analytics", "orders")
 	mock.ExpectExec("MERGE INTO .* " + regexp.QuoteMeta("WHERE __bruin_dedup_rn = 1 AND "+expectedGuard)).
 		WillReturnResult(sqlmock.NewResult(0, 2))
 	expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
@@ -298,6 +300,7 @@ func TestMergeCDC_Errors(t *testing.T) {
 		marker := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		expectTargetLockAcquire(mock, "iceberg", "analytics", "orders", "locktok-post")
 		expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
+		expectNoSnapshotRefs(mock, "iceberg", "analytics", "orders")
 		mock.ExpectExec("MERGE INTO").WillReturnResult(sqlmock.NewResult(0, 1))
 		expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+"cccccccccccccccccccccccccccccccc")
 		expectTargetLockRelease(mock, "iceberg", "analytics", "orders", "locktok-post")

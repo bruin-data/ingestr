@@ -601,6 +601,7 @@ func TestConditionalSwapAndTruncate(t *testing.T) {
 			[]string{"id", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at"},
 			combinedGuard,
 		)
+		expectNoSnapshotRefs(mock, "iceberg", "analytics", "orders")
 		mock.ExpectExec(regexp.QuoteMeta(expectedMergeSQL)).WillReturnResult(sqlmock.NewResult(0, 2))
 		expectIncarnationLookup(mock, "iceberg", "_bruin_staging", "orders_stg", true, trinoIncarnationCommentPrefix+stgMarker)
 		expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+oldMarker)
@@ -665,6 +666,7 @@ func TestConditionalSwapAndTruncate(t *testing.T) {
 			[]string{"id"},
 			combinedGuard,
 		)
+		expectNoSnapshotRefs(mock, "iceberg", "analytics", "orders")
 		mock.ExpectExec(regexp.QuoteMeta(expectedMergeSQL)).
 			WillReturnError(errors.New("INVALID_CAST_ARGUMENT: Cannot cast 'INGESTR_CDC_INCARNATION_CHANGED:deadbeef' to BOOLEAN"))
 		// Outside replacement has its own comment (not oldMarker), so error check detects replacement without dropping staging.
@@ -815,6 +817,7 @@ func TestConditionalSwapAndTruncate(t *testing.T) {
 			[]string{"id", "legacy_req", "tier"},
 			combinedGuard,
 		)
+		expectNoSnapshotRefs(mock, "iceberg", "analytics", "orders")
 		mock.ExpectExec(regexp.QuoteMeta(expectedMergeSQL)).WillReturnResult(sqlmock.NewResult(0, 1))
 		expectIncarnationLookup(mock, "iceberg", "_bruin_staging", "orders_stg", true, trinoIncarnationCommentPrefix+stgMarker)
 		expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)

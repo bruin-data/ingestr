@@ -478,6 +478,21 @@ func (d *TrinoDestination) ensureCheckedCDCIncarnation(ctx context.Context, tabl
 	return meta, marker, nil
 }
 
+// trinoSnapshotAbortGuard pins a fenced write to the target's current main snapshot: the statement
+// aborts with the guard sentinel if anyone committed after this read, such as a successor that took
+// over the lease while this process was paused past its final lease check.
+func (d *TrinoDestination) trinoSnapshotAbortGuard(ctx context.Context, meta trinoTargetMeta) (string, error) {
+	hasRefs, hasSnap, snapID, err := d.readTrinoMainSnapshotRef(ctx, meta.catalog, meta.schemaName, meta.tableName)
+	if err != nil {
+		return "", err
+	}
+	refPred := trinoSnapshotRefPredicate(meta.catalog, meta.schemaName, meta.tableName, hasRefs, hasSnap, snapID)
+	if refPred == "" {
+		return "", nil
+	}
+	return fmt.Sprintf("(CASE WHEN %s THEN TRUE ELSE %s END)", refPred, trinoInlineGuardAbortExpr()), nil
+}
+
 func trinoIncarnationExistsPredicate(catalog, schemaName, tableName, marker string) string {
 	return fmt.Sprintf(
 		`EXISTS (SELECT 1 FROM system.metadata.table_comments WHERE catalog_name = %s AND schema_name = %s AND table_name = %s AND comment = %s)`,
@@ -824,14 +839,12 @@ func (d *TrinoDestination) TruncateCDCTableIfIncarnation(ctx context.Context, ta
 		return err
 	}
 	guard := trinoIncarnationExistsPredicate(meta.catalog, meta.schemaName, meta.tableName, marker)
-	hasRefs, hasSnap, snapID, err := d.readTrinoMainSnapshotRef(ctx, meta.catalog, meta.schemaName, meta.tableName)
+	snapGuard, err := d.trinoSnapshotAbortGuard(ctx, meta)
 	if err != nil {
 		return err
 	}
-	if refPred := trinoSnapshotRefPredicate(meta.catalog, meta.schemaName, meta.tableName, hasRefs, hasSnap, snapID); refPred != "" {
-		// Fails loudly if another writer committed after the lease checks, e.g. a successor that took
-		// over while this process was paused, instead of deleting the successor's rows.
-		guard = fmt.Sprintf("%s AND (CASE WHEN %s THEN TRUE ELSE %s END)", guard, refPred, trinoInlineGuardAbortExpr())
+	if snapGuard != "" {
+		guard += " AND " + snapGuard
 	}
 	if err := d.truncateCDCTableIfIncarnationLocked(ctx, table, meta.fqn, guard, verifyLocks); err != nil {
 		if strings.Contains(err.Error(), trinoCDCIncarnationGuardSentinel) {

@@ -1130,6 +1130,14 @@ func TestTrinoCDCIntegration(t *testing.T) {
 
 		// Simulate partial publish where t1 committed dirty row (888, 'partial-crashed') before process died, while t2 stayed at preSnapID2.
 		require.NoError(t, dest.Exec(ctx, `INSERT INTO "iceberg"."cdc_it"."atomic_t1" VALUES (888, 'partial-crashed', '099', false, CURRENT_TIMESTAMP)`))
+		require.NoError(t, dest.Exec(ctx, buildCreateTableFromStagingSQL(
+			qualifyTrinoTable("iceberg", trinoCDCLeaseSchema, shdName0),
+			metaT1.fqn,
+			strings.Join(quoteColumns(colNames), ", "),
+			dest.jsonType,
+			trinoIncarnationCommentPrefix+bakMarker,
+			"",
+		)))
 
 		journalFQN := qualifyTrinoTable("iceberg", trinoCDCLeaseSchema, trinoCDCBatchJournalTable)
 		crashPlans := []*trinoAtomicTargetPlan{
@@ -1328,7 +1336,7 @@ func TestTrinoCDCIntegration(t *testing.T) {
 		require.NoError(t, dest.ensureSchemaExists(ctx, "iceberg", trinoCDCLeaseSchema))
 		require.NoError(t, dest.ensureAtomicBatchJournalTable(ctx, journalFQN))
 
-		simulateCrashedPublish := func(batchID string, ttlMillis int64, dirtyID int, dirtyVal string) string {
+		simulateCrashedPublish := func(batchID string, ttlMillis int64, dirtyID int, dirtyVal string) (string, string) {
 			_, marker, err := dest.ensureCheckedCDCIncarnation(ctx, target, inc)
 			require.NoError(t, err)
 			_, hasPre, preID, err := dest.readTrinoMainSnapshotRef(ctx, "iceberg", "cdc_it", "restart_t1")
@@ -1345,14 +1353,23 @@ func TestTrinoCDCIntegration(t *testing.T) {
 				"",
 			)))
 			require.NoError(t, dest.Exec(ctx, fmt.Sprintf(`INSERT INTO %s VALUES (%d, '%s', '020', false, CURRENT_TIMESTAMP)`, targetFQN, dirtyID, dirtyVal)))
+			shdName := formatTrinoAtomicStagingTableName("shd", time.Now().UnixMilli(), batchID, 0)
+			require.NoError(t, dest.Exec(ctx, buildCreateTableFromStagingSQL(
+				qualifyTrinoTable("iceberg", trinoCDCLeaseSchema, shdName),
+				targetFQN,
+				strings.Join(quoteColumns(colNames), ", "),
+				dest.jsonType,
+				trinoIncarnationCommentPrefix+bakMarker,
+				"",
+			)))
 			require.NoError(t, dest.insertAtomicBatchJournalRows(ctx, journalFQN, batchID, "crashed-owner", ttlMillis, []*trinoAtomicTargetPlan{{
 				index: 0, table: target, catalog: "iceberg", schemaName: "cdc_it", tableName: "restart_t1",
 				expectedIncarnation: inc, targetMarker: marker,
 				hasRefs: true, hasPreSnapshot: hasPre, preSnapshotID: preID,
 				backupName: bakName, backupMarker: bakMarker,
-				shadowName: formatTrinoAtomicStagingTableName("shd", time.Now().UnixMilli(), batchID, 0),
+				shadowName: shdName,
 			}}))
-			return bakName
+			return bakName, shdName
 		}
 		readIDs := func() []string {
 			rows, err := dest.db.QueryContext(ctx, `SELECT CAST(id AS VARCHAR) || ':' || val FROM `+targetFQN+` ORDER BY id`)
@@ -1394,7 +1411,7 @@ func TestTrinoCDCIntegration(t *testing.T) {
 
 		// Recovery must refuse to restore the pre-image when another commit landed on top of the
 		// crashed batch's publish, instead of silently discarding that commit.
-		foreignBak := simulateCrashedPublish("foreignb", 0, 4, "crashed-again")
+		foreignBak, foreignShd := simulateCrashedPublish("foreignb", 0, 4, "crashed-again")
 		require.NoError(t, dest.Exec(ctx, `INSERT INTO `+targetFQN+` VALUES (5, 'foreign-newer', '040', false, CURRENT_TIMESTAMP)`))
 		_, _, err = restarted.CDCTargetIncarnation(ctx, target)
 		require.ErrorContains(t, err, "refusing to roll back")
@@ -1403,6 +1420,7 @@ func TestTrinoCDCIntegration(t *testing.T) {
 
 		require.NoError(t, dest.Exec(ctx, `DELETE FROM `+journalFQN+` WHERE batch_id = 'foreignb'`))
 		require.NoError(t, dest.Exec(ctx, "DROP TABLE IF EXISTS "+qualifyTrinoTable("iceberg", trinoCDCLeaseSchema, foreignBak)))
+		require.NoError(t, dest.Exec(ctx, "DROP TABLE IF EXISTS "+qualifyTrinoTable("iceberg", trinoCDCLeaseSchema, foreignShd)))
 
 		// A batch that crashed after journaling but before publishing: an unrelated commit that happens
 		// to be a direct child of the pre-batch snapshot must not be mistaken for the batch's publish.

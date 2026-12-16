@@ -28,6 +28,10 @@ const (
 	trinoAtomicJournalConflictRetries = 6
 	trinoAtomicJournalPlaceholderStep = -1
 	trinoAtomicSnapshotAncestryLimit  = 64
+	trinoAtomicCommittedOwner         = "committed"
+	trinoAtomicPublishTagPrefix       = "ingestr_cdc_publish:"
+	trinoAtomicPublishSettleTimeout   = 6 * time.Minute
+	trinoAtomicPublishSettlePoll      = 500 * time.Millisecond
 )
 
 type atomicRecoveryCtxKey struct{}
@@ -106,10 +110,19 @@ func (d *TrinoDestination) maybeRecoverInterruptedAtomicBatches(ctx context.Cont
 	if len(catalogs) == 0 {
 		return ctx, nil
 	}
+	hintKeys := make(map[string]struct{}, len(tableHints))
+	for _, hint := range tableHints {
+		if strings.TrimSpace(hint) == "" {
+			continue
+		}
+		if cat, sch, tbl, err := d.resolveTableName(hint); err == nil {
+			hintKeys[destination.CDCTargetKey(strings.ToLower(cat), strings.ToLower(sch), strings.ToLower(tbl))] = struct{}{}
+		}
+	}
 
 	subCtx := context.WithValue(ctx, atomicRecoveryCtxKey{}, true)
 	for _, cat := range catalogs {
-		if err := d.recoverInterruptedAtomicBatchesForCatalog(subCtx, cat); err != nil {
+		if err := d.recoverInterruptedAtomicBatchesForCatalog(subCtx, cat, hintKeys); err != nil {
 			// This opportunistic pass also runs for plain (non-CDC) loads, whose credentials may not
 			// cover the CDC management tables; CDC writes settle their own targets under the target lock.
 			if isTrinoAccessDenied(err) {
@@ -272,7 +285,7 @@ func (d *TrinoDestination) MergeCDCTablesAtomically(ctx context.Context, merges 
 			}
 		}
 		if journalWritten && !retainBackups {
-			_ = d.deleteAtomicBatchJournalRows(cleanupCtx, journalFQN, batchID)
+			_ = d.deleteAtomicBatchJournalRows(cleanupCtx, journalFQN, batchID, ownerToken)
 		}
 	}()
 
@@ -454,6 +467,7 @@ func (d *TrinoDestination) MergeCDCTablesAtomically(ctx context.Context, merges 
 	}
 
 	mutatedPlans := make([]*trinoAtomicTargetPlan, 0, len(plans))
+	inFlightSteps := make(map[int]bool, len(plans))
 	var unmutatedJournalSteps []int
 	if batchErr == nil {
 		for i, plan := range plans {
@@ -490,7 +504,7 @@ func (d *TrinoDestination) MergeCDCTablesAtomically(ctx context.Context, merges 
 			if refPred := trinoSnapshotRefPredicate(plan.catalog, plan.schemaName, plan.tableName, plan.hasRefs, plan.hasPreSnapshot, plan.preSnapshotID); refPred != "" {
 				publishGuards = append(publishGuards, refPred)
 			}
-			publishSQL := buildConditionalSwapMergeSQL(
+			publishSQL := trinoAtomicPublishTag(batchID, plan.index) + buildConditionalSwapMergeSQL(
 				plan.fqn,
 				plan.shadowFQN,
 				plan.cols,
@@ -501,6 +515,7 @@ func (d *TrinoDestination) MergeCDCTablesAtomically(ctx context.Context, merges 
 				config.LogFailedQuery(publishSQL, execErr)
 				if !isDefinitelyUnappliedTrinoPublishError(execErr) {
 					mutatedPlans = append(mutatedPlans, plan)
+					inFlightSteps[plan.index] = true
 				} else {
 					unmutatedJournalSteps = append(unmutatedJournalSteps, plan.index)
 				}
@@ -540,26 +555,25 @@ func (d *TrinoDestination) MergeCDCTablesAtomically(ctx context.Context, merges 
 
 	if batchErr == nil {
 		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		delErr := d.deleteAtomicBatchJournalRows(commitCtx, journalFQN, batchID)
-		if delErr != nil {
-			// The failed DELETE may still be running server-side. Rewriting the journal rows makes a late
-			// commit of it conflict, and touching zero rows proves it already committed.
-			touched, fenceErr := d.fenceAtomicBatchJournal(commitCtx, journalFQN, batchID, ownerToken, journalTTL.Milliseconds())
-			switch {
-			case fenceErr == nil && touched == 0:
-				delErr = nil
-			case fenceErr != nil:
-				retainBackups = true
-				cancel()
-				return fmt.Errorf("trino CDC atomic batch %s commit outcome is unknown: %w", batchID, errors.Join(delErr, fenceErr))
-			}
+		committed, commitErr := d.commitAtomicBatchJournal(commitCtx, journalFQN, batchID, ownerToken)
+		if commitErr != nil {
+			// The commit is idempotent, and re-running it also serializes against a first attempt
+			// that may still be running server-side.
+			committed, commitErr = d.commitAtomicBatchJournal(commitCtx, journalFQN, batchID, ownerToken)
 		}
+		switch {
+		case commitErr != nil:
+			retainBackups = true
+			cancel()
+			return fmt.Errorf("trino CDC atomic batch %s commit outcome is unknown: %w", batchID, commitErr)
+		case committed == 0:
+			retainBackups = true
+			cancel()
+			return fmt.Errorf("trino CDC atomic batch %s was taken over by crash recovery before it committed", batchID)
+		}
+		journalWritten = false
+		_ = d.deleteAtomicBatchJournalRows(commitCtx, journalFQN, batchID, trinoAtomicCommittedOwner)
 		cancel()
-		if delErr == nil {
-			journalWritten = false
-		} else {
-			batchErr = delErr
-		}
 	}
 
 	if batchErr != nil {
@@ -594,13 +608,13 @@ func (d *TrinoDestination) MergeCDCTablesAtomically(ctx context.Context, merges 
 				backupMarker:        p.backupMarker,
 				shadowName:          p.shadowName,
 			}
-			if rbErr := d.restoreAtomicTargetEntry(cleanupCtx, batchCatalog, entry); rbErr != nil {
+			if rbErr := d.restoreAtomicTargetEntry(cleanupCtx, batchCatalog, entry, inFlightSteps[p.index]); rbErr != nil {
 				rbErrs = append(rbErrs, rbErr)
 			}
 		}
 		rollbackErr := errors.Join(rbErrs...)
 		if rollbackErr == nil {
-			if delErr := d.deleteAtomicBatchJournalRows(cleanupCtx, journalFQN, batchID); delErr != nil {
+			if delErr := d.deleteAtomicBatchJournalRows(cleanupCtx, journalFQN, batchID, ownerToken); delErr != nil {
 				retainBackups = true
 				_ = d.expireAtomicBatchJournalRows(cleanupCtx, journalFQN, batchID, ownerToken)
 				return errors.Join(batchErr, delErr)
@@ -627,7 +641,7 @@ func (d *TrinoDestination) persistAtomicRollbackJournal(
 	unmutatedSteps []int,
 ) {
 	for _, stepOrd := range unmutatedSteps {
-		_ = d.deleteAtomicBatchJournalStepRow(ctx, journalFQN, batchID, stepOrd)
+		_ = d.deleteAtomicBatchJournalStepRow(ctx, journalFQN, batchID, ownerToken, stepOrd)
 	}
 	var missing []*trinoAtomicTargetPlan
 	for _, p := range mutatedPlans {
@@ -641,30 +655,67 @@ func (d *TrinoDestination) persistAtomicRollbackJournal(
 	_ = d.expireAtomicBatchJournalRows(ctx, journalFQN, batchID, ownerToken)
 }
 
-// fenceAtomicBatchJournal renews this batch's journal rows and returns how many it rewrote.
-func (d *TrinoDestination) fenceAtomicBatchJournal(ctx context.Context, journalFQN, batchID, ownerToken string, ttlMillis int64) (int64, error) {
+// commitAtomicBatchJournal is the batch's commit point: a compare-and-set of the journal's owner token
+// to the committed marker. Zero rewritten rows means crash recovery claimed the batch first.
+func (d *TrinoDestination) commitAtomicBatchJournal(ctx context.Context, journalFQN, batchID, ownerToken string) (int64, error) {
 	updateSQL := fmt.Sprintf(
-		`UPDATE %s SET "expires_at_ms" = CAST(to_unixtime(CURRENT_TIMESTAMP) * 1000 AS BIGINT) + BIGINT '%d' WHERE "batch_id" = %s AND "owner_token" = %s`,
+		`UPDATE %s SET "owner_token" = %s, "expires_at_ms" = BIGINT '0' WHERE "batch_id" = %s AND "owner_token" IN (%s, %s)`,
 		journalFQN,
-		ttlMillis,
+		escapeString(trinoAtomicCommittedOwner),
 		escapeString(batchID),
 		escapeString(ownerToken),
+		escapeString(trinoAtomicCommittedOwner),
 	)
 	return d.execTrinoJournalUpdateCounted(ctx, updateSQL, batchID)
 }
 
-// claimExpiredAtomicBatchJournal renews an expired batch's journal for the recovering process. Zero
-// rewritten rows means the batch was renewed or finished meanwhile; rewriting also makes any of the
-// original owner's still-running journal DELETE conflict instead of committing mid-recovery.
-func (d *TrinoDestination) claimExpiredAtomicBatchJournal(ctx context.Context, journalFQN, batchID string) (int64, error) {
+// claimExpiredAtomicBatchJournal hands an expired, uncommitted batch to the recovering process by
+// rewriting its owner token. Zero rewritten rows means the batch was renewed, committed, or claimed
+// meanwhile; once claimed, the original owner's commit compare-and-set can no longer succeed.
+func (d *TrinoDestination) claimExpiredAtomicBatchJournal(ctx context.Context, journalFQN, batchID, recoveryToken string) (int64, error) {
 	updateSQL := fmt.Sprintf(
-		`UPDATE %s SET "expires_at_ms" = CAST(to_unixtime(CURRENT_TIMESTAMP) * 1000 AS BIGINT) + BIGINT '%d'
-		WHERE "batch_id" = %s AND "expires_at_ms" <= CAST(to_unixtime(CURRENT_TIMESTAMP) * 1000 AS BIGINT)`,
+		`UPDATE %s SET "owner_token" = %s, "expires_at_ms" = CAST(to_unixtime(CURRENT_TIMESTAMP) * 1000 AS BIGINT) + BIGINT '%d'
+		WHERE "batch_id" = %s AND "owner_token" <> %s AND "expires_at_ms" <= CAST(to_unixtime(CURRENT_TIMESTAMP) * 1000 AS BIGINT)`,
 		journalFQN,
+		escapeString(recoveryToken),
 		d.effectiveAtomicJournalTTL().Milliseconds(),
 		escapeString(batchID),
+		escapeString(trinoAtomicCommittedOwner),
 	)
 	return d.execTrinoJournalUpdateCounted(ctx, updateSQL, batchID)
+}
+
+func trinoAtomicPublishTag(batchID string, step int) string {
+	return fmt.Sprintf("/* %s%s:%d: */\n", trinoAtomicPublishTagPrefix, batchID, step)
+}
+
+// awaitAtomicPublishSettled waits until no tagged publish MERGE of this batch step is still running on
+// the coordinator, so a publish whose client lost the connection cannot commit after the rollback
+// decision was made. The tag is assembled with concat() so this query never matches itself.
+func (d *TrinoDestination) awaitAtomicPublishSettled(ctx context.Context, batchID string, step int64) error {
+	query := fmt.Sprintf(
+		`SELECT COUNT(*) FROM system.runtime.queries WHERE state NOT IN ('FINISHED', 'FAILED') AND strpos(query, concat(%s, %s, %s)) > 0`,
+		escapeString(trinoAtomicPublishTagPrefix),
+		escapeString(batchID),
+		escapeString(fmt.Sprintf(":%d:", step)),
+	)
+	deadline := time.Now().Add(trinoAtomicPublishSettleTimeout)
+	for {
+		var running int64
+		if err := d.db.QueryRowContext(ctx, query).Scan(&running); err != nil {
+			config.LogFailedQuery(query, err)
+			return fmt.Errorf("check for an in-flight Trino CDC publish of batch %s step %d: %w", batchID, step, err)
+		}
+		if running == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("trino CDC publish of batch %s step %d is still running", batchID, step)
+		}
+		if err := sleepWithContext(ctx, trinoAtomicPublishSettlePoll); err != nil {
+			return err
+		}
+	}
 }
 
 func (d *TrinoDestination) execTrinoJournalUpdateCounted(ctx context.Context, updateSQL, batchID string) (int64, error) {
@@ -985,11 +1036,12 @@ func (d *TrinoDestination) expireAtomicBatchJournalRows(ctx context.Context, jou
 	return d.updateAtomicBatchJournalExpiry(ctx, journalFQN, batchID, ownerToken, 0)
 }
 
-func (d *TrinoDestination) deleteAtomicBatchJournalStepRow(ctx context.Context, journalFQN, batchID string, stepOrd int) error {
+func (d *TrinoDestination) deleteAtomicBatchJournalStepRow(ctx context.Context, journalFQN, batchID, ownerToken string, stepOrd int) error {
 	deleteSQL := fmt.Sprintf(
-		`DELETE FROM %s WHERE "batch_id" = %s AND "step_ord" = BIGINT '%d'`,
+		`DELETE FROM %s WHERE "batch_id" = %s AND "owner_token" = %s AND "step_ord" = BIGINT '%d'`,
 		journalFQN,
 		escapeString(batchID),
+		escapeString(ownerToken),
 		stepOrd,
 	)
 	for attempt := 0; attempt < trinoAtomicJournalConflictRetries; attempt++ {
@@ -1008,8 +1060,8 @@ func (d *TrinoDestination) deleteAtomicBatchJournalStepRow(ctx context.Context, 
 	return nil
 }
 
-func (d *TrinoDestination) deleteAtomicBatchJournalRows(ctx context.Context, journalFQN, batchID string) error {
-	deleteSQL := fmt.Sprintf(`DELETE FROM %s WHERE "batch_id" = %s`, journalFQN, escapeString(batchID))
+func (d *TrinoDestination) deleteAtomicBatchJournalRows(ctx context.Context, journalFQN, batchID, ownerToken string) error {
+	deleteSQL := fmt.Sprintf(`DELETE FROM %s WHERE "batch_id" = %s AND "owner_token" = %s`, journalFQN, escapeString(batchID), escapeString(ownerToken))
 	for attempt := 0; attempt < trinoAtomicJournalConflictRetries; attempt++ {
 		_, err := d.db.ExecContext(ctx, deleteSQL)
 		if err == nil || isTrinoMissingObject(err) {
@@ -1090,7 +1142,7 @@ func (hb *trinoAtomicJournalHeartbeat) stop() {
 	<-hb.stoppedCh
 }
 
-func (d *TrinoDestination) recoverInterruptedAtomicBatchesForCatalog(ctx context.Context, batchCatalog string) error {
+func (d *TrinoDestination) recoverInterruptedAtomicBatchesForCatalog(ctx context.Context, batchCatalog string, hintKeys map[string]struct{}) error {
 	journalFQN := qualifyTrinoTable(batchCatalog, trinoCDCLeaseSchema, trinoCDCBatchJournalTable)
 	expiredSQL := fmt.Sprintf(
 		`SELECT DISTINCT "batch_id" FROM %s WHERE "expires_at_ms" <= CAST(to_unixtime(CURRENT_TIMESTAMP) * 1000 AS BIGINT)`,
@@ -1120,7 +1172,12 @@ func (d *TrinoDestination) recoverInterruptedAtomicBatchesForCatalog(ctx context
 
 		for _, batchID := range batchIDs {
 			if err := d.recoverSingleExpiredAtomicBatch(ctx, batchCatalog, journalFQN, batchID); err != nil {
-				return err
+				// A stuck batch on another target must not fail this unrelated call; any write to that
+				// target settles the batch strictly under its target lock.
+				if d.atomicBatchTouchesTargets(ctx, journalFQN, batchID, hintKeys) {
+					return err
+				}
+				config.Debug("[TRINO] Deferring recovery of CDC atomic batch %s in %s: %v", batchID, batchCatalog, err)
 			}
 		}
 	}
@@ -1280,8 +1337,9 @@ func (d *TrinoDestination) pendingAtomicBatchesForTargets(
 	query := fmt.Sprintf(
 		`SELECT "batch_id", "target_catalog", "target_schema", "target_name",
 		  "expires_at_ms" <= CAST(to_unixtime(CURRENT_TIMESTAMP) * 1000 AS BIGINT)
-		FROM %s WHERE "step_ord" >= 0`,
+		FROM %s WHERE "step_ord" >= 0 AND "owner_token" <> %s`,
 		journalFQN,
+		escapeString(trinoAtomicCommittedOwner),
 	)
 	rows, err := d.db.QueryContext(ctx, query)
 	if err != nil {
@@ -1328,6 +1386,25 @@ func (d *TrinoDestination) pendingAtomicBatchesForTargets(
 	return out, nil
 }
 
+func (d *TrinoDestination) atomicBatchTouchesTargets(ctx context.Context, journalFQN, batchID string, targetKeys map[string]struct{}) bool {
+	if len(targetKeys) == 0 {
+		return false
+	}
+	entries, err := d.loadAtomicBatchJournalEntries(ctx, journalFQN, batchID)
+	if err != nil {
+		return true
+	}
+	for _, e := range entries {
+		if e.stepOrd < 0 {
+			continue
+		}
+		if _, ok := targetKeys[destination.CDCTargetKey(strings.ToLower(e.targetCatalog), strings.ToLower(e.targetSchema), strings.ToLower(e.targetName))]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *TrinoDestination) recoverSingleExpiredAtomicBatch(ctx context.Context, batchCatalog, journalFQN, batchID string) error {
 	return d.recoverSingleExpiredAtomicBatchHolding(ctx, batchCatalog, journalFQN, batchID, nil)
 }
@@ -1342,6 +1419,15 @@ func (d *TrinoDestination) recoverSingleExpiredAtomicBatchHolding(
 	entries, err := d.loadAtomicBatchJournalEntries(ctx, journalFQN, batchID)
 	if err != nil || len(entries) == 0 {
 		return err
+	}
+	if !slices.ContainsFunc(entries, func(e trinoAtomicJournalEntry) bool { return e.ownerToken != trinoAtomicCommittedOwner }) {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := d.deleteAtomicBatchJournalRows(cleanupCtx, journalFQN, batchID, trinoAtomicCommittedOwner); err != nil {
+			return err
+		}
+		d.dropAtomicBatchStagingTables(cleanupCtx, batchCatalog, entries)
+		return nil
 	}
 
 	lockTables := make([]string, 0, len(entries))
@@ -1363,7 +1449,11 @@ func (d *TrinoDestination) recoverSingleExpiredAtomicBatchHolding(
 		defer func() { _ = releaseLocks() }()
 	}
 
-	claimed, err := d.claimExpiredAtomicBatchJournal(ctx, journalFQN, batchID)
+	recoveryToken, err := generateTrinoAtomicHex(12)
+	if err != nil {
+		return err
+	}
+	claimed, err := d.claimExpiredAtomicBatchJournal(ctx, journalFQN, batchID, recoveryToken)
 	if err != nil {
 		return fmt.Errorf("claim expired Trino CDC atomic batch %s: %w", batchID, err)
 	}
@@ -1380,26 +1470,30 @@ func (d *TrinoDestination) recoverSingleExpiredAtomicBatchHolding(
 		if entry.stepOrd < 0 {
 			continue
 		}
-		if err := d.restoreAtomicTargetEntry(ctx, batchCatalog, entry); err != nil {
+		if err := d.restoreAtomicTargetEntry(ctx, batchCatalog, entry, true); err != nil {
 			return err
 		}
 	}
 
-	if err := d.deleteAtomicBatchJournalRows(ctx, journalFQN, batchID); err != nil {
+	if err := d.deleteAtomicBatchJournalRows(ctx, journalFQN, batchID, recoveryToken); err != nil {
 		return err
 	}
 
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
+	d.dropAtomicBatchStagingTables(cleanupCtx, batchCatalog, entries)
+	return nil
+}
+
+func (d *TrinoDestination) dropAtomicBatchStagingTables(ctx context.Context, batchCatalog string, entries []trinoAtomicJournalEntry) {
 	for _, entry := range entries {
 		if entry.backupName != "" {
-			_, _ = d.db.ExecContext(cleanupCtx, "DROP TABLE IF EXISTS "+qualifyTrinoTable(batchCatalog, trinoCDCLeaseSchema, entry.backupName))
+			_, _ = d.db.ExecContext(ctx, "DROP TABLE IF EXISTS "+qualifyTrinoTable(batchCatalog, trinoCDCLeaseSchema, entry.backupName))
 		}
 		if entry.shadowName != "" {
-			_, _ = d.db.ExecContext(cleanupCtx, "DROP TABLE IF EXISTS "+qualifyTrinoTable(batchCatalog, trinoCDCLeaseSchema, entry.shadowName))
+			_, _ = d.db.ExecContext(ctx, "DROP TABLE IF EXISTS "+qualifyTrinoTable(batchCatalog, trinoCDCLeaseSchema, entry.shadowName))
 		}
 	}
-	return nil
 }
 
 func (d *TrinoDestination) loadAtomicBatchJournalEntries(
@@ -1460,8 +1554,14 @@ func (d *TrinoDestination) restoreAtomicTargetEntry(
 	ctx context.Context,
 	batchCatalog string,
 	entry trinoAtomicJournalEntry,
+	awaitPublish bool,
 ) error {
 	ctx = context.WithValue(ctx, atomicRecoveryCtxKey{}, true)
+	if awaitPublish {
+		if err := d.awaitAtomicPublishSettled(ctx, entry.batchID, entry.stepOrd); err != nil {
+			return err
+		}
+	}
 	targetFQN := qualifyTrinoTable(entry.targetCatalog, entry.targetSchema, entry.targetName)
 	backupFQN := qualifyTrinoTable(batchCatalog, trinoCDCLeaseSchema, entry.backupName)
 	backupPred := trinoIncarnationExistsPredicate(batchCatalog, trinoCDCLeaseSchema, entry.backupName, entry.backupMarker)
@@ -1665,18 +1765,18 @@ func (d *TrinoDestination) refuseOrSkipForeignAdvancedRestore(
 }
 
 // snapshotMatchesAtomicShadow confirms a candidate publish snapshot holds exactly the batch's shadow
-// rows, so an unrelated commit that merely shares the parent snapshot is never mistaken for it. When
-// the shadow is gone or the rows cannot be compared (non-comparable column types), lineage alone decides.
+// rows, so an unrelated commit that merely shares the parent snapshot is never mistaken for it. Without
+// a shadow to compare against, the snapshot is not proven to be the batch's.
 func (d *TrinoDestination) snapshotMatchesAtomicShadow(ctx context.Context, batchCatalog string, entry trinoAtomicJournalEntry, snapshotID int64) (bool, error) {
 	if entry.shadowName == "" {
-		return true, nil
+		return false, nil
 	}
 	shadowSpecs, err := d.readTrinoSwapColumnSpecs(ctx, batchCatalog, trinoCDCLeaseSchema, entry.shadowName)
 	if err != nil {
 		return false, err
 	}
 	if len(shadowSpecs) == 0 {
-		return true, nil
+		return false, nil
 	}
 	cols := make([]string, len(shadowSpecs))
 	for i, spec := range shadowSpecs {
@@ -1689,8 +1789,7 @@ func (d *TrinoDestination) snapshotMatchesAtomicShadow(ctx context.Context, batc
 		cols,
 	)
 	if err != nil {
-		config.Debug("[TRINO] Could not compare publish snapshot %d with shadow %s, relying on lineage: %v", snapshotID, entry.shadowName, err)
-		return true, nil
+		return false, err
 	}
 	return same, nil
 }

@@ -43,7 +43,17 @@ func (d *TrinoDestination) mergeCDC(ctx context.Context, opts destination.MergeO
 		return err
 	}
 	incarnationPred := trinoIncarnationExistsPredicate(meta.catalog, meta.schemaName, meta.tableName, marker)
+	snapGuard, err := d.trinoSnapshotAbortGuard(ctx, meta)
+	if err != nil {
+		return err
+	}
+	if snapGuard != "" {
+		incarnationPred += " AND " + snapGuard
+	}
 	if err := d.mergeCDCLocked(ctx, opts, incarnationPred, verifyLocks); err != nil {
+		if strings.Contains(err.Error(), trinoCDCIncarnationGuardSentinel) {
+			return fmt.Errorf("trino CDC target %q snapshot changed concurrently before merge: %w", opts.TargetTable, err)
+		}
 		return err
 	}
 	return d.checkGuardedCDCIncarnation(ctx, opts.TargetTable, opts.CDCExpectedIncarnation, marker)
