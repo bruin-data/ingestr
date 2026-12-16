@@ -615,8 +615,15 @@ func (d *DatabricksDestination) parkUnownedTable(ctx context.Context, table, bas
 }
 
 // isDescribeSectionRow reports whether a DESCRIBE TABLE row ends the column
-// list (a blank row or a "# Partition Information"-style header). A real
-// column whose name merely starts with '#' always carries a data type.
+// list: a blank row, a "# Partition Information"-style header (no data type),
+// or the "# col_name | data_type" sub-header. A real column whose name merely
+// starts with '#' always carries its own data type.
 func isDescribeSectionRow(name, dataType string) bool {
-	return name == "" || strings.HasPrefix(name, "# ") || (strings.HasPrefix(name, "#") && dataType == "")
+	if name == "" {
+		return true
+	}
+	if !strings.HasPrefix(name, "#") {
+		return false
+	}
+	return dataType == "" || (name == "# col_name" && strings.EqualFold(dataType, "data_type"))
 }
