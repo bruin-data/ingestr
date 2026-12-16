@@ -758,3 +758,34 @@ func TestBuildEnsureSchemaSQLEscapesDynamicSQL(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildEnsureSchemaSQLInTargetWarehouse(t *testing.T) {
+	want := "IF NOT EXISTS (SELECT * FROM [other_wh].sys.schemas WHERE name = N'O''Brien') EXEC [other_wh].sys.sp_executesql N'CREATE SCHEMA [O''Brien]'"
+	if got := buildEnsureSchemaSQLIn("[other_wh].", "O'Brien"); got != want {
+		t.Fatalf("buildEnsureSchemaSQLIn = %q, want %q", got, want)
+	}
+}
+
+func TestPrepareTableCreatesSchemaInTargetWarehouse(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	tableSchema := &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}}
+	mock.ExpectExec(regexp.QuoteMeta("IF NOT EXISTS (SELECT * FROM [other_wh].sys.schemas WHERE name = N'sales') EXEC [other_wh].sys.sp_executesql N'CREATE SCHEMA [sales]'")).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(`CREATE TABLE`).WillReturnResult(sqlmock.NewResult(0, 0))
+
+	dest := &FabricDestination{db: db, database: "wh"}
+	if err := dest.PrepareTable(context.Background(), destination.PrepareOptions{
+		Table:  "other_wh.sales.orders",
+		Schema: tableSchema,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
