@@ -239,17 +239,22 @@ func (d *FabricDestination) ensureSchemaExists(ctx context.Context, schemaName s
 		return nil
 	}
 
-	createSchemaSQL := fmt.Sprintf(
-		"IF NOT EXISTS (SELECT * FROM sys.schemas WHERE name = '%s') EXEC('CREATE SCHEMA [%s]')",
-		strings.ReplaceAll(schemaName, "'", "''"),
-		strings.ReplaceAll(schemaName, "]", "]]"),
-	)
+	createSchemaSQL := buildEnsureSchemaSQL(schemaName)
 	if _, err := d.db.ExecContext(ctx, createSchemaSQL); err != nil {
 		config.LogFailedQuery(createSchemaSQL, err)
 		return fmt.Errorf("failed to create schema %s: %w", schemaName, err)
 	}
 	config.Debug("[Fabric] Ensured schema exists: %s", schemaName)
 	return nil
+}
+
+func buildEnsureSchemaSQL(schemaName string) string {
+	createSchema := "CREATE SCHEMA [" + strings.ReplaceAll(schemaName, "]", "]]") + "]"
+	return fmt.Sprintf(
+		"IF NOT EXISTS (SELECT * FROM sys.schemas WHERE name = '%s') EXEC('%s')",
+		strings.ReplaceAll(schemaName, "'", "''"),
+		strings.ReplaceAll(createSchema, "'", "''"),
+	)
 }
 
 func parseTableName(table string) (string, string) {

@@ -745,3 +745,16 @@ func TestNormalizeSchemaEvolutionSourceColumnPrimaryKeyBounds(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildEnsureSchemaSQLEscapesDynamicSQL(t *testing.T) {
+	cases := map[string]string{
+		"Sales":                 "IF NOT EXISTS (SELECT * FROM sys.schemas WHERE name = 'Sales') EXEC('CREATE SCHEMA [Sales]')",
+		"O'Brien":               "IF NOT EXISTS (SELECT * FROM sys.schemas WHERE name = 'O''Brien') EXEC('CREATE SCHEMA [O''Brien]')",
+		"x]') DROP TABLE t; --": "IF NOT EXISTS (SELECT * FROM sys.schemas WHERE name = 'x]'') DROP TABLE t; --') EXEC('CREATE SCHEMA [x]]'') DROP TABLE t; --]')",
+	}
+	for schemaName, want := range cases {
+		if got := buildEnsureSchemaSQL(schemaName); got != want {
+			t.Fatalf("buildEnsureSchemaSQL(%q) = %q, want %q", schemaName, got, want)
+		}
+	}
+}
