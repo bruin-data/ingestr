@@ -345,11 +345,17 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 				vals[i] = srcAlias + "." + qCol
 				continue
 			}
+			// A tombstone-only key has no active image; fall back to the
+			// delete image (MySQL/MSSQL carry the full before-row).
 			if hasUnchanged {
 				qValAlias := destination.QuoteIdentifier(valueAliasByCol[col])
-				vals[i] = qValAlias + "." + qCol
+				if payloadFromActive {
+					vals[i] = fmt.Sprintf("CASE WHEN la.%s IS NULL THEN %s.%s ELSE %s.%s END", firstPKQuoted, srcAlias, qCol, qValAlias, qCol)
+				} else {
+					vals[i] = qValAlias + "." + qCol
+				}
 			} else if payloadFromActive {
-				vals[i] = "la." + qCol
+				vals[i] = fmt.Sprintf("CASE WHEN la.%s IS NULL THEN %s.%s ELSE la.%s END", firstPKQuoted, srcAlias, qCol, qCol)
 			} else {
 				vals[i] = srcAlias + "." + qCol
 			}

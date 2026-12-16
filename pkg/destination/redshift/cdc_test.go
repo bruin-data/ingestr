@@ -3019,3 +3019,13 @@ func TestRedshiftCanonicalCDCTargetDistinguishesDottedComponents(t *testing.T) {
 	require.NotEqual(t, a, b)
 	require.Equal(t, `"a.b"."c"`, a)
 }
+
+func TestRedshiftSoftDeleteTombstoneInsertKeepsDeleteImage(t *testing.T) {
+	base := []string{"id", "name", destination.CDCLSNColumn, destination.CDCDeletedColumn, destination.CDCSyncedAtColumn}
+	stmts := buildCDCMergeStatements(`"public"."stg"`, `"public"."dst"`, destination.MergeOptions{PrimaryKeys: []string{"id"}, Columns: base})
+	require.Contains(t, stmts[2], `CASE WHEN la."id" IS NULL THEN latest."name" ELSE la."name" END`)
+
+	withUnchanged := append(append([]string{}, base...), destination.CDCUnchangedColsColumn)
+	stmts = buildCDCMergeStatements(`"public"."stg"`, `"public"."dst"`, destination.MergeOptions{PrimaryKeys: []string{"id"}, Columns: withUnchanged})
+	require.Contains(t, stmts[2], `CASE WHEN la."id" IS NULL THEN latest."name" ELSE "__ingestr_v_0"."name" END`)
+}
