@@ -498,6 +498,41 @@ func TestClaimCDCTargetAndLatePrepare(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
+	t.Run("ClaimAndPrepareEmptyCDCTarget fails closed when the existing claim cannot be read", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+
+		target, err := d.CanonicalCDCTarget(t.Context(), "analytics.orders")
+		require.NoError(t, err)
+		markerName := "cdc_claim_" + destination.CDCTargetKeyDigest(target)
+		claim := destination.CDCTargetClaim{
+			DestinationTable: "analytics.orders",
+			ConnectorID:      "conn-1",
+			SourceTable:      "public.orders",
+		}
+
+		// Target does not exist yet
+		mock.ExpectQuery(`FROM "iceberg".information_schema.tables`).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT MAX\(owner_id\) FROM "iceberg"."_bruin_staging"."` + markerName + `"`).
+			WillReturnError(errors.New("Error reading response: connection reset by peer"))
+
+		cdcSchema := &schema.TableSchema{Columns: []schema.Column{
+			{Name: "id", DataType: schema.TypeInt64},
+			{Name: destination.CDCLSNColumn, DataType: schema.TypeString},
+			{Name: destination.CDCDeletedColumn, DataType: schema.TypeBoolean},
+			{Name: destination.CDCSyncedAtColumn, DataType: schema.TypeTimestampTZ},
+		}}
+		_, err = d.ClaimAndPrepareEmptyCDCTarget(t.Context(), "_bruin_staging._ingestr_cdc_targets", claim, destination.PrepareOptions{
+			Table:  "analytics.orders",
+			Schema: cdcSchema,
+		})
+		require.ErrorContains(t, err, "read Trino CDC target claim marker")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
 	t.Run("ClaimAndPrepareEmptyCDCTarget keeps the claim when a successor already created the target", func(t *testing.T) {
 		t.Parallel()
 		db, mock, err := sqlmock.New()

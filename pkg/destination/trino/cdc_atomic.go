@@ -1609,7 +1609,10 @@ func (d *TrinoDestination) restoreAtomicTargetEntry(
 			if incErr != nil {
 				return incErr
 			}
-			if !exists || actualInc != entry.expectedIncarnation {
+			if !exists {
+				return d.confirmTrinoTableAbsent(ctx, targetFQN)
+			}
+			if actualInc != entry.expectedIncarnation {
 				return nil
 			}
 		} else {
@@ -1618,7 +1621,7 @@ func (d *TrinoDestination) restoreAtomicTargetEntry(
 				return metaErr
 			}
 			if !exists {
-				return nil
+				return d.confirmTrinoTableAbsent(ctx, targetFQN)
 			}
 			if entry.targetMarker != "" && trinoIncarnationMarker(meta.tableComment) != entry.targetMarker {
 				return nil
@@ -1788,6 +1791,20 @@ func (d *TrinoDestination) isAtomicBatchPublishSnapshot(
 // publish. If its rows already equal the pre-image backup (for example, a previous rollback attempt
 // completed but could not clear the journal), there is nothing to restore; otherwise rolling back
 // would destroy the newer commit, so recovery stops and asks for operator action.
+// confirmTrinoTableAbsent distinguishes a dropped target from one this session merely cannot see in
+// information_schema, so restore never treats a hidden target as gone and discards its backup.
+func (d *TrinoDestination) confirmTrinoTableAbsent(ctx context.Context, fqn string) error {
+	rows, err := d.db.QueryContext(ctx, "SELECT 1 FROM "+fqn+" WHERE FALSE")
+	if err == nil {
+		_ = rows.Close()
+		return fmt.Errorf("trino CDC atomic batch target %s exists but is not visible in information_schema; refusing to discard its rollback backup", fqn)
+	}
+	if isTrinoMissingObject(err) {
+		return nil
+	}
+	return fmt.Errorf("confirm Trino CDC atomic batch target %s is absent: %w", fqn, err)
+}
+
 func (d *TrinoDestination) refuseOrSkipForeignAdvancedRestore(
 	ctx context.Context,
 	batchCatalog string,

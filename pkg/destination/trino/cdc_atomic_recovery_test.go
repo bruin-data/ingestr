@@ -2,6 +2,7 @@ package trino
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"regexp"
 	"strconv"
@@ -514,4 +515,53 @@ func TestRestoreAtomicTargetEntry_WithoutSnapshotRefsRequiresShadowMatch(t *test
 		require.NoError(t, d.restoreAtomicTargetEntry(t.Context(), "iceberg", entry, false))
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
+}
+
+func TestRestoreAtomicTargetEntry_HiddenTargetIsNotTreatedAsDropped(t *testing.T) {
+	t.Parallel()
+
+	marker := "dededededededededededededededede"
+	entry := trinoAtomicJournalEntry{
+		batchID: "hidden", stepOrd: 0, ownerToken: "own",
+		targetTable: "analytics.t1", targetCatalog: "iceberg", targetSchema: "analytics", targetName: "t1",
+		expectedIncarnation: trinoTableIncarnation("iceberg", "analytics", "t1", marker), targetMarker: marker,
+		hasRefs: true, hasPreSnapshot: true, preSnapshotID: 101,
+		backupName: "__ingestr_cdc_bak_1_hidden_0", backupMarker: marker, shadowName: "__ingestr_cdc_shd_1_hidden_0",
+	}
+	probeSQL := regexp.QuoteMeta(`SELECT 1 FROM "iceberg"."analytics"."t1" WHERE FALSE`)
+
+	for _, tc := range []struct {
+		name    string
+		probe   func(*sqlmock.ExpectedQuery)
+		wantErr string
+	}{
+		{"target visible to queries but not to metadata is refused", func(q *sqlmock.ExpectedQuery) {
+			q.WillReturnRows(sqlmock.NewRows([]string{"one"}))
+		}, "not visible in information_schema"},
+		{"probe failure is surfaced", func(q *sqlmock.ExpectedQuery) {
+			q.WillReturnError(errors.New("Access Denied: Cannot select from table analytics.t1"))
+		}, "confirm Trino CDC atomic batch target"},
+		{"truly dropped target is skipped", func(q *sqlmock.ExpectedQuery) {
+			q.WillReturnError(errors.New("TABLE_NOT_FOUND: Table 'iceberg.analytics.t1' does not exist"))
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+
+			mock.ExpectQuery(`FROM "iceberg".information_schema.tables`).WillReturnError(sql.ErrNoRows)
+			tc.probe(mock.ExpectQuery(probeSQL))
+
+			err = d.restoreAtomicTargetEntry(t.Context(), "iceberg", entry, false)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }

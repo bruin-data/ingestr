@@ -708,7 +708,11 @@ func (d *TrinoDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Context, cl
 	}
 	markerFQN := qualifyTrinoTable(markerCatalog, markerSchema, markerName)
 	var existingOwner sql.NullString
-	claimExisted := d.db.QueryRowContext(ctx, "SELECT MAX(owner_id) FROM "+markerFQN).Scan(&existingOwner) == nil && existingOwner.Valid
+	lookupErr := d.db.QueryRowContext(ctx, "SELECT MAX(owner_id) FROM "+markerFQN).Scan(&existingOwner)
+	if lookupErr != nil && !isTrinoMissingObject(lookupErr) {
+		return "", fmt.Errorf("read Trino CDC target claim marker %s: %w", markerFQN, lookupErr)
+	}
+	claimExisted := lookupErr == nil && existingOwner.Valid
 
 	if err := d.ClaimCDCTarget(ctx, claimTable, claim); err != nil {
 		return "", err
