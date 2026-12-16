@@ -27,6 +27,8 @@ type TrinoDestination struct {
 	jsonType                jsonTypeMode
 	transactions            *transactionRegistry
 	newLeaseToken           func() (string, error)
+	newIncarnationMarker    func() (string, error)
+	newRecoveryToken        func() (string, error)
 	afterSwapPrecheck       func()
 	atomicRecoveryEnabled   bool
 	atomicJournalTTL        time.Duration
@@ -504,6 +506,10 @@ func (d *TrinoDestination) swapTableConditionally(ctx context.Context, opts dest
 		return err
 	}
 
+	hasRefs, hasSnap, snapID, err := d.readTrinoMainSnapshotRef(ctx, targetMeta.catalog, targetMeta.schemaName, targetMeta.tableName)
+	if err != nil {
+		return err
+	}
 	if err := verifyLocks(); err != nil {
 		return err
 	}
@@ -517,10 +523,6 @@ func (d *TrinoDestination) swapTableConditionally(ctx context.Context, opts dest
 	guardPred := trinoIncarnationExistsPredicate(targetMeta.catalog, targetMeta.schemaName, targetMeta.tableName, targetMarker)
 	if stagingPred != "" {
 		guardPred += " AND " + stagingPred
-	}
-	hasRefs, hasSnap, snapID, err := d.readTrinoMainSnapshotRef(ctx, targetMeta.catalog, targetMeta.schemaName, targetMeta.tableName)
-	if err != nil {
-		return err
 	}
 	if refPred := trinoSnapshotRefPredicate(targetMeta.catalog, targetMeta.schemaName, targetMeta.tableName, hasRefs, hasSnap, snapID); refPred != "" {
 		guardPred += " AND " + refPred

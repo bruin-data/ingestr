@@ -539,6 +539,7 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 			schema:                "analytics",
 			atomicRecoveryEnabled: true,
 			newLeaseToken:         deterministicTokenGen("rec-tok-1", "rec-tok-2", "rec-tok-3", "rec-tok-4"),
+			newRecoveryToken:      deterministicTokenGen("rtok1", "rtok2"),
 		}
 
 		journalCols := []string{
@@ -584,8 +585,8 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 			WillReturnResult(sqlmock.NewResult(0, 2))
 		mock.ExpectQuery(`FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).
 			WillReturnRows(sqlmock.NewRows(journalCols).
-				AddRow("crashed-b2", int64(1), "own2", "analytics.t2", "iceberg", "analytics", "t2", inc2, m2, true, true, int64(202), "__ingestr_cdc_bak_b2_1", bakMarker, "__ingestr_cdc_shd_b2_1").
-				AddRow("crashed-b2", int64(0), "own2", "analytics.t1", "iceberg", "analytics", "t1", inc1, m1, true, true, int64(101), "__ingestr_cdc_bak_b2_0", bakMarker, "__ingestr_cdc_shd_b2_0"))
+				AddRow("crashed-b2", int64(1), "rtok2", "analytics.t2", "iceberg", "analytics", "t2", inc2, m2, true, true, int64(202), "__ingestr_cdc_bak_b2_1", bakMarker, "__ingestr_cdc_shd_b2_1").
+				AddRow("crashed-b2", int64(0), "rtok2", "analytics.t1", "iceberg", "analytics", "t1", inc1, m1, true, true, int64(101), "__ingestr_cdc_bak_b2_0", bakMarker, "__ingestr_cdc_shd_b2_0"))
 
 		// step_ord 1 (t2): still at pre_snapshot_id 202 -> skipped!
 		expectPublishSettled(mock)
@@ -771,6 +772,7 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 			schema:                "analytics",
 			atomicRecoveryEnabled: true,
 			newLeaseToken:         deterministicTokenGen("cat-tok-1"),
+			newRecoveryToken:      deterministicTokenGen("rtok-cat"),
 		}
 
 		journalCols := []string{
@@ -798,7 +800,7 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(`FROM "lakehouse"."_bruin_staging"."__ingestr_cdc_batch_journal"`).
 			WillReturnRows(sqlmock.NewRows(journalCols).
-				AddRow("othercat-b1", int64(0), "own-cat", "lakehouse.analytics.t1", "lakehouse", "analytics", "t1", inc1, m1, true, true, int64(301), "__ingestr_cdc_bak_other_0", bakMarker, "__ingestr_cdc_shd_other_0"))
+				AddRow("othercat-b1", int64(0), "rtok-cat", "lakehouse.analytics.t1", "lakehouse", "analytics", "t1", inc1, m1, true, true, int64(301), "__ingestr_cdc_bak_other_0", bakMarker, "__ingestr_cdc_shd_other_0"))
 
 		expectPublishSettled(mock)
 		expectIncarnationLookup(mock, "lakehouse", "analytics", "t1", true, trinoIncarnationCommentPrefix+m1)

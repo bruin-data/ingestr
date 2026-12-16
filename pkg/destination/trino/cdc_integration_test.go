@@ -796,6 +796,35 @@ func TestTrinoCDCIntegration(t *testing.T) {
 		).Scan(&raceComment))
 		require.Equal(t, "external-owner", raceComment)
 
+		// A successor commit that lands after the final lease check must not be taken as the swap's baseline.
+		succTarget := "cdc_it.successor_swap_target"
+		succStage := "_bruin_staging.successor_swap_stage"
+		require.NoError(t, dest.PrepareTable(ctx, destination.PrepareOptions{Table: succTarget, Schema: &schema.TableSchema{Columns: cols}, DropFirst: true}))
+		require.NoError(t, dest.PrepareTable(ctx, destination.PrepareOptions{Table: succStage, Schema: &schema.TableSchema{Columns: cols}, DropFirst: true}))
+		succInc, _, err := dest.EnsureCDCTargetIncarnation(ctx, succTarget)
+		require.NoError(t, err)
+		require.NoError(t, dest.Exec(ctx, `INSERT INTO "iceberg"."cdc_it"."successor_swap_target" VALUES (1, 'old-row', '001', false, CURRENT_TIMESTAMP)`))
+		require.NoError(t, dest.Exec(ctx, `INSERT INTO "iceberg"."_bruin_staging"."successor_swap_stage" VALUES (2, 'stale-refresh', '010', false, CURRENT_TIMESTAMP)`))
+		succStgInc, succResInc, err := dest.CDCConditionalSwapIncarnations(ctx, succTarget, succStage)
+		require.NoError(t, err)
+		dest.afterSwapPrecheck = func() {
+			_ = dest.Exec(ctx, `INSERT INTO "iceberg"."cdc_it"."successor_swap_target" VALUES (3, 'successor-commit', '090', false, CURRENT_TIMESTAMP)`)
+		}
+		err = dest.SwapTable(ctx, destination.SwapOptions{
+			TargetTable:                   succTarget,
+			StagingTable:                  succStage,
+			CDCExpectedIncarnation:        succInc,
+			CDCExpectedStagingIncarnation: succStgInc,
+			CDCExpectedResultIncarnation:  succResInc,
+			Schema:                        &schema.TableSchema{Columns: cols},
+		})
+		dest.afterSwapPrecheck = nil
+		require.Error(t, err)
+		var succCount, succRows int
+		require.NoError(t, dest.db.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE id = 3) FROM "iceberg"."cdc_it"."successor_swap_target"`).Scan(&succCount, &succRows))
+		require.Equal(t, 2, succCount)
+		require.Equal(t, 1, succRows, "the successor's commit must survive a stale conditional swap")
+
 		// Absent-target conditional SwapTable also refuses to overwrite a table created after precheck.
 		absentTarget := "cdc_it.absent_race_target"
 		absentStage := "_bruin_staging.absent_race_stage"
@@ -1234,6 +1263,28 @@ func TestTrinoCDCIntegration(t *testing.T) {
 		require.Zero(t, uncommittedCount, "t2's staged CDC row must not have published after snapshot conflict")
 		require.NoError(t, dest.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).Scan(&journalRemaining))
 		require.Zero(t, journalRemaining)
+
+		// 4b2) A batch claimed by crash recovery after one step published never publishes its later steps.
+		require.NoError(t, dest.PrepareTable(ctx, destination.PrepareOptions{Table: s1, Schema: &schema.TableSchema{Columns: cols}, DropFirst: true}))
+		require.NoError(t, dest.Exec(ctx, `INSERT INTO "iceberg"."_bruin_staging"."atomic_s1" VALUES (67, 'claimed-batch-t1', '046', false, CURRENT_TIMESTAMP)`))
+		require.NoError(t, dest.PrepareTable(ctx, destination.PrepareOptions{Table: s2, Schema: &schema.TableSchema{Columns: cols}, DropFirst: true}))
+		require.NoError(t, dest.Exec(ctx, `INSERT INTO "iceberg"."_bruin_staging"."atomic_s2" VALUES (13, 'claimed-batch-t2', '046', false, CURRENT_TIMESTAMP)`))
+		dest.beforeAtomicPublishStep = func(step int, _ string) error {
+			if step == 1 {
+				return dest.Exec(ctx, `UPDATE "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal" SET "owner_token" = 'recovery-claimed' WHERE "owner_token" <> 'committed'`)
+			}
+			return nil
+		}
+		err = dest.MergeCDCTablesAtomically(ctx, []destination.CDCAtomicTableMerge{
+			{Options: destination.MergeOptions{TargetTable: t1, StagingTable: s1, PrimaryKeys: []string{"id"}, Columns: colNames, CDCExpectedIncarnation: inc1}},
+			{Options: destination.MergeOptions{TargetTable: t2, StagingTable: s2, PrimaryKeys: []string{"id"}, Columns: colNames, CDCExpectedIncarnation: inc2}},
+		})
+		dest.beforeAtomicPublishStep = nil
+		require.ErrorContains(t, err, "snapshot or physical incarnation changed")
+		var claimedT2 int
+		require.NoError(t, dest.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "iceberg"."cdc_it"."atomic_t2" WHERE id = 13`).Scan(&claimedT2))
+		require.Zero(t, claimedT2, "a step journaled after recovery claimed the batch must not publish")
+		require.NoError(t, dest.Exec(ctx, `DELETE FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal" WHERE "owner_token" = 'recovery-claimed'`))
 
 		// 4c) Stale unreferenced Phase-1 orphan bak_/shd_ tables are swept on entrypoint while fresh tables are preserved!
 		oldOrphanMS := time.Now().Add(-10 * time.Minute).UnixMilli()

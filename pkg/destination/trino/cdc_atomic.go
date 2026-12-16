@@ -496,11 +496,11 @@ func (d *TrinoDestination) MergeCDCTablesAtomically(ctx context.Context, merges 
 			}
 			journaledSteps[plan.index] = true
 
-			publishGuards := make([]string, 0, 3)
+			publishGuards := make([]string, 0, 4)
 			if plan.incarnationPred != "" {
 				publishGuards = append(publishGuards, plan.incarnationPred)
 			}
-			publishGuards = append(publishGuards, plan.shadowPred)
+			publishGuards = append(publishGuards, plan.shadowPred, trinoAtomicBatchOwnedPredicate(journalFQN, batchID, ownerToken))
 			if refPred := trinoSnapshotRefPredicate(plan.catalog, plan.schemaName, plan.tableName, plan.hasRefs, plan.hasPreSnapshot, plan.preSnapshotID); refPred != "" {
 				publishGuards = append(publishGuards, refPred)
 			}
@@ -675,7 +675,8 @@ func (d *TrinoDestination) commitAtomicBatchJournal(ctx context.Context, journal
 func (d *TrinoDestination) claimExpiredAtomicBatchJournal(ctx context.Context, journalFQN, batchID, recoveryToken string) (int64, error) {
 	updateSQL := fmt.Sprintf(
 		`UPDATE %s SET "owner_token" = %s, "expires_at_ms" = CAST(to_unixtime(CURRENT_TIMESTAMP) * 1000 AS BIGINT) + BIGINT '%d'
-		WHERE "batch_id" = %s AND "owner_token" <> %s AND "expires_at_ms" <= CAST(to_unixtime(CURRENT_TIMESTAMP) * 1000 AS BIGINT)`,
+		WHERE "batch_id" = %[4]s AND "owner_token" <> %[5]s
+		AND (SELECT MAX("expires_at_ms") FROM %[1]s WHERE "batch_id" = %[4]s AND "owner_token" <> %[5]s) <= CAST(to_unixtime(CURRENT_TIMESTAMP) * 1000 AS BIGINT)`,
 		journalFQN,
 		escapeString(recoveryToken),
 		d.effectiveAtomicJournalTTL().Milliseconds(),
@@ -683,6 +684,18 @@ func (d *TrinoDestination) claimExpiredAtomicBatchJournal(ctx context.Context, j
 		escapeString(trinoAtomicCommittedOwner),
 	)
 	return d.execTrinoJournalUpdateCounted(ctx, updateSQL, batchID)
+}
+
+// trinoAtomicBatchOwnedPredicate holds while the batch's placeholder journal row still belongs to
+// ownerToken. Recovery claims every row of a batch, so a publish issued after a claim aborts.
+func trinoAtomicBatchOwnedPredicate(journalFQN, batchID, ownerToken string) string {
+	return fmt.Sprintf(
+		`EXISTS (SELECT 1 FROM %s WHERE "batch_id" = %s AND "step_ord" = BIGINT '%d' AND "owner_token" = %s)`,
+		journalFQN,
+		escapeString(batchID),
+		trinoAtomicJournalPlaceholderStep,
+		escapeString(ownerToken),
+	)
 }
 
 func trinoAtomicPublishTag(batchID string, step int) string {
@@ -1430,6 +1443,7 @@ func (d *TrinoDestination) recoverSingleExpiredAtomicBatchHolding(
 		return nil
 	}
 
+	entriesBeforeClaim := entries
 	lockTables := make([]string, 0, len(entries))
 	for _, e := range entries {
 		if e.stepOrd < 0 {
@@ -1449,7 +1463,12 @@ func (d *TrinoDestination) recoverSingleExpiredAtomicBatchHolding(
 		defer func() { _ = releaseLocks() }()
 	}
 
-	recoveryToken, err := generateTrinoAtomicHex(12)
+	var recoveryToken string
+	if d.newRecoveryToken != nil {
+		recoveryToken, err = d.newRecoveryToken()
+	} else {
+		recoveryToken, err = generateTrinoAtomicHex(12)
+	}
 	if err != nil {
 		return err
 	}
@@ -1464,6 +1483,24 @@ func (d *TrinoDestination) recoverSingleExpiredAtomicBatchHolding(
 	entries, err = d.loadAtomicBatchJournalEntries(ctx, journalFQN, batchID)
 	if err != nil || len(entries) == 0 {
 		return err
+	}
+	lockedKeys := make(map[string]struct{}, len(heldKeys)+len(lockTables))
+	for key := range heldKeys {
+		lockedKeys[key] = struct{}{}
+	}
+	for _, e := range entriesBeforeClaim {
+		lockedKeys[destination.CDCTargetKey(strings.ToLower(e.targetCatalog), strings.ToLower(e.targetSchema), strings.ToLower(e.targetName))] = struct{}{}
+	}
+	for _, e := range entries {
+		if e.ownerToken != recoveryToken {
+			return fmt.Errorf("trino CDC atomic batch %s was only partially claimed for recovery (step %d is owned by another process); retrying later", batchID, e.stepOrd)
+		}
+		if e.stepOrd < 0 {
+			continue
+		}
+		if _, ok := lockedKeys[destination.CDCTargetKey(strings.ToLower(e.targetCatalog), strings.ToLower(e.targetSchema), strings.ToLower(e.targetName))]; !ok {
+			return fmt.Errorf("trino CDC atomic batch %s gained step %d on an unlocked target during recovery; retrying later", batchID, e.stepOrd)
+		}
 	}
 
 	for _, entry := range entries {
@@ -1590,6 +1627,7 @@ func (d *TrinoDestination) restoreAtomicTargetEntry(
 
 		var curHasSnap bool
 		var curSnapID int64
+		lineageChecked := false
 		if entry.hasRefs {
 			hasRefs, hasSnap, snapID, snapErr := d.readTrinoMainSnapshotRef(ctx, entry.targetCatalog, entry.targetSchema, entry.targetName)
 			if snapErr != nil {
@@ -1601,6 +1639,7 @@ func (d *TrinoDestination) restoreAtomicTargetEntry(
 			curHasSnap = hasSnap
 			curSnapID = snapID
 			if hasRefs {
+				lineageChecked = true
 				ownPublish, ancErr := d.isAtomicBatchPublishSnapshot(ctx, batchCatalog, entry, hasSnap, snapID)
 				if ancErr != nil {
 					return ancErr
@@ -1608,6 +1647,17 @@ func (d *TrinoDestination) restoreAtomicTargetEntry(
 				if !ownPublish {
 					return d.refuseOrSkipForeignAdvancedRestore(ctx, batchCatalog, entry, snapID)
 				}
+			}
+		}
+		if !lineageChecked {
+			// Without snapshot lineage only a target still holding exactly the batch's published rows
+			// is provably the batch's own state.
+			ownPublish, cmpErr := d.targetMatchesAtomicShadow(ctx, batchCatalog, entry, qualifyTrinoTable(entry.targetCatalog, entry.targetSchema, entry.targetName))
+			if cmpErr != nil {
+				return cmpErr
+			}
+			if !ownPublish {
+				return d.refuseOrSkipForeignAdvancedRestore(ctx, batchCatalog, entry, -1)
 			}
 		}
 
@@ -1750,11 +1800,15 @@ func (d *TrinoDestination) refuseOrSkipForeignAdvancedRestore(
 	if err == nil && same {
 		return nil
 	}
+	state := "its current rows are not the batch's published rows"
+	if snapID >= 0 {
+		state = fmt.Sprintf("snapshot %d is not the batch's publish", snapID)
+	}
 	refuseErr := fmt.Errorf(
-		"refusing to roll back Trino CDC target %s for interrupted atomic batch %s: snapshot %d was committed after the batch's publish, so restoring backup %s would discard it; reconcile the target manually, then delete the batch's rows from %s",
+		"refusing to roll back Trino CDC target %s for interrupted atomic batch %s: %s, so restoring backup %s could discard another commit; reconcile the target manually, then delete the batch's rows from %s",
 		targetFQN,
 		entry.batchID,
-		snapID,
+		state,
 		backupFQN,
 		qualifyTrinoTable(batchCatalog, trinoCDCLeaseSchema, trinoCDCBatchJournalTable),
 	)
@@ -1768,6 +1822,15 @@ func (d *TrinoDestination) refuseOrSkipForeignAdvancedRestore(
 // rows, so an unrelated commit that merely shares the parent snapshot is never mistaken for it. Without
 // a shadow to compare against, the snapshot is not proven to be the batch's.
 func (d *TrinoDestination) snapshotMatchesAtomicShadow(ctx context.Context, batchCatalog string, entry trinoAtomicJournalEntry, snapshotID int64) (bool, error) {
+	return d.targetMatchesAtomicShadow(
+		ctx,
+		batchCatalog,
+		entry,
+		fmt.Sprintf("%s FOR VERSION AS OF %d", qualifyTrinoTable(entry.targetCatalog, entry.targetSchema, entry.targetName), snapshotID),
+	)
+}
+
+func (d *TrinoDestination) targetMatchesAtomicShadow(ctx context.Context, batchCatalog string, entry trinoAtomicJournalEntry, targetFrom string) (bool, error) {
 	if entry.shadowName == "" {
 		return false, nil
 	}
@@ -1784,7 +1847,7 @@ func (d *TrinoDestination) snapshotMatchesAtomicShadow(ctx context.Context, batc
 	}
 	same, err := d.trinoRowSetsEqual(
 		ctx,
-		fmt.Sprintf("%s FOR VERSION AS OF %d", qualifyTrinoTable(entry.targetCatalog, entry.targetSchema, entry.targetName), snapshotID),
+		targetFrom,
 		qualifyTrinoTable(batchCatalog, trinoCDCLeaseSchema, entry.shadowName),
 		cols,
 	)

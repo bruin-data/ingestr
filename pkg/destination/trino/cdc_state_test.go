@@ -500,7 +500,7 @@ func TestClaimCDCTargetAndLatePrepare(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		defer func() { _ = db.Close() }()
-		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics", newIncarnationMarker: func() (string, error) { return "abcdef0123456789abcdef0123456789", nil }}
 
 		target, err := d.CanonicalCDCTarget(t.Context(), "analytics.orders")
 		require.NoError(t, err)
@@ -541,6 +541,54 @@ func TestClaimCDCTargetAndLatePrepare(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Equal(t, trinoTableIncarnation("iceberg", "analytics", "orders", marker), inc)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("ClaimAndPrepareEmptyCDCTarget rejects a table replaced after creation", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics", newIncarnationMarker: func() (string, error) { return "abcdef0123456789abcdef0123456789", nil }}
+
+		target, err := d.CanonicalCDCTarget(t.Context(), "analytics.orders")
+		require.NoError(t, err)
+		markerName := "cdc_claim_" + destination.CDCTargetKeyDigest(target)
+		claim := destination.CDCTargetClaim{
+			DestinationTable: "analytics.orders",
+			ConnectorID:      "conn-1",
+			SourceTable:      "public.orders",
+		}
+		owner, err := claim.OwnerID()
+		require.NoError(t, err)
+
+		mock.ExpectQuery(`FROM "iceberg".information_schema.tables`).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT MAX\(owner_id\) FROM "iceberg"."_bruin_staging"."` + markerName + `"`).
+			WillReturnError(errors.New("Table does not exist"))
+		mock.ExpectExec(`CREATE SCHEMA IF NOT EXISTS "iceberg"."_bruin_staging"`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(`CREATE TABLE "iceberg"."_bruin_staging"."` + markerName + `"`).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(`SELECT MAX\(owner_id\) FROM "iceberg"."_bruin_staging"."` + markerName + `"`).
+			WillReturnRows(sqlmock.NewRows([]string{"owner_id"}).AddRow(owner))
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM "iceberg"."_bruin_staging"."_ingestr_cdc_targets"`).
+			WillReturnRows(sqlmock.NewRows([]string{"cnt"}).AddRow(int64(0)))
+		mock.ExpectExec(`INSERT INTO "iceberg"."_bruin_staging"."_ingestr_cdc_targets"`).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(`CREATE SCHEMA IF NOT EXISTS "iceberg"."analytics"`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(`CREATE TABLE "iceberg"."analytics"."orders"`).WillReturnResult(sqlmock.NewResult(0, 0))
+		expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+"99999999999999999999999999999999")
+
+		cdcSchema := &schema.TableSchema{Columns: []schema.Column{
+			{Name: "id", DataType: schema.TypeInt64},
+			{Name: destination.CDCLSNColumn, DataType: schema.TypeString},
+			{Name: destination.CDCDeletedColumn, DataType: schema.TypeBoolean},
+			{Name: destination.CDCSyncedAtColumn, DataType: schema.TypeTimestampTZ},
+		}}
+		inc, err := d.ClaimAndPrepareEmptyCDCTarget(t.Context(), "_bruin_staging._ingestr_cdc_targets", claim, destination.PrepareOptions{
+			Table:  "analytics.orders",
+			Schema: cdcSchema,
+		})
+		require.ErrorContains(t, err, "replaced concurrently")
+		require.Empty(t, inc)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }

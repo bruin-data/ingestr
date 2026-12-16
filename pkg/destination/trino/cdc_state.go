@@ -743,7 +743,11 @@ func (d *TrinoDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Context, cl
 	if err := d.ensureSchemaExists(ctx, catalog, schemaName); err != nil {
 		return "", fmt.Errorf("failed to ensure schema exists: %w", err)
 	}
-	marker, err := generateTrinoIncarnationMarker()
+	generateMarker := generateTrinoIncarnationMarker
+	if d.newIncarnationMarker != nil {
+		generateMarker = d.newIncarnationMarker
+	}
+	marker, err := generateMarker()
 	if err != nil {
 		return "", err
 	}
@@ -786,6 +790,9 @@ func (d *TrinoDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Context, cl
 	}
 	if !exists || incarnation == "" {
 		return "", fmt.Errorf("claimed Trino CDC target %q has no provable physical incarnation", opts.Table)
+	}
+	if incarnation != trinoTableIncarnation(catalog, schemaName, tableName, marker) {
+		return "", fmt.Errorf("claimed Trino CDC target %q was replaced concurrently after it was created", opts.Table)
 	}
 	return incarnation, nil
 }
