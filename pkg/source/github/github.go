@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,8 +36,10 @@ var (
 const (
 	maxPageSize      = 100 // GitHub GraphQL allows up to 100
 	defaultBatchSize = 50
-	rateLimit        = 10
-	rateLimitBurst   = 5
+	// A page of 50 pull requests with reviews, labels and reviewDecision nears GitHub's 10s timeout.
+	pullRequestPageSize = 25
+	rateLimit           = 10
+	rateLimitBurst      = 5
 
 	retryCount   = 5
 	retryMaxWait = 1 * time.Hour // GitHub rate-limit windows reset hourly
@@ -59,6 +63,7 @@ const (
 var supportedTables = []string{
 	"commits",
 	"issues",
+	"pull_request_commits",
 	"pull_requests",
 	"repo_events",
 	"repositories",
@@ -66,9 +71,16 @@ var supportedTables = []string{
 }
 
 var graphQLTables = map[string]bool{
-	"issues":        true,
-	"pull_requests": true,
-	"stargazers":    true,
+	"issues":               true,
+	"pull_request_commits": true,
+	"pull_requests":        true,
+	"stargazers":           true,
+}
+
+var repoListTables = map[string]bool{
+	"commits":              true,
+	"pull_request_commits": true,
+	"pull_requests":        true,
 }
 
 // The fields GitHub's OpenAPI marks as required on every repository list response; the rest are inferred.
@@ -103,8 +115,9 @@ var issueFields = []schema.Column{
 }
 
 var pullRequestFields = []schema.Column{
+	{Name: "repo", DataType: schema.TypeString, Nullable: false},
 	{Name: "number", DataType: schema.TypeInt64, Nullable: false},
-	{Name: "url", DataType: schema.TypeString, Nullable: true},
+	{Name: "url", DataType: schema.TypeString, Nullable: false},
 	{Name: "title", DataType: schema.TypeString, Nullable: true},
 	{Name: "body", DataType: schema.TypeString, Nullable: true},
 	{Name: "author", DataType: schema.TypeJSON, Nullable: true},
@@ -116,6 +129,19 @@ var pullRequestFields = []schema.Column{
 	{Name: "updatedAt", DataType: schema.TypeTimestampTZ, Nullable: true},
 	{Name: "merged", DataType: schema.TypeBoolean, Nullable: true},
 	{Name: "mergedAt", DataType: schema.TypeTimestampTZ, Nullable: true},
+	{Name: "mergedBy", DataType: schema.TypeJSON, Nullable: true},
+	{Name: "isDraft", DataType: schema.TypeBoolean, Nullable: true},
+	{Name: "additions", DataType: schema.TypeInt64, Nullable: true},
+	{Name: "deletions", DataType: schema.TypeInt64, Nullable: true},
+	{Name: "baseRefName", DataType: schema.TypeString, Nullable: true},
+	{Name: "headRefName", DataType: schema.TypeString, Nullable: true},
+	{Name: "reviewDecision", DataType: schema.TypeString, Nullable: true},
+	{Name: "labelsTotalCount", DataType: schema.TypeInt64, Nullable: true},
+	{Name: "labels", DataType: schema.TypeJSON, Nullable: true},
+	{Name: "reviewsTotalCount", DataType: schema.TypeInt64, Nullable: true},
+	{Name: "reviews", DataType: schema.TypeJSON, Nullable: true},
+	{Name: "labelEventsTotalCount", DataType: schema.TypeInt64, Nullable: true},
+	{Name: "labelEvents", DataType: schema.TypeJSON, Nullable: true},
 	{Name: "reactionsTotalCount", DataType: schema.TypeInt64, Nullable: true},
 	{Name: "reactions", DataType: schema.TypeJSON, Nullable: true},
 	{Name: "commentsTotalCount", DataType: schema.TypeInt64, Nullable: true},
@@ -137,6 +163,7 @@ var commitFields = []schema.Column{
 	{Name: "sha", DataType: schema.TypeString, Nullable: false},
 	{Name: "repo", DataType: schema.TypeString, Nullable: false},
 	{Name: "committed_at", DataType: schema.TypeTimestampTZ, Nullable: true},
+	{Name: "branch", DataType: schema.TypeString, Nullable: true},
 	{Name: "node_id", DataType: schema.TypeString, Nullable: true},
 	{Name: "commit", DataType: schema.TypeJSON, Nullable: true},
 	{Name: "url", DataType: schema.TypeString, Nullable: true},
@@ -145,6 +172,40 @@ var commitFields = []schema.Column{
 	{Name: "author", DataType: schema.TypeJSON, Nullable: true},
 	{Name: "committer", DataType: schema.TypeJSON, Nullable: true},
 	{Name: "parents", DataType: schema.TypeJSON, Nullable: true},
+}
+
+var prCommitFields = []schema.Column{
+	{Name: "repo", DataType: schema.TypeString, Nullable: false},
+	{Name: "pr_number", DataType: schema.TypeInt64, Nullable: false},
+	{Name: "sha", DataType: schema.TypeString, Nullable: false},
+	{Name: "pr_state", DataType: schema.TypeString, Nullable: true},
+	{Name: "pr_url", DataType: schema.TypeString, Nullable: true},
+	{Name: "pr_title", DataType: schema.TypeString, Nullable: true},
+	{Name: "pr_author", DataType: schema.TypeString, Nullable: true},
+	{Name: "pr_created_at", DataType: schema.TypeTimestampTZ, Nullable: true},
+	{Name: "pr_updated_at", DataType: schema.TypeTimestampTZ, Nullable: true},
+	{Name: "pr_closed_at", DataType: schema.TypeTimestampTZ, Nullable: true},
+	{Name: "pr_merged_at", DataType: schema.TypeTimestampTZ, Nullable: true},
+	{Name: "base_ref", DataType: schema.TypeString, Nullable: true},
+	{Name: "head_ref", DataType: schema.TypeString, Nullable: true},
+	{Name: "head_repo", DataType: schema.TypeString, Nullable: true},
+	{Name: "merge_commit_sha", DataType: schema.TypeString, Nullable: true},
+	{Name: "commit_url", DataType: schema.TypeString, Nullable: true},
+	{Name: "message", DataType: schema.TypeString, Nullable: true},
+	{Name: "author_name", DataType: schema.TypeString, Nullable: true},
+	{Name: "author_email", DataType: schema.TypeString, Nullable: true},
+	{Name: "author_login", DataType: schema.TypeString, Nullable: true},
+	{Name: "authored_at", DataType: schema.TypeTimestampTZ, Nullable: true},
+	{Name: "committer_name", DataType: schema.TypeString, Nullable: true},
+	{Name: "committer_email", DataType: schema.TypeString, Nullable: true},
+	{Name: "committer_login", DataType: schema.TypeString, Nullable: true},
+	{Name: "committed_at", DataType: schema.TypeTimestampTZ, Nullable: true},
+	{Name: "parent_count", DataType: schema.TypeInt64, Nullable: true},
+	{Name: "verified", DataType: schema.TypeBoolean, Nullable: true},
+	{Name: "verification_reason", DataType: schema.TypeString, Nullable: true},
+	{Name: "signed_by_github", DataType: schema.TypeBoolean, Nullable: true},
+	{Name: "replaced_by_force_push", DataType: schema.TypeBoolean, Nullable: true},
+	{Name: "replaced_at", DataType: schema.TypeTimestampTZ, Nullable: true},
 }
 
 var stargazerFields = []schema.Column{
@@ -469,18 +530,18 @@ func (s *GithubSource) GetTable(ctx context.Context, req source.TableRequest) (s
 		return nil, fmt.Errorf("unsupported table: %s (supported: %s)", req.Name, strings.Join(supportedTables, ", "))
 	}
 
-	switch tableName {
-	case "commits":
+	switch {
+	case repoListTables[tableName]:
 		if sel == nil && s.owner == "" {
-			return nil, fmt.Errorf("table commits needs owner in the URI, or a list of repositories: commits:<owner>/<repo>, or commits:<owner>/* for every repository of an owner")
+			return nil, fmt.Errorf("table %[1]s needs owner in the URI, or a list of repositories: %[1]s:<owner>/<repo>, or %[1]s:<owner>/* for every repository of an owner", tableName)
 		}
-	case "repositories":
+	case tableName == "repositories":
 		if s.owner == "" {
 			return nil, fmt.Errorf("table repositories needs owner in the URI")
 		}
 	default:
 		if s.repo == "" {
-			return nil, fmt.Errorf("table %s needs owner and repo in the URI (only commits can list repositories)", tableName)
+			return nil, fmt.Errorf("table %s needs owner and repo in the URI (only commits, pull_request_commits and pull_requests can list repositories)", tableName)
 		}
 	}
 
@@ -503,6 +564,12 @@ func (s *GithubSource) GetTable(ctx context.Context, req source.TableRequest) (s
 	case "commits":
 		incrementalKey = "committed_at"
 		strategy = config.StrategyMerge
+	case "pull_request_commits":
+		incrementalKey = "pr_updated_at"
+		strategy = config.StrategyMerge
+	case "pull_requests":
+		incrementalKey = "updatedAt"
+		strategy = config.StrategyMerge
 	}
 
 	return &source.DynamicSourceTable{
@@ -520,24 +587,25 @@ func (s *GithubSource) GetTable(ctx context.Context, req source.TableRequest) (s
 	}, nil
 }
 
-// commitSelection is the parsed list of a "commits:..." table: repositories named one by one, as
-// owner/name in the order written, and owners whose every repository is read through <owner>/*.
-type commitSelection struct {
+// repoSelection is the parsed list of a "commits:...", "pull_request_commits:..." or
+// "pull_requests:..." table: repositories named one by one, as owner/name in the order written, and
+// owners whose every repository is read through <owner>/*.
+type repoSelection struct {
 	repos  []string
 	owners []string
 }
 
-// parseTableName splits "commits:<repo>,<owner>/<repo>,<owner>/*" into the table and its
-// selection: trimmed, a bare name under defaultOwner, without empty entries or case-insensitive
-// duplicates. The selection is nil without a list. Other tables keep their full name, so a ":"
-// suffix fails the table check.
-func parseTableName(name, defaultOwner string) (string, *commitSelection, error) {
+// parseTableName splits "commits:<repo>,<owner>/<repo>,<owner>/*" (or the same list after
+// pull_request_commits or pull_requests) into the table and its selection: trimmed, a bare name
+// under defaultOwner, without empty entries or case-insensitive duplicates. The selection is nil
+// without a list. Other tables keep their full name, so a ":" suffix fails the table check.
+func parseTableName(name, defaultOwner string) (string, *repoSelection, error) {
 	base, args, ok := strings.Cut(name, ":")
-	if !ok || base != "commits" {
+	if !ok || !repoListTables[base] {
 		return name, nil, nil
 	}
 
-	sel := &commitSelection{}
+	sel := &repoSelection{}
 	seenRepos := make(map[string]bool)
 	seenOwners := make(map[string]bool)
 	for _, entry := range strings.Split(args, ",") {
@@ -575,7 +643,7 @@ func parseTableName(name, defaultOwner string) (string, *commitSelection, error)
 		sel.repos = append(sel.repos, fullName)
 	}
 	if len(sel.repos) == 0 && len(sel.owners) == 0 {
-		return "", nil, fmt.Errorf("table %s lists no repositories, use commits:<repo>,<owner>/<repo>,<owner>/*", name)
+		return "", nil, fmt.Errorf("table %s lists no repositories, use %s:<repo>,<owner>/<repo>,<owner>/*", name, base)
 	}
 	return base, sel, nil
 }
@@ -591,9 +659,9 @@ func invalidRepositoryError(entry, table, defaultOwner string) error {
 	return fmt.Errorf("invalid repository %q in table %s: use <repo> for a repository of %s, <owner>/<repo>, or <owner>/* for every repository of an owner", entry, table, defaultOwner)
 }
 
-// readsManyRepos reports whether commits come from a repository list or from every repository of
-// the owner, rather than from the URI repo alone.
-func (s *GithubSource) readsManyRepos(sel *commitSelection) bool {
+// readsManyRepos reports whether rows come from a repository list or from every repository of the
+// owner, rather than from the URI repo alone.
+func (s *GithubSource) readsManyRepos(sel *repoSelection) bool {
 	return sel != nil || s.repo == ""
 }
 
@@ -608,9 +676,12 @@ func (s *GithubSource) getSchema(ctx context.Context, table string) (*schema.Tab
 	case "issues":
 		fields = issueFields
 		primaryKeys = nil
+	case "pull_request_commits":
+		fields = prCommitFields
+		primaryKeys = []string{"repo", "pr_number", "sha"}
 	case "pull_requests":
 		fields = pullRequestFields
-		primaryKeys = nil
+		primaryKeys = []string{"url"}
 	case "repo_events":
 		fields = repoEventFields
 		primaryKeys = []string{"id"}
@@ -631,7 +702,7 @@ func (s *GithubSource) getSchema(ctx context.Context, table string) (*schema.Tab
 	}, nil
 }
 
-func (s *GithubSource) read(ctx context.Context, table string, sel *commitSelection, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
+func (s *GithubSource) read(ctx context.Context, table string, sel *repoSelection, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
 	if !isValidTable(table) {
 		return nil, fmt.Errorf("unsupported table: %s (supported: %s)", table, strings.Join(supportedTables, ", "))
 	}
@@ -650,8 +721,10 @@ func (s *GithubSource) read(ctx context.Context, table string, sel *commitSelect
 			err = s.readCommits(ctx, opts, results, sel)
 		case "issues":
 			err = s.readIssues(ctx, opts, results)
+		case "pull_request_commits":
+			err = s.readPRCommits(ctx, opts, results, sel)
 		case "pull_requests":
-			err = s.readPullRequests(ctx, opts, results)
+			err = s.readPullRequests(ctx, opts, results, sel)
 		case "repo_events":
 			err = s.readRepoEvents(ctx, opts, results)
 		case "repositories":
@@ -696,6 +769,27 @@ type graphQLError struct {
 	Message string `json:"message"`
 }
 
+// graphQLErrors is a GraphQL answer with errors, kept typed so callers can tell a missing
+// repository (NOT_FOUND) from other failures.
+type graphQLErrors []graphQLError
+
+func (e graphQLErrors) Error() string {
+	msgs := make([]string, 0, len(e))
+	for _, ge := range e {
+		msgs = append(msgs, ge.Message)
+	}
+	return "graphql errors: " + strings.Join(msgs, "; ")
+}
+
+func (e graphQLErrors) allOfType(t string) bool {
+	for _, ge := range e {
+		if ge.Type != t {
+			return false
+		}
+	}
+	return len(e) > 0
+}
+
 type rateLimitInfo struct {
 	Limit     int    `json:"limit"`
 	Cost      int    `json:"cost"`
@@ -731,11 +825,7 @@ func (s *GithubSource) executeGraphQL(ctx context.Context, query string, variabl
 	}
 
 	if len(resp.Errors) > 0 {
-		var errMsgs []string
-		for _, e := range resp.Errors {
-			errMsgs = append(errMsgs, e.Message)
-		}
-		return nil, nil, fmt.Errorf("graphql errors: %s", strings.Join(errMsgs, "; "))
+		return nil, nil, graphQLErrors(resp.Errors)
 	}
 
 	// Extract rateLimit from data (GitHub returns it in the data field)
@@ -833,7 +923,7 @@ query($owner: String!, $name: String!, $issues_per_page: Int!, $first_reactions:
 const pullRequestsQuery = `
 query($owner: String!, $name: String!, $issues_per_page: Int!, $first_reactions: Int!, $first_comments: Int!, $page_after: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(first: $issues_per_page, orderBy: {field: CREATED_AT, direction: DESC}, after: $page_after) {
+    pullRequests(first: $issues_per_page, orderBy: {field: UPDATED_AT, direction: DESC}, after: $page_after) {
       totalCount
       pageInfo {
         endCursor
@@ -844,7 +934,7 @@ query($owner: String!, $name: String!, $issues_per_page: Int!, $first_reactions:
         url
         title
         body
-        author {login avatarUrl url}
+        author {login avatarUrl url __typename}
         authorAssociation
         closed
         closedAt
@@ -853,6 +943,38 @@ query($owner: String!, $name: String!, $issues_per_page: Int!, $first_reactions:
         updatedAt
         merged
         mergedAt
+        mergedBy {login url __typename}
+        isDraft
+        additions
+        deletions
+        baseRefName
+        headRefName
+        reviewDecision
+        labels(first: 100) {
+          totalCount
+          nodes {name}
+        }
+        reviews(first: 100) {
+          totalCount
+          nodes {
+            id
+            url
+            author {login url __typename}
+            authorAssociation
+            state
+            body
+            submittedAt
+            commit {oid}
+          }
+        }
+        labelEvents: timelineItems(itemTypes: [LABELED_EVENT, UNLABELED_EVENT], first: 100) {
+          totalCount
+          nodes {
+            __typename
+            ... on LabeledEvent {actor {login __typename} label {name} createdAt}
+            ... on UnlabeledEvent {actor {login __typename} label {name} createdAt}
+          }
+        }
         reactions(first: $first_reactions) {
           totalCount
           nodes {
@@ -949,7 +1071,8 @@ func (s *GithubSource) readIssues(ctx context.Context, opts source.ReadOptions, 
 		"first_comments":  100,
 	}
 
-	return s.paginateGraphQL(ctx, opts, results, issuesQuery, "issues", "nodes", issueFields, variables, s.transformIssue)
+	_, err := s.paginateGraphQL(ctx, opts, results, s.owner, s.repo, issuesQuery, "issues", "nodes", issueFields, variables, s.transformIssue, nil)
+	return err
 }
 
 func normalizeDictionaries(item map[string]interface{}) map[string]interface{} {
@@ -975,12 +1098,21 @@ func (s *GithubSource) transformIssue(node map[string]interface{}) map[string]in
 	return normalizeDictionaries(node)
 }
 
-func (s *GithubSource) readPullRequests(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
-	config.Debug("[GITHUB] Reading pull requests for %s/%s", s.owner, s.repo)
+func (s *GithubSource) readPullRequests(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult, sel *repoSelection) error {
+	return s.readSelectedRepos(ctx, opts, sel, "pull requests", func(ctx context.Context, opts source.ReadOptions, fullName string) (int, error) {
+		return s.readRepoPullRequests(ctx, opts, results, fullName)
+	})
+}
+
+// readRepoPullRequests lists one repository's pull requests by last update, newest first, and
+// emits those updated in the interval, each once per run.
+func (s *GithubSource) readRepoPullRequests(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult, fullName string) (int, error) {
+	config.Debug("[GITHUB] Reading pull requests for %s", fullName)
+	owner, name, _ := strings.Cut(fullName, "/")
 
 	pageSize := opts.PageSize
 	if pageSize <= 0 || pageSize > maxPageSize {
-		pageSize = defaultBatchSize
+		pageSize = pullRequestPageSize
 	}
 
 	variables := map[string]interface{}{
@@ -989,11 +1121,35 @@ func (s *GithubSource) readPullRequests(ctx context.Context, opts source.ReadOpt
 		"first_comments":  100,
 	}
 
-	return s.paginateGraphQL(ctx, opts, results, pullRequestsQuery, "pullRequests", "nodes", pullRequestFields, variables, s.transformPullRequest)
-}
+	transform := func(node map[string]interface{}) map[string]interface{} {
+		row := normalizeDictionaries(node)
+		row["repo"] = fullName
+		return row
+	}
+	seen := make(map[string]bool)
+	inInterval := func(node map[string]interface{}) (bool, bool, error) {
+		updatedAt, _ := node["updatedAt"].(string)
+		read, stop, err := prInInterval(updatedAt, opts)
+		if err != nil || !read {
+			return read, stop, err
+		}
+		prURL, _ := node["url"].(string)
+		if seen[prURL] {
+			return false, false, nil
+		}
+		seen[prURL] = true
+		return true, false, nil
+	}
 
-func (s *GithubSource) transformPullRequest(node map[string]interface{}) map[string]interface{} {
-	return normalizeDictionaries(node)
+	sent, err := s.paginateGraphQL(ctx, opts, results, owner, name, pullRequestsQuery, "pullRequests", "nodes", pullRequestFields, variables, transform, inInterval)
+	if err != nil {
+		err = fmt.Errorf("failed to list the pull requests of %s: %w", fullName, err)
+		var gqlErr graphQLErrors
+		if errors.As(err, &gqlErr) && prRepoUnavailable(gqlErr) {
+			return sent, unavailableRepoError{err, "NOT_FOUND"}
+		}
+	}
+	return sent, err
 }
 
 func (s *GithubSource) readStargazers(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
@@ -1008,7 +1164,8 @@ func (s *GithubSource) readStargazers(ctx context.Context, opts source.ReadOptio
 		"items_per_page": pageSize,
 	}
 
-	return s.paginateGraphQL(ctx, opts, results, stargazersQuery, "stargazers", "edges", stargazerFields, variables, s.transformStargazer)
+	_, err := s.paginateGraphQL(ctx, opts, results, s.owner, s.repo, stargazersQuery, "stargazers", "edges", stargazerFields, variables, s.transformStargazer, nil)
+	return err
 }
 
 func (s *GithubSource) transformStargazer(edge map[string]interface{}) map[string]interface{} {
@@ -1164,11 +1321,12 @@ func (s *GithubSource) readRepoEvents(ctx context.Context, opts source.ReadOptio
 
 var errEmptyRepository = errors.New("repository is empty")
 
-// unavailableRepoError is a REST answer saying the repository can't be read with this token:
-// missing, blocked, or forbidden for a reason other than a rate limit.
+// unavailableRepoError is GitHub's answer saying the repository can't be read with this token:
+// missing, blocked, or forbidden for a reason other than a rate limit. answer is the REST status
+// or the GraphQL error type.
 type unavailableRepoError struct {
 	error
-	status int
+	answer string
 }
 
 func repoUnavailable(resp *ingestrhttp.Response) bool {
@@ -1181,11 +1339,18 @@ func repoUnavailable(resp *ingestrhttp.Response) bool {
 	return false
 }
 
-// readCommits reads the URI repo, or the selected repositories, or every repository of the owner
-// except forks when neither is given. A repository found through an owner's listing that can't be
-// read is skipped with a warning; a repository named in the list or the URI fails the run.
-func (s *GithubSource) readCommits(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult, sel *commitSelection) error {
-	repos, err := s.resolveCommitRepos(ctx, sel)
+func (s *GithubSource) readCommits(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult, sel *repoSelection) error {
+	return s.readSelectedRepos(ctx, opts, sel, "commits", func(ctx context.Context, opts source.ReadOptions, fullName string) (int, error) {
+		return s.readRepoCommits(ctx, opts, results, fullName)
+	})
+}
+
+// readSelectedRepos reads the URI repo, or the selected repositories, or every repository of the
+// owner except forks when neither is given, with readRepo. A repository found through an owner's
+// listing that can't be read is skipped with a warning; a repository named in the list or the URI
+// fails the run.
+func (s *GithubSource) readSelectedRepos(ctx context.Context, opts source.ReadOptions, sel *repoSelection, what string, readRepo func(context.Context, source.ReadOptions, string) (int, error)) error {
+	repos, err := s.resolveCommitRepos(ctx, sel, what)
 	if err != nil {
 		return err
 	}
@@ -1199,11 +1364,11 @@ func (s *GithubSource) readCommits(ctx context.Context, opts source.ReadOptions,
 				break
 			}
 		}
-		n, err := s.readRepoCommits(ctx, repoOpts, results, r.fullName)
+		n, err := readRepo(ctx, repoOpts, r.fullName)
 		sent += n
 		var unavailable unavailableRepoError
 		if !r.explicit && errors.As(err, &unavailable) {
-			output.Warnf("\nWarning: skipping the commits of %s, GitHub answered %d\n", r.fullName, unavailable.status)
+			output.Warnf("\nWarning: skipping the %s of %s, GitHub answered %s\n", what, r.fullName, unavailable.answer)
 			continue
 		}
 		if err != nil {
@@ -1213,32 +1378,272 @@ func (s *GithubSource) readCommits(ctx context.Context, opts source.ReadOptions,
 	return nil
 }
 
-// readRepoCommits lists one repository's default-branch commits. GitHub applies since/until to
-// the committer date.
+// readRepoCommits lists the commits that reached the default branch in the interval, via repository
+// activity; before the first recorded activity (early March 2023 at the earliest) it filters by committer date.
 func (s *GithubSource) readRepoCommits(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult, fullName string) (int, error) {
 	config.Debug("[GITHUB] Reading commits for %s", fullName)
+	branch, err := s.defaultBranch(ctx, fullName)
+	if err != nil {
+		return 0, err
+	}
+	if opts.IntervalStart == nil {
+		return s.readRepoCommitsByDate(ctx, opts, results, fullName, branch, nil, nil, opts.IntervalEnd)
+	}
 
+	recordedFrom, err := s.firstBranchActivity(ctx, fullName, branch)
+	if err != nil {
+		return s.readCommitsWithoutActivity(ctx, opts, results, fullName, branch, nil, *opts.IntervalStart, opts.IntervalEnd, err)
+	}
+	end := opts.IntervalEnd
+	if recordedFrom.IsZero() || (end != nil && end.Before(recordedFrom)) {
+		return s.readRepoCommitsByDate(ctx, opts, results, fullName, branch, nil, opts.IntervalStart, end)
+	}
+
+	start := *opts.IntervalStart
+	sent := 0
+	seen := map[string]bool{}
+	if start.Before(recordedFrom) {
+		n, err := s.readRepoCommitsByDate(ctx, opts, results, fullName, branch, seen, &start, &recordedFrom)
+		sent += n
+		if err != nil || (opts.Limit > 0 && sent >= opts.Limit) {
+			return sent, err
+		}
+		start = recordedFrom
+	}
+	activityOpts := opts
+	if opts.Limit > 0 {
+		activityOpts.Limit = opts.Limit - sent
+	}
+	n, err := s.readRepoCommitsByActivity(ctx, activityOpts, results, fullName, branch, seen, start, end)
+	return sent + n, err
+}
+
+func (s *GithubSource) readRepoCommitsByDate(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult, fullName, branch string, seen map[string]bool, start, end *time.Time) (int, error) {
 	params := url.Values{}
 	params.Set("per_page", strconv.Itoa(maxPageSize))
-	if opts.IntervalStart != nil {
-		params.Set("since", opts.IntervalStart.UTC().Format(time.RFC3339))
+	if start != nil {
+		params.Set("since", start.UTC().Format(time.RFC3339))
 	}
-	if opts.IntervalEnd != nil {
-		params.Set("until", opts.IntervalEnd.UTC().Format(time.RFC3339))
+	if end != nil {
+		params.Set("until", end.UTC().Format(time.RFC3339))
 	}
-
-	owner, name, _ := strings.Cut(fullName, "/")
-	path := fmt.Sprintf("/repos/%s/%s/commits?%s", url.PathEscape(owner), url.PathEscape(name), params.Encode())
-	n, err := s.paginateREST(ctx, opts, results, path, "", "commits", commitFields, func(c map[string]interface{}) bool {
-		c["committed_at"] = committerDate(c)
-		c["repo"] = fullName
-		return true
-	})
+	n, err := s.paginateCommits(ctx, opts, results, fullName, branch, seen, repoPath(fullName)+"/commits?"+params.Encode(), "")
 	if errors.Is(err, errEmptyRepository) {
 		config.Debug("[GITHUB] %s has no commits yet", fullName)
 		return n, nil
 	}
 	return n, err
+}
+
+// readRepoCommitsByActivity compares the branch after the last push before start with after the last push
+// in [start, end], so a push GitHub didn't record is read by the next window with a recorded push.
+func (s *GithubSource) readRepoCommitsByActivity(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult, fullName, branch string, seen map[string]bool, start time.Time, end *time.Time) (int, error) {
+	var base string
+	var states []string
+	chained, forced := false, false
+	params := url.Values{"ref": {branch}, "per_page": {strconv.Itoa(maxPageSize)}}
+	for nextURL := repoPath(fullName) + "/activity?" + params.Encode(); nextURL != "" && !chained; {
+		var page []branchActivity
+		resp, err := s.getRepoJSON(ctx, nextURL, fullName, "activity", &page)
+		if err != nil {
+			return s.readCommitsWithoutActivity(ctx, opts, results, fullName, branch, seen, start, end, err)
+		}
+		nextURL = extractNextPageURL(resp.Header().Get("Link"))
+		for _, a := range page {
+			if end != nil && a.Timestamp.After(*end) {
+				continue
+			}
+			if a.Timestamp.Before(start) {
+				base, chained = a.After, true
+				break
+			}
+			if !isZeroSHA(a.After) {
+				states = append(states, a.After)
+			}
+			forced = forced || a.ActivityType == "force_push"
+			base = a.Before
+		}
+	}
+	if len(states) == 0 {
+		config.Debug("[GITHUB] %s had no pushes to %s in the interval", fullName, branch)
+		return 0, nil
+	}
+	slices.Reverse(states)
+	n, err := s.readPushes(ctx, opts, results, fullName, branch, seen, base, states, forced)
+	var missing missingCommitError
+	if errors.As(err, &missing) {
+		output.Warnf("\nWarning: GitHub no longer has commit %s of %s, the head after a push in %s; no more commits of that window are loaded\n", missing.sha, fullName, windowText(start, end))
+		return n, nil
+	}
+	return n, err
+}
+
+// readCommitsWithoutActivity lists a window by committer date when GitHub won't show the branch's pushes.
+func (s *GithubSource) readCommitsWithoutActivity(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult, fullName, branch string, seen map[string]bool, start time.Time, end *time.Time, err error) (int, error) {
+	var unavailable unavailableRepoError
+	if !errors.As(err, &unavailable) {
+		return 0, err
+	}
+	output.Warnf("\nWarning: GitHub answered %s to the push activity of %s, so commits of %s are filtered by commit date and can miss commits merged after their date\n", unavailable.answer, fullName, windowText(start, end))
+	return s.readRepoCommitsByDate(ctx, opts, results, fullName, branch, seen, &start, end)
+}
+
+func windowText(start time.Time, end *time.Time) string {
+	to := "now"
+	if end != nil {
+		to = end.UTC().Format(time.RFC3339)
+	}
+	return start.UTC().Format(time.RFC3339) + " to " + to
+}
+
+// missingCommitError is a branch head GitHub no longer serves, e.g. one a force push dropped that was later deleted.
+type missingCommitError struct{ sha string }
+
+func (e missingCommitError) Error() string { return "commit " + e.sha + " not found" }
+
+func (s *GithubSource) readPushes(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult, fullName, branch string, seen map[string]bool, base string, states []string, forced bool) (int, error) {
+	if !forced {
+		return s.readCommitRange(ctx, opts, results, fullName, branch, seen, base, states)
+	}
+	// A force push can drop commits from the final head, so read each push from the previous head.
+	sent := 0
+	for _, head := range states {
+		stepOpts := opts
+		if opts.Limit > 0 {
+			stepOpts.Limit = opts.Limit - sent
+		}
+		n, err := s.readCommitRange(ctx, stepOpts, results, fullName, branch, seen, base, []string{head})
+		sent += n
+		if err != nil || (opts.Limit > 0 && sent >= opts.Limit) {
+			return sent, err
+		}
+		base = head
+	}
+	return sent, nil
+}
+
+// compareCommitCap is the most commits GitHub's compare API lists; it reports total_commits as the cap.
+const compareCommitCap = 10000
+
+var errCompareCapped = errors.New("comparison has more commits than GitHub lists")
+
+func compareCapped(body []byte) bool {
+	var cmp struct {
+		TotalCommits int `json:"total_commits"`
+	}
+	return json.Unmarshal(body, &cmp) == nil && cmp.TotalCommits >= compareCommitCap
+}
+
+// readCommitRange lists the commits between base and the last of states, the branch heads after each push
+// in order. Over the compare cap it splits at the middle push; histories compare can't relate are listed whole.
+func (s *GithubSource) readCommitRange(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult, fullName, branch string, seen map[string]bool, base string, states []string) (int, error) {
+	head := states[len(states)-1]
+	perPage := "?per_page=" + strconv.Itoa(maxPageSize)
+	listHead := func() (int, error) {
+		n, err := s.paginateCommits(ctx, opts, results, fullName, branch, seen, repoPath(fullName)+"/commits"+perPage+"&sha="+url.QueryEscape(head), "")
+		var unavailable unavailableRepoError
+		if n == 0 && errors.As(err, &unavailable) && unavailable.answer == "404" {
+			return 0, missingCommitError{head}
+		}
+		return n, err
+	}
+	if isZeroSHA(base) {
+		return listHead()
+	}
+
+	comparePath := repoPath(fullName) + "/compare/" + url.PathEscape(base+"..."+head)
+	n, err := s.paginateCommits(ctx, opts, results, fullName, branch, seen, comparePath+perPage, "commits")
+	var unavailable unavailableRepoError
+	if n == 0 && errors.As(err, &unavailable) && unavailable.answer == "404" {
+		config.Debug("[GITHUB] %s can't compare %s...%s, listing the history of %s", fullName, base, head, head)
+		return listHead()
+	}
+	if !errors.Is(err, errCompareCapped) {
+		return n, err
+	}
+	if len(states) == 1 {
+		output.Warnf("\nWarning: more than %d commits reached %s in one push, listing the whole history of %s\n", compareCommitCap, fullName, head)
+		return listHead()
+	}
+
+	mid := len(states) / 2
+	n, err = s.readCommitRange(ctx, opts, results, fullName, branch, seen, base, states[:mid])
+	if err != nil || (opts.Limit > 0 && n >= opts.Limit) {
+		return n, err
+	}
+	if opts.Limit > 0 {
+		opts.Limit -= n
+	}
+	m, err := s.readCommitRange(ctx, opts, results, fullName, branch, seen, states[mid-1], states[mid:])
+	return n + m, err
+}
+
+func (s *GithubSource) defaultBranch(ctx context.Context, fullName string) (string, error) {
+	var repo struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	_, err := s.getRepoJSON(ctx, repoPath(fullName), fullName, "repository", &repo)
+	return repo.DefaultBranch, err
+}
+
+func (s *GithubSource) firstBranchActivity(ctx context.Context, fullName, branch string) (time.Time, error) {
+	params := url.Values{"ref": {branch}, "direction": {"asc"}, "per_page": {"1"}}
+	var first []branchActivity
+	if _, err := s.getRepoJSON(ctx, repoPath(fullName)+"/activity?"+params.Encode(), fullName, "activity", &first); err != nil {
+		return time.Time{}, err
+	}
+	if len(first) == 0 {
+		return time.Time{}, nil
+	}
+	return first[0].Timestamp, nil
+}
+
+type branchActivity struct {
+	Before       string    `json:"before"`
+	After        string    `json:"after"`
+	Timestamp    time.Time `json:"timestamp"`
+	ActivityType string    `json:"activity_type"`
+}
+
+func isZeroSHA(sha string) bool {
+	return strings.Trim(sha, "0") == ""
+}
+
+func repoPath(fullName string) string {
+	owner, name, _ := strings.Cut(fullName, "/")
+	return fmt.Sprintf("/repos/%s/%s", url.PathEscape(owner), url.PathEscape(name))
+}
+
+func (s *GithubSource) getRepoJSON(ctx context.Context, path, fullName, what string, out interface{}) (*ingestrhttp.Response, error) {
+	resp, err := s.restClient.R(ctx).SetResult(out).Get(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch the %s of %s: %w", what, fullName, err)
+	}
+	if !resp.IsSuccess() {
+		err := fmt.Errorf("failed to fetch the %s of %s with status %d: %s", what, fullName, resp.StatusCode(), resp.String())
+		if repoUnavailable(resp) {
+			return nil, unavailableRepoError{err, strconv.Itoa(resp.StatusCode())}
+		}
+		return nil, err
+	}
+	return resp, nil
+}
+
+// paginateCommits skips commits already in seen, when given, so a repeat doesn't count toward the limit.
+func (s *GithubSource) paginateCommits(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult, fullName, branch string, seen map[string]bool, path, itemsKey string) (int, error) {
+	return s.paginateREST(ctx, opts, results, path, itemsKey, "commits", commitFields, func(c map[string]interface{}) bool {
+		if seen != nil {
+			sha, _ := c["sha"].(string)
+			if seen[sha] {
+				return false
+			}
+			seen[sha] = true
+		}
+		c["committed_at"] = committerDate(c)
+		c["repo"] = fullName
+		c["branch"] = nullIfEmpty(branch)
+		return true
+	})
 }
 
 // commitRepo is a repository to read commits from. explicit is false when it was found through an
@@ -1251,7 +1656,7 @@ type commitRepo struct {
 // resolveCommitRepos returns the repositories to read under GitHub's full names: the selected
 // repositories in their order, then the repositories of each selected owner except forks and
 // those already selected; or the URI repo; or every repository of the URI owner except forks.
-func (s *GithubSource) resolveCommitRepos(ctx context.Context, sel *commitSelection) ([]commitRepo, error) {
+func (s *GithubSource) resolveCommitRepos(ctx context.Context, sel *repoSelection, what string) ([]commitRepo, error) {
 	switch {
 	case sel != nil:
 		named, err := s.lookupRepos(ctx, sel.repos)
@@ -1265,7 +1670,7 @@ func (s *GithubSource) resolveCommitRepos(ctx context.Context, sel *commitSelect
 			repos = append(repos, commitRepo{fullName: fullName, explicit: true})
 		}
 		for _, owner := range sel.owners {
-			listed, err := s.ownerCommitRepos(ctx, owner)
+			listed, err := s.ownerCommitRepos(ctx, owner, what)
 			if err != nil {
 				return nil, err
 			}
@@ -1288,15 +1693,15 @@ func (s *GithubSource) resolveCommitRepos(ctx context.Context, sel *commitSelect
 		}
 		return repos, nil
 	}
-	return s.ownerCommitRepos(ctx, s.owner)
+	return s.ownerCommitRepos(ctx, s.owner, what)
 }
 
-func (s *GithubSource) ownerCommitRepos(ctx context.Context, owner string) ([]commitRepo, error) {
+func (s *GithubSource) ownerCommitRepos(ctx context.Context, owner, what string) ([]commitRepo, error) {
 	names, forks, err := s.listOwnerRepoNames(ctx, owner)
 	if err != nil {
 		return nil, err
 	}
-	output.Infof("[GITHUB] Reading the commits of %d repositories of %s (forks skipped: %d)\n", len(names), owner, forks)
+	output.Infof("[GITHUB] Reading the %s of %d repositories of %s (forks skipped: %d)\n", what, len(names), owner, forks)
 	repos := make([]commitRepo, 0, len(names))
 	for _, fullName := range names {
 		repos = append(repos, commitRepo{fullName: fullName})
@@ -1306,7 +1711,7 @@ func (s *GithubSource) ownerCommitRepos(ctx context.Context, owner string) ([]co
 
 // lookupRepos looks up each repository and returns GitHub's full names, following renames and
 // dropping repositories named twice. Repositories that are missing or not readable with this
-// token fail the run before any commit is read, all named at once.
+// token fail the run before anything is read from them, all named at once.
 func (s *GithubSource) lookupRepos(ctx context.Context, fullNames []string) ([]string, error) {
 	var resolved, missing []string
 	seen := make(map[string]bool)
@@ -1586,9 +1991,12 @@ func (s *GithubSource) paginateREST(
 		if !httpResp.IsSuccess() {
 			err := fmt.Errorf("failed to fetch %s with status %d: %s", table, httpResp.StatusCode(), httpResp.String())
 			if repoUnavailable(httpResp) {
-				return totalSent, unavailableRepoError{err, httpResp.StatusCode()}
+				return totalSent, unavailableRepoError{err, strconv.Itoa(httpResp.StatusCode())}
 			}
 			return totalSent, err
+		}
+		if table == "commits" && itemsKey == "commits" && compareCapped(httpResp.Body()) {
+			return totalSent, errCompareCapped
 		}
 
 		items, err := decodeRESTItems(httpResp.Body(), itemsKey)
@@ -1889,11 +2297,13 @@ func (s *GithubSource) paginateGraphQL(
 	ctx context.Context,
 	opts source.ReadOptions,
 	results chan<- source.RecordBatchResult,
+	owner, name string,
 	query, rootField, extractKey string,
 	fields []schema.Column,
 	variables map[string]interface{},
 	transform func(map[string]interface{}) map[string]interface{},
-) error {
+	inInterval func(map[string]interface{}) (read, stop bool, err error),
+) (int, error) {
 	var cursor *string
 	totalSent := 0
 	batchNum := 0
@@ -1902,14 +2312,14 @@ func (s *GithubSource) paginateGraphQL(
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return totalSent, ctx.Err()
 		default:
 		}
 
 		// Copy base variables and add pagination
 		vars := map[string]interface{}{
-			"owner": s.owner,
-			"name":  s.repo,
+			"owner": owner,
+			"name":  name,
 		}
 		for k, v := range variables {
 			vars[k] = v
@@ -1920,22 +2330,22 @@ func (s *GithubSource) paginateGraphQL(
 
 		data, rateLimit, err := s.executeGraphQL(ctx, query, vars)
 		if err != nil {
-			return fmt.Errorf("failed to fetch %s: %w", rootField, err)
+			return totalSent, fmt.Errorf("failed to fetch %s: %w", rootField, err)
 		}
 
 		var result map[string]interface{}
 		if err := json.Unmarshal(data, &result); err != nil {
-			return fmt.Errorf("failed to parse %s response: %w", rootField, err)
+			return totalSent, fmt.Errorf("failed to parse %s response: %w", rootField, err)
 		}
 
 		repoData, ok := result["repository"].(map[string]interface{})
 		if !ok {
-			return fmt.Errorf("unexpected response format: missing repository")
+			return totalSent, fmt.Errorf("unexpected response format: missing repository")
 		}
 
 		connectionData, ok := repoData[rootField].(map[string]interface{})
 		if !ok {
-			return fmt.Errorf("unexpected response format for %s", rootField)
+			return totalSent, fmt.Errorf("unexpected response format for %s", rootField)
 		}
 
 		// Extract items from either "nodes" or "edges"
@@ -1945,10 +2355,30 @@ func (s *GithubSource) paginateGraphQL(
 			break
 		}
 
+		pastInterval := false
+		if inInterval != nil {
+			var kept []interface{}
+			for _, item := range rawItems {
+				itemMap, _ := item.(map[string]interface{})
+				read, stop, err := inInterval(itemMap)
+				if err != nil {
+					return totalSent, fmt.Errorf("failed to read %s: %w", rootField, err)
+				}
+				if stop {
+					pastInterval = true
+					break
+				}
+				if read {
+					kept = append(kept, item)
+				}
+			}
+			rawItems = kept
+		}
+
 		// For issues and pull_requests, fetch reactions for comments that have them
 		if rootField == "issues" || rootField == "pullRequests" {
 			if err := s.fetchCommentReactions(ctx, rawItems); err != nil {
-				output.Warnf("\nWarning: could not fetch comment reactions for %s/%s, writing these %s without them: %v\n", s.owner, s.repo, rootField, err)
+				output.Warnf("\nWarning: could not fetch comment reactions for %s/%s, writing these %s without them: %v\n", owner, name, rootField, err)
 			}
 		}
 
@@ -1993,7 +2423,7 @@ func (s *GithubSource) paginateGraphQL(
 				rowBytes := arrowconv.RowBytes(transformed)
 				if len(items) > 0 && accBytes+rowBytes > opts.MaxBatchBytes {
 					if err := flush(); err != nil {
-						return err
+						return totalSent, err
 					}
 				}
 				accBytes += rowBytes
@@ -2006,11 +2436,14 @@ func (s *GithubSource) paginateGraphQL(
 		}
 
 		if err := flush(); err != nil {
-			return err
+			return totalSent, err
 		}
 
 		if opts.Limit > 0 && totalSent >= opts.Limit {
 			config.Debug("[GITHUB] Reached limit of %d records", opts.Limit)
+			break
+		}
+		if pastInterval {
 			break
 		}
 
@@ -2028,5 +2461,1058 @@ func (s *GithubSource) paginateGraphQL(
 
 	config.Debug("[GITHUB] Finished reading %s, total records: %d", rootField, totalSent)
 	// No need to print at the end - last iteration already printed the final state
+	return totalSent, nil
+}
+
+// GitHub lists at most the newest 250 commits of a pull request, in GraphQL as in REST.
+const prCommitListCap = 250
+
+// When a pull request changes while it is read, it is read again: at most prCommitPageRetries
+// times while its commit pages are read, and at most prForcePushPageRetries times while its force
+// pushes are read, which reads its commit pages again too. With 1 and 1, a pull request is read at
+// most 4 times.
+const (
+	prCommitPageRetries    = 1
+	prForcePushPageRetries = 1
+)
+
+const (
+	gitHubCommitterEmail = "noreply@github.com"
+	webFlowLogin         = "web-flow"
+)
+
+const prCommitFragment = `
+fragment prCommit on Commit {
+  oid
+  url
+  message
+  author { name email date user { login } }
+  committer { name email date user { login } }
+  parents { totalCount }
+  signature { isValid state wasSignedByGitHub }
+}`
+
+const prForcePushNodes = `nodes { ... on HeadRefForcePushedEvent { createdAt beforeCommit { oid } } }`
+
+// prNodeFragment is everything read about a pull request, by the listing and when a pull request is
+// read again.
+const prNodeFragment = `
+fragment prNode on PullRequest {
+  number
+  url
+  title
+  state
+  author { login }
+  createdAt
+  updatedAt
+  closedAt
+  mergedAt
+  baseRefName
+  baseRefOid
+  headRefName
+  headRefOid
+  headRepository { nameWithOwner }
+  mergeCommit { oid }
+  commits(first: 100) {
+    totalCount
+    pageInfo { hasNextPage endCursor }
+    nodes { commit { ...prCommit } }
+  }
+  forcePushes: timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT], first: 100) {
+    pageInfo { hasNextPage endCursor }
+    ` + prForcePushNodes + `
+  }
+}`
+
+const pullRequestCommitsQuery = `
+query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 50, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { ...prNode }
+    }
+  }
+  rateLimit { limit cost remaining resetAt }
+}` + prNodeFragment + prCommitFragment
+
+const pullRequestQuery = `
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) { ...prNode }
+  }
+  rateLimit { limit cost remaining resetAt }
+}` + prNodeFragment + prCommitFragment
+
+const prCommitsPageQuery = `
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      headRefOid
+      commits(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { commit { ...prCommit } }
+      }
+    }
+  }
+  rateLimit { limit cost remaining resetAt }
+}` + prCommitFragment
+
+const prForcePushesPageQuery = `
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      headRefOid
+      forcePushes: timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT], first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        ` + prForcePushNodes + `
+      }
+    }
+  }
+  rateLimit { limit cost remaining resetAt }
+}`
+
+type gqlPageInfo struct {
+	HasNextPage bool   `json:"hasNextPage"`
+	EndCursor   string `json:"endCursor"`
+}
+
+type gqlLogin struct {
+	Login string `json:"login"`
+}
+
+type gqlGitActor struct {
+	Name  string    `json:"name"`
+	Email string    `json:"email"`
+	Date  string    `json:"date"`
+	User  *gqlLogin `json:"user"`
+}
+
+type gqlCommit struct {
+	Oid       string      `json:"oid"`
+	URL       string      `json:"url"`
+	Message   string      `json:"message"`
+	Author    gqlGitActor `json:"author"`
+	Committer gqlGitActor `json:"committer"`
+	Parents   struct {
+		TotalCount int `json:"totalCount"`
+	} `json:"parents"`
+	Signature *struct {
+		IsValid           bool   `json:"isValid"`
+		State             string `json:"state"`
+		WasSignedByGitHub bool   `json:"wasSignedByGitHub"`
+	} `json:"signature"`
+}
+
+type prCommitConnection struct {
+	TotalCount int         `json:"totalCount"`
+	PageInfo   gqlPageInfo `json:"pageInfo"`
+	Nodes      []struct {
+		Commit gqlCommit `json:"commit"`
+	} `json:"nodes"`
+}
+
+type forcePushEvent struct {
+	CreatedAt    string `json:"createdAt"`
+	BeforeCommit *struct {
+		Oid string `json:"oid"`
+	} `json:"beforeCommit"`
+}
+
+type forcePushConnection struct {
+	PageInfo gqlPageInfo       `json:"pageInfo"`
+	Nodes    []*forcePushEvent `json:"nodes"`
+}
+
+type pullRequestNode struct {
+	Number         int       `json:"number"`
+	URL            string    `json:"url"`
+	Title          string    `json:"title"`
+	State          string    `json:"state"`
+	Author         *gqlLogin `json:"author"`
+	CreatedAt      string    `json:"createdAt"`
+	UpdatedAt      string    `json:"updatedAt"`
+	ClosedAt       *string   `json:"closedAt"`
+	MergedAt       *string   `json:"mergedAt"`
+	BaseRefName    string    `json:"baseRefName"`
+	BaseRefOid     string    `json:"baseRefOid"`
+	HeadRefName    string    `json:"headRefName"`
+	HeadRefOid     string    `json:"headRefOid"`
+	HeadRepository *struct {
+		NameWithOwner string `json:"nameWithOwner"`
+	} `json:"headRepository"`
+	MergeCommit *struct {
+		Oid string `json:"oid"`
+	} `json:"mergeCommit"`
+	Commits     prCommitConnection  `json:"commits"`
+	ForcePushes forcePushConnection `json:"forcePushes"`
+}
+
+type restGitActor struct {
+	Name  string `json:"name"`
+	Email string `json:"email"`
+	Date  string `json:"date"`
+}
+
+type restCommit struct {
+	SHA     string `json:"sha"`
+	HTMLURL string `json:"html_url"`
+	Commit  struct {
+		Message      string        `json:"message"`
+		Author       *restGitActor `json:"author"`
+		Committer    *restGitActor `json:"committer"`
+		Verification *struct {
+			Verified bool   `json:"verified"`
+			Reason   string `json:"reason"`
+		} `json:"verification"`
+	} `json:"commit"`
+	Author    *gqlLogin `json:"author"`
+	Committer *gqlLogin `json:"committer"`
+	Parents   []struct {
+		SHA string `json:"sha"`
+	} `json:"parents"`
+}
+
+type compareResponse struct {
+	Status   string       `json:"status"`
+	AheadBy  int          `json:"ahead_by"`
+	BehindBy int          `json:"behind_by"`
+	Commits  []restCommit `json:"commits"`
+}
+
+var errNoCommonAncestor = errors.New("no common ancestor")
+
+// compareFailedError is a compare GitHub refused, with its status.
+type compareFailedError struct {
+	error
+	status int
+}
+
+// commitSet keeps rows by SHA in the order they were first added.
+type commitSet struct {
+	order []string
+	rows  map[string]map[string]interface{}
+}
+
+func newCommitSet() *commitSet {
+	return &commitSet{rows: make(map[string]map[string]interface{})}
+}
+
+func (c *commitSet) add(sha string, row map[string]interface{}) {
+	if _, ok := c.rows[sha]; ok {
+		return
+	}
+	c.order = append(c.order, sha)
+	c.rows[sha] = row
+}
+
+func (c *commitSet) has(sha string) bool {
+	_, ok := c.rows[sha]
+	return ok
+}
+
+func (s *GithubSource) readPRCommits(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult, sel *repoSelection) error {
+	return s.readSelectedRepos(ctx, opts, sel, "pull request commits", func(ctx context.Context, opts source.ReadOptions, fullName string) (int, error) {
+		return s.readRepoPRCommits(ctx, opts, results, fullName)
+	})
+}
+
+// readRepoPRCommits lists one repository's pull requests by last update, newest first, and emits
+// the commits of each pull request in the interval: its final version and the commits only found
+// in versions replaced by force pushes. Each pull request is emitted once per run.
+func (s *GithubSource) readRepoPRCommits(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult, fullName string) (int, error) {
+	config.Debug("[GITHUB] Reading pull request commits for %s", fullName)
+	owner, name, _ := strings.Cut(fullName, "/")
+	out := &rowBatcher{results: results, fields: prCommitFields, opts: opts, table: "pull_request_commits"}
+	seen := make(map[int]bool)
+	after := ""
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return out.sent, err
+		}
+		vars := map[string]interface{}{"owner": owner, "name": name}
+		if after != "" {
+			vars["after"] = after
+		}
+		data, _, err := s.executeGraphQL(ctx, pullRequestCommitsQuery, vars)
+		if err != nil {
+			err = fmt.Errorf("failed to list the pull requests of %s: %w", fullName, err)
+			var gqlErr graphQLErrors
+			if errors.As(err, &gqlErr) && prRepoUnavailable(gqlErr) {
+				return out.sent, unavailableRepoError{err, "NOT_FOUND"}
+			}
+			return out.sent, err
+		}
+		var page struct {
+			Repository *struct {
+				PullRequests struct {
+					PageInfo gqlPageInfo       `json:"pageInfo"`
+					Nodes    []pullRequestNode `json:"nodes"`
+				} `json:"pullRequests"`
+			} `json:"repository"`
+		}
+		if err := json.Unmarshal(data, &page); err != nil {
+			return out.sent, fmt.Errorf("failed to decode the pull requests of %s: %w", fullName, err)
+		}
+		if page.Repository == nil {
+			return out.sent, fmt.Errorf("unexpected response format: missing repository %s", fullName)
+		}
+
+		for _, pr := range page.Repository.PullRequests.Nodes {
+			read, stop, err := prInInterval(pr.UpdatedAt, opts)
+			if err != nil {
+				return out.sent, fmt.Errorf("pull request %s#%d: %w", fullName, pr.Number, err)
+			}
+			if stop {
+				return out.sent, out.flush()
+			}
+			if !read || seen[pr.Number] {
+				continue
+			}
+			seen[pr.Number] = true
+			rows, err := s.pullRequestCommitRows(ctx, fullName, pr, opts)
+			if err != nil {
+				return out.sent, err
+			}
+			for _, row := range rows {
+				full, err := out.add(row)
+				if err != nil || full {
+					if err == nil {
+						err = out.flush()
+					}
+					return out.sent, err
+				}
+			}
+		}
+		if err := out.flush(); err != nil {
+			return out.sent, err
+		}
+		if !page.Repository.PullRequests.PageInfo.HasNextPage || page.Repository.PullRequests.PageInfo.EndCursor == "" {
+			return out.sent, nil
+		}
+		after = page.Repository.PullRequests.PageInfo.EndCursor
+	}
+}
+
+// prRepoUnavailable reports a repository GraphQL can't resolve. Other errors, such as a token
+// without access to pull requests, fail the run: they would hit every repository alike.
+func prRepoUnavailable(err graphQLErrors) bool {
+	return err.allOfType("NOT_FOUND")
+}
+
+// prInInterval reads a pull request last updated in the interval, like the incremental keys
+// pr_updated_at and updatedAt. Pull requests come newest update first: those updated at or after the
+// end are skipped, and the first one updated before the start stops the listing.
+func prInInterval(updatedAt string, opts source.ReadOptions) (read, stop bool, err error) {
+	if opts.IntervalStart == nil && opts.IntervalEnd == nil {
+		return true, false, nil
+	}
+	updated, err := time.Parse(time.RFC3339, updatedAt)
+	if err != nil {
+		return false, false, fmt.Errorf("invalid updatedAt %q: %w", updatedAt, err)
+	}
+	if opts.IntervalStart != nil && updated.Before(*opts.IntervalStart) {
+		return false, true, nil
+	}
+	if opts.IntervalEnd != nil && !updated.Before(*opts.IntervalEnd) {
+		return false, false, nil
+	}
+	return true, false, nil
+}
+
+// pullRequestCommitRows reads the pull request's final version and its force pushes. When its head
+// changes while more than one page of force pushes is read, the whole pull request is read again,
+// with a warning, up to prForcePushPageRetries times, so the force pushes belong to the version read.
+func (s *GithubSource) pullRequestCommitRows(ctx context.Context, fullName string, pr pullRequestNode, opts source.ReadOptions) ([]map[string]interface{}, error) {
+	var final *commitSet
+	var baseInFinal *bool
+	var events []*forcePushEvent
+	for retry := 0; ; retry++ {
+		var read, headMoved bool
+		var err error
+		pr, final, baseInFinal, read, err = s.finalPRVersion(ctx, fullName, pr, opts)
+		if err != nil || !read {
+			return nil, err
+		}
+		if events, headMoved, err = s.forcePushEvents(ctx, fullName, pr); err != nil {
+			return nil, err
+		}
+		if !headMoved {
+			break
+		}
+		if retry == prForcePushPageRetries {
+			return nil, fmt.Errorf("pull request %s#%d: its head changed while its force pushes were read, also when read again", fullName, pr.Number)
+		}
+		output.Warnf("\nWarning: pull request %s#%d: its head changed while its force pushes were read, reading it again (retry %d of %d)\n", fullName, pr.Number, retry+1, prForcePushPageRetries)
+		if pr, read, err = s.rereadPullRequest(ctx, fullName, pr.Number, opts); err != nil || !read {
+			return nil, err
+		}
+	}
+	replaced, replacedAt, err := s.replacedPRCommits(ctx, fullName, pr, final, baseInFinal, events)
+	if err != nil {
+		return nil, err
+	}
+	fromCompare := []*commitSet{replaced}
+	if baseInFinal != nil {
+		fromCompare = append(fromCompare, final)
+	}
+	if err := s.applyGitHubSignatures(ctx, fullName, pr.Number, fromCompare...); err != nil {
+		return nil, err
+	}
+
+	prColumns := pullRequestColumns(fullName, pr)
+	rows := make([]map[string]interface{}, 0, len(final.order)+len(replaced.order))
+	for _, sha := range final.order {
+		rows = append(rows, prCommitRow(prColumns, final.rows[sha], false, nil))
+	}
+	for _, sha := range replaced.order {
+		rows = append(rows, prCommitRow(prColumns, replaced.rows[sha], true, replacedAt[sha].UTC()))
+	}
+	return rows, nil
+}
+
+// applyGitHubSignatures sets signed_by_github on the rows of sets, all read through compare, from
+// GraphQL's wasSignedByGitHub, which REST doesn't return. A commit GitHub can't find keeps the value
+// restCommitRow infers, with a warning.
+func (s *GithubSource) applyGitHubSignatures(ctx context.Context, fullName string, number int, sets ...*commitSet) error {
+	var shas []string
+	for _, set := range sets {
+		shas = append(shas, set.order...)
+	}
+	if len(shas) == 0 {
+		return nil
+	}
+	signed, err := s.githubSignatures(ctx, fullName, shas)
+	if err != nil {
+		return fmt.Errorf("failed to read the signatures of pull request %s#%d: %w", fullName, number, err)
+	}
+	missing := 0
+	for _, set := range sets {
+		for _, sha := range set.order {
+			if v, ok := signed[sha]; ok {
+				set.rows[sha]["signed_by_github"] = v
+			} else {
+				missing++
+			}
+		}
+	}
+	if missing > 0 {
+		output.Warnf("\nWarning: GitHub did not find %d commits of pull request %s#%d when reading their signatures, their signed_by_github is inferred from the committer\n", missing, fullName, number)
+	}
+	return nil
+}
+
+// githubSignatures reads wasSignedByGitHub for the given commits, maxPageSize per GraphQL query.
+// Commits GitHub can't find are left out.
+func (s *GithubSource) githubSignatures(ctx context.Context, fullName string, shas []string) (map[string]bool, error) {
+	owner, name, _ := strings.Cut(fullName, "/")
+	signed := make(map[string]bool, len(shas))
+	for start := 0; start < len(shas); start += maxPageSize {
+		batch := shas[start:min(start+maxPageSize, len(shas))]
+		parts := make([]string, len(batch))
+		for i, sha := range batch {
+			parts[i] = fmt.Sprintf("c%d: object(oid: %q) { ... on Commit { signature { wasSignedByGitHub } } }", i, sha)
+		}
+		query := "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { " + strings.Join(parts, " ") + " } rateLimit { limit cost remaining resetAt } }"
+		data, _, err := s.executeGraphQL(ctx, query, map[string]interface{}{"owner": owner, "name": name})
+		if err != nil {
+			return nil, err
+		}
+		var res struct {
+			Repository map[string]*struct {
+				Signature *struct {
+					WasSignedByGitHub bool `json:"wasSignedByGitHub"`
+				} `json:"signature"`
+			} `json:"repository"`
+		}
+		if err := json.Unmarshal(data, &res); err != nil {
+			return nil, fmt.Errorf("failed to decode commit signatures: %w", err)
+		}
+		for i, sha := range batch {
+			if c := res.Repository[fmt.Sprintf("c%d", i)]; c != nil {
+				signed[sha] = c.Signature != nil && c.Signature.WasSignedByGitHub
+			}
+		}
+	}
+	return signed, nil
+}
+
+func prCommitRow(prColumns, commit map[string]interface{}, replaced bool, replacedAt interface{}) map[string]interface{} {
+	row := make(map[string]interface{}, len(prColumns)+len(commit)+2)
+	for k, v := range prColumns {
+		row[k] = v
+	}
+	for k, v := range commit {
+		row[k] = v
+	}
+	row["replaced_by_force_push"] = replaced
+	row["replaced_at"] = replacedAt
+	return row
+}
+
+// prCompareBase is the base every compare of a pull request starts from. GitHub freezes baseRefOid
+// at the merge, so it also holds for merged pull requests, fast-forward merges included.
+func prCompareBase(pr pullRequestNode) string {
+	return pr.BaseRefOid
+}
+
+// finalPRVersion returns the commits of the pull request's head: GraphQL's list up to
+// prCommitListCap commits, else every commit compare finds between the base and the head. It returns
+// the pull request as last read (listedPRCommits may read it again) and read = false when it is to be
+// skipped. baseInFinal is set when the compare shows the base inside the head, nil when no compare
+// was needed.
+func (s *GithubSource) finalPRVersion(ctx context.Context, fullName string, pr pullRequestNode, opts source.ReadOptions) (pullRequestNode, *commitSet, *bool, bool, error) {
+	final := newCommitSet()
+	if pr.Commits.TotalCount <= prCommitListCap {
+		listed, commits, read, err := s.listedPRCommits(ctx, fullName, pr, opts)
+		if err != nil || !read {
+			return listed, nil, nil, false, err
+		}
+		pr = listed
+		if pr.Commits.TotalCount <= prCommitListCap {
+			for _, c := range commits {
+				final.add(c.Oid, graphQLCommitRow(c))
+			}
+			return pr, final, nil, true, nil
+		}
+	}
+
+	commits, behindBy, err := s.compareAll(ctx, fullName, prCompareBase(pr), pr.HeadRefOid)
+	if err != nil {
+		return pr, nil, nil, false, fmt.Errorf("failed to read the commits of pull request %s#%d: %w", fullName, pr.Number, err)
+	}
+	for _, c := range commits {
+		final.add(c.SHA, restCommitRow(c))
+	}
+	baseInFinal := behindBy == 0
+	return pr, final, &baseInFinal, true, nil
+}
+
+// replacedPRCommits reads the version each force push replaced and keeps the commits that are not
+// in the final version. When the base is inside the final head, compare(head...before) gives
+// exactly those commits; otherwise the version is read from the base and the final version is
+// taken out.
+func (s *GithubSource) replacedPRCommits(ctx context.Context, fullName string, pr pullRequestNode, final *commitSet, baseInFinal *bool, events []*forcePushEvent) (*commitSet, map[string]time.Time, error) {
+	replaced := newCommitSet()
+	replacedAt := make(map[string]time.Time)
+	if len(events) == 0 {
+		return replaced, replacedAt, nil
+	}
+	var err error
+
+	base := prCompareBase(pr)
+	if baseInFinal == nil {
+		res, err := s.fetchCompare(ctx, fullName, base, pr.HeadRefOid, 1)
+		if err != nil && !errors.Is(err, errNoCommonAncestor) {
+			return nil, nil, fmt.Errorf("failed to compare pull request %s#%d with its base: %w", fullName, pr.Number, err)
+		}
+		inside := err == nil && res.BehindBy == 0
+		baseInFinal = &inside
+	}
+
+	for _, e := range events {
+		before := e.BeforeCommit.Oid
+		var version []restCommit
+		if *baseInFinal {
+			version, _, err = s.compareAll(ctx, fullName, pr.HeadRefOid, before)
+		} else {
+			version, _, err = s.compareAll(ctx, fullName, base, before)
+		}
+		if replacedVersionUnavailable(err) {
+			output.Warnf("\nWarning: skipping the version of pull request %s#%d replaced by the force push at %s: %v\n", fullName, pr.Number, e.CreatedAt, err)
+			continue
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to read the version of pull request %s#%d replaced by the force push at %s: %w", fullName, pr.Number, e.CreatedAt, err)
+		}
+		at, err := time.Parse(time.RFC3339, e.CreatedAt)
+		if err != nil {
+			return nil, nil, fmt.Errorf("pull request %s#%d: invalid force push time %q: %w", fullName, pr.Number, e.CreatedAt, err)
+		}
+		for _, c := range version {
+			if final.has(c.SHA) {
+				continue
+			}
+			replaced.add(c.SHA, restCommitRow(c))
+			markReplaced(replacedAt, c.SHA, at)
+		}
+	}
+	return replaced, replacedAt, nil
+}
+
+// markReplaced keeps the latest force push that replaced a version holding the commit: the push
+// that took it out of the pull request for good. Normal pushes only add commits, so every earlier
+// replaced version holding it was followed by one that still had it.
+func markReplaced(replacedAt map[string]time.Time, sha string, at time.Time) {
+	if prev, ok := replacedAt[sha]; !ok || at.After(prev) {
+		replacedAt[sha] = at
+	}
+}
+
+// replacedVersionUnavailable reports a replaced head GitHub no longer serves (404) or doesn't know
+// (422). The rest of the pull request is still read.
+func replacedVersionUnavailable(err error) bool {
+	var failed compareFailedError
+	return errors.As(err, &failed) && (failed.status == http.StatusNotFound || failed.status == http.StatusUnprocessableEntity)
+}
+
+// forcePushEvents returns the pull request's force pushes with a replaced head, oldest first, and
+// whether its head moved away from pr's while the pages after the first were read. A force push
+// whose replaced head GitHub no longer shows is skipped with a warning.
+func (s *GithubSource) forcePushEvents(ctx context.Context, fullName string, pr pullRequestNode) ([]*forcePushEvent, bool, error) {
+	nodes := pr.ForcePushes.Nodes
+	pageInfo := pr.ForcePushes.PageInfo
+	for pageInfo.HasNextPage {
+		if pageInfo.EndCursor == "" {
+			return nil, false, fmt.Errorf("pull request %s#%d: GitHub reported more force pushes without a cursor to read them", fullName, pr.Number)
+		}
+		var page struct {
+			HeadRefOid  string              `json:"headRefOid"`
+			ForcePushes forcePushConnection `json:"forcePushes"`
+		}
+		if err := s.pullRequestPage(ctx, fullName, pr.Number, prForcePushesPageQuery, pageInfo.EndCursor, &page); err != nil {
+			return nil, false, err
+		}
+		if page.HeadRefOid != pr.HeadRefOid {
+			return nil, true, nil
+		}
+		nodes = append(nodes, page.ForcePushes.Nodes...)
+		pageInfo = page.ForcePushes.PageInfo
+	}
+
+	var events []*forcePushEvent
+	for _, e := range nodes {
+		if e == nil {
+			continue
+		}
+		if e.BeforeCommit == nil || e.BeforeCommit.Oid == "" {
+			output.Warnf("\nWarning: GitHub does not show the head replaced by the force push at %s in pull request %s#%d, skipping that version\n", e.CreatedAt, fullName, pr.Number)
+			continue
+		}
+		events = append(events, e)
+	}
+	sort.SliceStable(events, func(i, j int) bool { return events[i].CreatedAt < events[j].CreatedAt })
+	return events, false, nil
+}
+
+// listedPRCommits returns the pull request's commits as GitHub lists them, reading the pages after
+// the first 100. Over prCommitListCap commits GitHub lists only the newest ones. When the pull
+// request changes between two pages (its head moves) or the commits read don't match the count, the
+// whole pull request is read again, with a warning, up to prCommitPageRetries times; then the run
+// fails. It returns the pull request as last read, and read = false when that read shows it updated
+// outside the interval, so the run whose interval holds its last update reads it.
+func (s *GithubSource) listedPRCommits(ctx context.Context, fullName string, pr pullRequestNode, opts source.ReadOptions) (pullRequestNode, []gqlCommit, bool, error) {
+	for retry := 0; ; retry++ {
+		commits, headMoved, err := s.prCommitPages(ctx, fullName, pr.Number, pr.Commits, pr.HeadRefOid)
+		if err != nil {
+			return pr, nil, false, err
+		}
+		want := min(pr.Commits.TotalCount, prCommitListCap)
+		if !headMoved && len(commits) == want {
+			return pr, commits, true, nil
+		}
+		problem := fmt.Sprintf("GitHub listed %d commits, expected %d", len(commits), want)
+		if headMoved {
+			problem = "its head changed while its commits were read"
+		}
+		if retry == prCommitPageRetries {
+			return pr, nil, false, fmt.Errorf("pull request %s#%d: %s, also when read again", fullName, pr.Number, problem)
+		}
+		output.Warnf("\nWarning: pull request %s#%d: %s, reading its commits again (retry %d of %d)\n", fullName, pr.Number, problem, retry+1, prCommitPageRetries)
+		var read bool
+		if pr, read, err = s.rereadPullRequest(ctx, fullName, pr.Number, opts); err != nil || !read {
+			return pr, nil, false, err
+		}
+	}
+}
+
+// rereadPullRequest reads a pull request again with everything the listing reads. read is false when
+// it was updated outside the interval meanwhile: it is skipped, with a warning, and the run whose
+// interval holds its last update reads it.
+func (s *GithubSource) rereadPullRequest(ctx context.Context, fullName string, number int, opts source.ReadOptions) (pullRequestNode, bool, error) {
+	var pr pullRequestNode
+	if err := s.pullRequestPage(ctx, fullName, number, pullRequestQuery, "", &pr); err != nil {
+		return pr, false, err
+	}
+	read, _, err := prInInterval(pr.UpdatedAt, opts)
+	if err == nil && !read {
+		output.Warnf("\nWarning: pull request %s#%d was updated after the interval while it was read, skipping it; the run whose interval holds its last update reads it\n", fullName, number)
+	}
+	return pr, read, err
+}
+
+// prCommitPages reads the commit pages after first and reports whether the pull request's head moved
+// away from head meanwhile.
+func (s *GithubSource) prCommitPages(ctx context.Context, fullName string, number int, first prCommitConnection, head string) ([]gqlCommit, bool, error) {
+	nodes := first.Nodes
+	pageInfo := first.PageInfo
+	headMoved := false
+	for pageInfo.HasNextPage {
+		if pageInfo.EndCursor == "" {
+			return nil, false, fmt.Errorf("pull request %s#%d: GitHub reported more commits without a cursor to read them", fullName, number)
+		}
+		var page struct {
+			HeadRefOid string             `json:"headRefOid"`
+			Commits    prCommitConnection `json:"commits"`
+		}
+		if err := s.pullRequestPage(ctx, fullName, number, prCommitsPageQuery, pageInfo.EndCursor, &page); err != nil {
+			return nil, false, err
+		}
+		headMoved = headMoved || page.HeadRefOid != head
+		nodes = append(nodes, page.Commits.Nodes...)
+		pageInfo = page.Commits.PageInfo
+	}
+	commits := make([]gqlCommit, 0, len(nodes))
+	for _, n := range nodes {
+		commits = append(commits, n.Commit)
+	}
+	return commits, headMoved, nil
+}
+
+// pullRequestPage runs a per-pull-request follow-up query and decodes its pullRequest object.
+func (s *GithubSource) pullRequestPage(ctx context.Context, fullName string, number int, query, after string, into interface{}) error {
+	owner, name, _ := strings.Cut(fullName, "/")
+	vars := map[string]interface{}{"owner": owner, "name": name, "number": number}
+	if after != "" {
+		vars["after"] = after
+	}
+	data, _, err := s.executeGraphQL(ctx, query, vars)
+	if err != nil {
+		return fmt.Errorf("failed to read pull request %s#%d: %w", fullName, number, err)
+	}
+	var page struct {
+		Repository *struct {
+			PullRequest json.RawMessage `json:"pullRequest"`
+		} `json:"repository"`
+	}
+	if err := json.Unmarshal(data, &page); err != nil {
+		return fmt.Errorf("failed to decode pull request %s#%d: %w", fullName, number, err)
+	}
+	if page.Repository == nil || len(page.Repository.PullRequest) == 0 || string(page.Repository.PullRequest) == "null" {
+		return fmt.Errorf("unexpected response format: missing pull request %s#%d", fullName, number)
+	}
+	if err := json.Unmarshal(page.Repository.PullRequest, into); err != nil {
+		return fmt.Errorf("failed to decode pull request %s#%d: %w", fullName, number, err)
+	}
+	return nil
+}
+
+// compareAll returns every commit reachable from head and not from base, which a single compare
+// cuts at about 10,000. When fewer commits come back than ahead_by, the parents of returned commits
+// that were not returned become new heads, each compared with base, level by level. A head with no
+// common ancestor with base is listed whole. The union must match ahead_by of base...head. It also
+// returns behind_by of base...head (-1 without a common ancestor).
+func (s *GithubSource) compareAll(ctx context.Context, fullName, base, head string) ([]restCommit, int, error) {
+	var collected []restCommit
+	found := make(map[string]bool)
+	queued := map[string]bool{head: true}
+	queue := []string{head}
+	total, behindBy := -1, -1
+
+	for len(queue) > 0 {
+		h := queue[0]
+		queue = queue[1:]
+		if found[h] || (h == base && total >= 0) {
+			continue
+		}
+
+		var commits []restCommit
+		var aheadBy int
+		res, err := s.fetchCompare(ctx, fullName, base, h, maxPageSize)
+		switch {
+		case errors.Is(err, errNoCommonAncestor):
+			commits, err = s.listCommitHistory(ctx, fullName, h)
+			if err != nil {
+				return nil, 0, err
+			}
+			aheadBy = len(commits)
+		case err != nil:
+			return nil, 0, err
+		default:
+			commits, aheadBy = res.Commits, res.AheadBy
+		}
+		if total < 0 {
+			total = aheadBy
+			if res != nil {
+				behindBy = res.BehindBy
+			}
+		}
+
+		returned := make(map[string]bool, len(commits))
+		for _, c := range commits {
+			returned[c.SHA] = true
+			if !found[c.SHA] {
+				found[c.SHA] = true
+				collected = append(collected, c)
+			}
+		}
+		if len(commits) < aheadBy {
+			var frontier []string
+			for _, c := range commits {
+				for _, p := range c.Parents {
+					if !returned[p.SHA] && !found[p.SHA] && !queued[p.SHA] {
+						queued[p.SHA] = true
+						frontier = append(frontier, p.SHA)
+					}
+				}
+			}
+			config.Debug("[GITHUB] compare %s...%s in %s returned %d of %d commits, splitting at %d heads", shortSHA(base), shortSHA(h), fullName, len(commits), aheadBy, len(frontier))
+			queue = append(queue, frontier...)
+		}
+	}
+
+	if len(collected) != total {
+		return nil, 0, fmt.Errorf("compare %s...%s in %s found %d commits, GitHub counts %d", shortSHA(base), shortSHA(head), fullName, len(collected), total)
+	}
+	return collected, behindBy, nil
+}
+
+// fetchCompare reads compare base...head, all pages of perPage commits: until a short page, a page
+// with nothing new, or ahead_by commits.
+func (s *GithubSource) fetchCompare(ctx context.Context, fullName, base, head string, perPage int) (*compareResponse, error) {
+	owner, name, _ := strings.Cut(fullName, "/")
+	path := fmt.Sprintf("/repos/%s/%s/compare/%s...%s", url.PathEscape(owner), url.PathEscape(name), url.PathEscape(base), url.PathEscape(head))
+	var res *compareResponse
+	seen := make(map[string]bool)
+
+	for page := 1; ; page++ {
+		resp, err := s.restClient.R(ctx).Get(path + "?per_page=" + strconv.Itoa(perPage) + "&page=" + strconv.Itoa(page))
+		if err != nil {
+			return nil, fmt.Errorf("failed to compare %s...%s in %s: %w", shortSHA(base), shortSHA(head), fullName, err)
+		}
+		if !resp.IsSuccess() {
+			if resp.StatusCode() == http.StatusNotFound && strings.Contains(resp.String(), "No common ancestor") {
+				return nil, errNoCommonAncestor
+			}
+			return nil, compareFailedError{fmt.Errorf("compare %s...%s in %s failed with status %d: %s", shortSHA(base), shortSHA(head), fullName, resp.StatusCode(), resp.String()), resp.StatusCode()}
+		}
+		var pageRes compareResponse
+		if err := json.Unmarshal(resp.Body(), &pageRes); err != nil {
+			return nil, fmt.Errorf("failed to decode compare %s...%s in %s: %w", shortSHA(base), shortSHA(head), fullName, err)
+		}
+		if res == nil {
+			res = &compareResponse{Status: pageRes.Status, AheadBy: pageRes.AheadBy, BehindBy: pageRes.BehindBy}
+		}
+		added := 0
+		for _, c := range pageRes.Commits {
+			if !seen[c.SHA] {
+				seen[c.SHA] = true
+				res.Commits = append(res.Commits, c)
+				added++
+			}
+		}
+		if perPage < maxPageSize || len(pageRes.Commits) < perPage || added == 0 || len(res.Commits) >= res.AheadBy {
+			return res, nil
+		}
+	}
+}
+
+// listCommitHistory lists every commit reachable from head, for a head that shares no history with
+// the base. This listing has no 10,000 cap.
+func (s *GithubSource) listCommitHistory(ctx context.Context, fullName, head string) ([]restCommit, error) {
+	owner, name, _ := strings.Cut(fullName, "/")
+	params := url.Values{}
+	params.Set("sha", head)
+	params.Set("per_page", strconv.Itoa(maxPageSize))
+	var commits []restCommit
+	for next := fmt.Sprintf("/repos/%s/%s/commits?%s", url.PathEscape(owner), url.PathEscape(name), params.Encode()); next != ""; {
+		resp, err := s.restClient.R(ctx).Get(next)
+		if err != nil {
+			return nil, fmt.Errorf("failed to list the history of %s in %s: %w", shortSHA(head), fullName, err)
+		}
+		if !resp.IsSuccess() {
+			return nil, compareFailedError{fmt.Errorf("listing the history of %s in %s failed with status %d: %s", shortSHA(head), fullName, resp.StatusCode(), resp.String()), resp.StatusCode()}
+		}
+		var page []restCommit
+		if err := json.Unmarshal(resp.Body(), &page); err != nil {
+			return nil, fmt.Errorf("failed to decode the history of %s in %s: %w", shortSHA(head), fullName, err)
+		}
+		commits = append(commits, page...)
+		next = extractNextPageURL(resp.Header().Get("Link"))
+	}
+	return commits, nil
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 10 {
+		return sha[:10]
+	}
+	return sha
+}
+
+func pullRequestColumns(fullName string, pr pullRequestNode) map[string]interface{} {
+	cols := map[string]interface{}{
+		"repo":             fullName,
+		"pr_number":        pr.Number,
+		"pr_state":         strings.ToLower(pr.State),
+		"pr_url":           pr.URL,
+		"pr_title":         pr.Title,
+		"pr_author":        nil,
+		"pr_created_at":    nullIfEmpty(pr.CreatedAt),
+		"pr_updated_at":    nullIfEmpty(pr.UpdatedAt),
+		"pr_closed_at":     nil,
+		"pr_merged_at":     nil,
+		"base_ref":         pr.BaseRefName,
+		"head_ref":         pr.HeadRefName,
+		"head_repo":        nil,
+		"merge_commit_sha": nil,
+	}
+	if pr.Author != nil {
+		cols["pr_author"] = pr.Author.Login
+	}
+	if pr.ClosedAt != nil {
+		cols["pr_closed_at"] = *pr.ClosedAt
+	}
+	if pr.MergedAt != nil {
+		cols["pr_merged_at"] = *pr.MergedAt
+	}
+	if pr.HeadRepository != nil {
+		cols["head_repo"] = pr.HeadRepository.NameWithOwner
+	}
+	if pr.MergeCommit != nil {
+		cols["merge_commit_sha"] = pr.MergeCommit.Oid
+	}
+	return cols
+}
+
+func graphQLCommitRow(c gqlCommit) map[string]interface{} {
+	row := map[string]interface{}{
+		"sha":                 c.Oid,
+		"commit_url":          c.URL,
+		"message":             c.Message,
+		"author_name":         nullIfEmpty(c.Author.Name),
+		"author_email":        nullIfEmpty(c.Author.Email),
+		"author_login":        gitActorLogin(c.Author),
+		"authored_at":         nullIfEmpty(c.Author.Date),
+		"committer_name":      nullIfEmpty(c.Committer.Name),
+		"committer_email":     nullIfEmpty(c.Committer.Email),
+		"committer_login":     gitActorLogin(c.Committer),
+		"committed_at":        nullIfEmpty(c.Committer.Date),
+		"parent_count":        c.Parents.TotalCount,
+		"verified":            false,
+		"verification_reason": "unsigned",
+		"signed_by_github":    false,
+	}
+	if sig := c.Signature; sig != nil {
+		row["verified"] = sig.IsValid
+		row["verification_reason"] = signatureReason(sig.State)
+		row["signed_by_github"] = sig.WasSignedByGitHub
+	}
+	return row
+}
+
+// gitActorLogin is the account GitHub links to a commit's author or committer. GraphQL shows
+// commits GitHub made itself with no account, where REST shows web-flow.
+func gitActorLogin(a gqlGitActor) interface{} {
+	if a.User != nil && a.User.Login != "" {
+		return a.User.Login
+	}
+	if strings.EqualFold(a.Email, gitHubCommitterEmail) {
+		return webFlowLogin
+	}
+	return nil
+}
+
+var signatureReasons = map[string]string{
+	"MALFORMED_SIG":    "malformed_signature",
+	"UNKNOWN_SIG_TYPE": "unknown_signature_type",
+}
+
+// signatureReason maps GraphQL's GitSignatureState to the REST verification reason.
+func signatureReason(state string) string {
+	if reason, ok := signatureReasons[state]; ok {
+		return reason
+	}
+	return strings.ToLower(state)
+}
+
+func restCommitRow(c restCommit) map[string]interface{} {
+	row := map[string]interface{}{
+		"sha":                 c.SHA,
+		"commit_url":          c.HTMLURL,
+		"message":             c.Commit.Message,
+		"author_name":         nil,
+		"author_email":        nil,
+		"author_login":        nil,
+		"authored_at":         nil,
+		"committer_name":      nil,
+		"committer_email":     nil,
+		"committer_login":     nil,
+		"committed_at":        nil,
+		"parent_count":        len(c.Parents),
+		"verified":            false,
+		"verification_reason": nil,
+		"signed_by_github":    false,
+	}
+	if a := c.Commit.Author; a != nil {
+		row["author_name"], row["author_email"], row["authored_at"] = nullIfEmpty(a.Name), nullIfEmpty(a.Email), nullIfEmpty(a.Date)
+	}
+	if a := c.Commit.Committer; a != nil {
+		row["committer_name"], row["committer_email"], row["committed_at"] = nullIfEmpty(a.Name), nullIfEmpty(a.Email), nullIfEmpty(a.Date)
+	}
+	if c.Author != nil && c.Author.Login != "" {
+		row["author_login"] = c.Author.Login
+	}
+	committerLogin := ""
+	if c.Committer != nil {
+		committerLogin = c.Committer.Login
+	}
+	if committerLogin != "" {
+		row["committer_login"] = committerLogin
+	}
+	if v := c.Commit.Verification; v != nil {
+		row["verified"] = v.Verified
+		row["verification_reason"] = nullIfEmpty(v.Reason)
+		row["signed_by_github"] = v.Verified && committerLogin == webFlowLogin
+	}
+	return row
+}
+
+func nullIfEmpty(s string) interface{} {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+// rowBatcher converts rows to Arrow batches, splitting at opts.MaxBatchBytes and stopping at
+// opts.Limit.
+type rowBatcher struct {
+	results chan<- source.RecordBatchResult
+	fields  []schema.Column
+	opts    source.ReadOptions
+	table   string
+	items   []map[string]interface{}
+	bytes   int64
+	sent    int
+}
+
+// add queues a row and reports whether opts.Limit is reached.
+func (b *rowBatcher) add(row map[string]interface{}) (bool, error) {
+	if b.opts.MaxBatchBytes > 0 {
+		rowBytes := arrowconv.RowBytes(row)
+		if len(b.items) > 0 && b.bytes+rowBytes > b.opts.MaxBatchBytes {
+			if err := b.flush(); err != nil {
+				return false, err
+			}
+		}
+		b.bytes += rowBytes
+	}
+	b.items = append(b.items, row)
+	return b.opts.Limit > 0 && b.sent+len(b.items) >= b.opts.Limit, nil
+}
+
+func (b *rowBatcher) flush() error {
+	if len(b.items) == 0 {
+		return nil
+	}
+	record, err := arrowconv.ItemsToArrowRecordWithSchema(b.items, b.fields, b.opts.ExcludeColumns)
+	if err != nil {
+		return fmt.Errorf("failed to convert %s to Arrow: %w", b.table, err)
+	}
+	b.results <- source.RecordBatchResult{Batch: record}
+	b.sent += len(b.items)
+	b.items = nil
+	b.bytes = 0
 	return nil
 }

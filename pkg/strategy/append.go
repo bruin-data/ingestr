@@ -98,7 +98,9 @@ func (s *AppendStrategy) Execute(ctx context.Context, job *IngestionJob) error {
 		FullRefresh:                     job.Config.FullRefresh,
 	}
 
-	records, err := job.GetRecords(ctx, readOpts)
+	readCtx, cancelRead := context.WithCancel(ctx)
+	defer cancelRead()
+	records, err := job.GetRecords(readCtx, readOpts)
 	if err != nil {
 		return fmt.Errorf("failed to get records: %w", err)
 	}
@@ -123,6 +125,8 @@ func (s *AppendStrategy) Execute(ctx context.Context, job *IngestionJob) error {
 		writeErr = job.Destination.WriteParallel(ctx, records, writeOpts)
 	}
 	if writeErr != nil {
+		cancelRead()
+		source.DrainResults(records, streamAbortDrainTimeout)
 		return fmt.Errorf("failed to write data: %w", writeErr)
 	}
 

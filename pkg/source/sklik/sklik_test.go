@@ -3,6 +3,7 @@ package sklik
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -160,5 +161,41 @@ func TestAccountIsNotInPrimaryKeys(t *testing.T) {
 				t.Errorf("%s has %s in its primary key %v", name, accountColumn, tc.primaryKeys)
 			}
 		}
+	}
+}
+
+// readReport pages over ENTITIES (totalCount), not rows. Observed on a live account:
+// pages of [0 7 4 65 124 128 0 ...] rows over 697 keywords. A reader that stops on
+// the first empty or short page returns nothing; this one must walk to totalCount.
+func TestReadReportPassWalksPastEmptyPages(t *testing.T) {
+	var offsets []int
+	row := `{"query":"q%d","campaign":{"id":1},"keyword":{"id":%d},"stats":[{"date":20261001,"impressions":1}]}`
+	pages := map[int]string{
+		0:   `[]`,
+		50:  "[" + fmt.Sprintf(row, 1, 1) + "," + fmt.Sprintf(row, 2, 2) + "]",
+		100: "[" + fmt.Sprintf(row, 3, 3) + "]",
+	}
+	s := &Source{accountID: 1, session: "s", client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var params []json.RawMessage
+		_ = json.NewDecoder(r.Body).Decode(&params)
+		var opts struct {
+			Offset int `json:"offset"`
+		}
+		_ = json.Unmarshal(params[2], &opts)
+		offsets = append(offsets, opts.Offset)
+		body := `{"status":200,"session":"s","report":` + pages[opts.Offset] + `}`
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})}}
+
+	results := make(chan source.RecordBatchResult, 10)
+	n, err := s.readReportPass(context.Background(), supportedTables["search_queries"], "r1", 120, 50, source.ReadOptions{}, results)
+	if err != nil {
+		t.Fatalf("readReportPass: %v", err)
+	}
+	if n != 3 {
+		t.Errorf("emitted %d rows, want 3 (page 0 is empty, data is on pages 1 and 2)", n)
+	}
+	if fmt.Sprint(offsets) != "[0 50 100]" {
+		t.Errorf("read offsets %v, want [0 50 100] up to totalCount=120", offsets)
 	}
 }

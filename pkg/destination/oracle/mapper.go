@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/bruin-data/ingestr/pkg/destination"
+	"github.com/bruin-data/ingestr/pkg/naming"
 	"github.com/bruin-data/ingestr/pkg/schema"
 )
 
@@ -52,6 +53,10 @@ func mapDataTypeToOracle(col schema.Column, primaryKey bool) string {
 		}
 		if primaryKey || strings.EqualFold(col.Name, destination.CDCLSNColumn) {
 			return fmt.Sprintf("VARCHAR2(%d CHAR)", oracleDefaultComparableStringLength)
+		}
+		// Run ids are short hex tokens; a CLOB would force LOB writes on every row.
+		if strings.EqualFold(col.Name, naming.IngestrRunIDColumn) {
+			return "VARCHAR2(64 CHAR)"
 		}
 		return "CLOB"
 	case schema.TypeBinary:

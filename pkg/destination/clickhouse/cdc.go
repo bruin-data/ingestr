@@ -202,7 +202,9 @@ func (d *ClickHouseDestination) checkCDCIncarnation(ctx context.Context, table, 
 //     expected incarnation at its expected data version (the target was
 //     replaced or written concurrently), it is exchanged back untouched;
 //   - any failure exchanges every already-published table back in reverse
-//     order, so a failed batch leaves no table changed;
+//     order, so a failed batch leaves no table changed, unless a published
+//     table was written after it went live: that table stays published so
+//     the outside write is not discarded, as after a crash between exchanges;
 //   - a crash between exchanges leaves CDC state uncommitted, and the next run
 //     replays the batch; LSN-ordered merges make the replay idempotent, as in
 //     the StarRocks destination.
@@ -216,6 +218,7 @@ type cdcShadowPlan struct {
 	shadowDB            string
 	shadowName          string
 	shadowID            string
+	shadowVersion       string
 	shadowConsumed      bool
 	keepShadow          bool
 }
@@ -453,6 +456,11 @@ func (d *ClickHouseDestination) publishCDCShadowPlans(ctx context.Context, plans
 		if err := d.waitForMutations(ctx, p.shadowDB, p.shadowName); err != nil {
 			return err
 		}
+		shadowVersion, err := d.tableDataVersion(ctx, p.shadowDB, p.shadowName)
+		if err != nil {
+			return err
+		}
+		p.shadowVersion = shadowVersion
 		if err := d.verifyPlanSource(ctx, p, p.targetDB, p.targetName); err != nil {
 			return err
 		}
@@ -492,14 +500,35 @@ func (d *ClickHouseDestination) publishCDCShadowPlans(ctx context.Context, plans
 
 // rollbackPublishedShadows exchanges published tables back in reverse order,
 // verifying that the table each exchange displaced is back at the target name
-// and the shadow is back at its own name. A table that cannot be restored is
-// kept at its shadow name and reported.
+// and the shadow is back at its own name. A published table that was replaced
+// or written since it went live is left in place, so an outside write is never
+// moved aside and dropped. A table that cannot be restored, or that is written
+// while being restored, is kept at its shadow name and reported.
 func (d *ClickHouseDestination) rollbackPublishedShadows(ctx context.Context, published []*cdcShadowPlan) error {
 	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
 	defer cancel()
 	var errs []error
 	for i := len(published) - 1; i >= 0; i-- {
 		p := published[i]
+		live, liveExists, err := d.readTableMeta(rollbackCtx, p.targetDB, p.targetName)
+		var liveVersion string
+		if err == nil && liveExists {
+			liveVersion, err = d.tableDataVersion(rollbackCtx, p.targetDB, p.targetName)
+		}
+		if err != nil {
+			p.keepShadow = true
+			errs = append(errs, fmt.Errorf("inspect published ClickHouse CDC target %s before restoring it (the table it replaced is kept at %s): %w", p.table, p.shadowTable(), err))
+			continue
+		}
+		if !liveExists || live.physicalID() != p.shadowID {
+			p.keepShadow = true
+			errs = append(errs, fmt.Errorf("published ClickHouse CDC target %s was replaced outside this run and is not restored; the table it replaced is kept at %s", p.table, p.shadowTable()))
+			continue
+		}
+		if liveVersion != p.shadowVersion {
+			errs = append(errs, fmt.Errorf("published ClickHouse CDC target %s was written outside this run after it was published; it is left published so that write is kept, and the next run replays the batch", p.table))
+			continue
+		}
 		displaced, displacedExists, displacedErr := d.readTableMeta(rollbackCtx, p.shadowDB, p.shadowName)
 		if err := d.exchangeShadow(rollbackCtx, p); err != nil {
 			p.keepShadow = true
@@ -517,6 +546,12 @@ func (d *ClickHouseDestination) rollbackPublishedShadows(ctx context.Context, pu
 			restored.physicalID() != displaced.physicalID() || shadow.physicalID() != p.shadowID {
 			p.keepShadow = true
 			errs = append(errs, fmt.Errorf("restored ClickHouse CDC target %s does not hold the table the publish displaced; table kept at %s", p.table, p.shadowTable()))
+			continue
+		}
+		shadowVersion, err := d.tableDataVersion(rollbackCtx, p.shadowDB, p.shadowName)
+		if err != nil || shadowVersion != p.shadowVersion {
+			p.keepShadow = true
+			errs = append(errs, errors.Join(fmt.Errorf("published ClickHouse CDC target %s may have been written outside this run while it was being restored; that table is kept at %s", p.table, p.shadowTable()), err))
 		}
 	}
 	return errors.Join(errs...)
@@ -761,18 +796,18 @@ func buildCDCHardDeleteSQL(targetDB, targetName, stagingDB, stagingName string, 
 	deleted := quoteIdentifier(destination.CDCDeletedColumn)
 
 	pkExpr := pkTupleExpr(primaryKeys, "")
-	targetPKExpr := pkTupleExpr(primaryKeys, "target")
+	targetPKExpr := pkTupleExpr(primaryKeys, "__ingestr_target")
 	joinConds := make([]string, len(primaryKeys))
 	for i, pk := range primaryKeys {
 		qk := quoteIdentifier(pk)
-		joinConds[i] = fmt.Sprintf("target.%s = s.%s", qk, qk)
+		joinConds[i] = fmt.Sprintf("__ingestr_target.%s = __ingestr_source.%s", qk, qk)
 	}
 
 	return fmt.Sprintf(
 		"ALTER TABLE %s%s DELETE WHERE %s IN ("+
-			"SELECT %s FROM %s AS target FINAL "+
-			"INNER JOIN %s AS s ON %s "+
-			"WHERE target.%s = true AND s.%s = true AND target.%s = s.%s"+
+			"SELECT %s FROM %s AS __ingestr_target FINAL "+
+			"INNER JOIN %s AS __ingestr_source ON %s "+
+			"WHERE __ingestr_target.%s = true AND __ingestr_source.%s = true AND __ingestr_target.%s = __ingestr_source.%s"+
 			")%s",
 		target, onClusterClause(cluster), pkExpr,
 		targetPKExpr, target,
@@ -841,20 +876,20 @@ func buildCDCMergeInsert(targetDB, targetName, stagingDB, stagingName string, op
 
 	unchangedSelect := "'[]'"
 	if hasUnchanged {
-		unchangedSelect = fmt.Sprintf("ifNull(s.%s, '[]')", quoteIdentifier(destination.CDCUnchangedColsColumn))
+		unchangedSelect = fmt.Sprintf("ifNull(__ingestr_source.%s, '[]')", quoteIdentifier(destination.CDCUnchangedColsColumn))
 	}
 
 	changesCTE := fmt.Sprintf(
 		"changes AS ("+
-			"SELECT %s, %s AS %s FROM %s AS s "+
-			"LEFT JOIN %s AS t ON %s "+
-			"LEFT JOIN (SELECT %s, %s, toUInt8(1) AS %s FROM %s WHERE %s = true GROUP BY %s, %s) AS __ingestr_tb ON %s AND s.%s = __ingestr_tb.%s "+
-			"WHERE ifNull(t.%s, 0) = 0 OR t.%s IS NULL OR s.%s > t.%s "+
-			"OR (s.%s = t.%s AND ifNull(t.%s, false) = false AND ifNull(__ingestr_tb.%s, 0) = 1)"+
+			"SELECT %s, %s AS %s FROM %s AS __ingestr_source "+
+			"LEFT JOIN %s AS __ingestr_target ON %s "+
+			"LEFT JOIN (SELECT %s, %s, toUInt8(1) AS %s FROM %s WHERE %s = true GROUP BY %s, %s) AS __ingestr_tb ON %s AND __ingestr_source.%s = __ingestr_tb.%s "+
+			"WHERE ifNull(__ingestr_target.%s, 0) = 0 OR __ingestr_target.%s IS NULL OR __ingestr_source.%s > __ingestr_target.%s "+
+			"OR (__ingestr_source.%s = __ingestr_target.%s AND ifNull(__ingestr_target.%s, false) = false AND ifNull(__ingestr_tb.%s, 0) = 1)"+
 			")",
-		aliased("s"), unchangedSelect, unchangedCol, staging,
-		targetScoped, joinOn("s", "t"),
-		pkList, lsn, tombstoneCol, staging, deleted, pkList, lsn, joinOn("s", "__ingestr_tb"), lsn, lsn,
+		aliased("__ingestr_source"), unchangedSelect, unchangedCol, staging,
+		targetScoped, joinOn("__ingestr_source", "__ingestr_target"),
+		pkList, lsn, tombstoneCol, staging, deleted, pkList, lsn, joinOn("__ingestr_source", "__ingestr_tb"), lsn, lsn,
 		presentCol, lsn, lsn, lsn,
 		lsn, lsn, deleted, tombstoneCol,
 	)
@@ -862,8 +897,8 @@ func buildCDCMergeInsert(targetDB, targetName, stagingDB, stagingName string, op
 	quotedCols := strings.Join(quoteColumns(cols), ", ")
 	if opts.CDCSnapshot {
 		return fmt.Sprintf(
-			"INSERT INTO %s (%s) WITH %s SELECT %s FROM (SELECT * FROM changes ORDER BY %s DESC, %s DESC LIMIT 1 BY %s) AS l",
-			target, quotedCols, changesCTE, aliased("l"), lsn, deleted, pkList,
+			"INSERT INTO %s (%s) WITH %s SELECT %s FROM (SELECT * FROM changes ORDER BY %s DESC, %s DESC LIMIT 1 BY %s) AS __ingestr_latest",
+			target, quotedCols, changesCTE, aliased("__ingestr_latest"), lsn, deleted, pkList,
 		)
 	}
 
@@ -871,10 +906,10 @@ func buildCDCMergeInsert(targetDB, targetName, stagingDB, stagingName string, op
 		"history AS ("+
 			"SELECT %s, %s, toUInt8(1) AS %s FROM changes "+
 			"UNION ALL "+
-			"SELECT %s, '[]' AS %s, toUInt8(0) AS %s FROM (SELECT %s FROM %s FINAL WHERE %s IN (SELECT %s FROM changes)) AS t"+
+			"SELECT %s, '[]' AS %s, toUInt8(0) AS %s FROM (SELECT %s FROM %s FINAL WHERE %s IN (SELECT %s FROM changes)) AS __ingestr_target"+
 			")",
 		quotedCols, unchangedCol, originCol,
-		aliased("t"), unchangedCol, originCol, quotedCols, target, pkExpr, pkExpr,
+		aliased("__ingestr_target"), unchangedCol, originCol, quotedCols, target, pkExpr, pkExpr,
 	)
 
 	overallWeight := fmt.Sprintf("(ifNull(%s, ''), toUInt8(ifNull(%s, false)), %s)", lsn, deleted, originCol)
@@ -1044,7 +1079,7 @@ func (d *ClickHouseDestination) validatePrimaryKey(ctx context.Context, role, ta
 }
 
 func parseClickHouseKeyList(expr string) []string {
-	expr = strings.TrimSpace(expr)
+	expr = stripOuterParens(strings.TrimSpace(expr))
 	if expr == "" || expr == "tuple()" {
 		return nil
 	}
@@ -1081,6 +1116,32 @@ func parseClickHouseKeyList(expr string) []string {
 		out = append(out, part)
 	}
 	return out
+}
+
+// stripOuterParens removes one pair of parentheses that wraps the whole
+// expression. ClickHouse reports a single-column key as "(id)" in
+// system.tables.sorting_key/primary_key, while multi-column keys come
+// back unwrapped ("tenant, id").
+func stripOuterParens(expr string) string {
+	if len(expr) < 2 || expr[0] != '(' || expr[len(expr)-1] != ')' {
+		return expr
+	}
+	depth := 0
+	inBacktick := false
+	for i := 0; i < len(expr); i++ {
+		switch ch := expr[i]; {
+		case ch == '`':
+			inBacktick = !inBacktick
+		case ch == '(' && !inBacktick:
+			depth++
+		case ch == ')' && !inBacktick:
+			depth--
+			if depth == 0 && i != len(expr)-1 {
+				return expr
+			}
+		}
+	}
+	return strings.TrimSpace(expr[1 : len(expr)-1])
 }
 
 func isMissingTableOrDB(err error) bool {

@@ -45,6 +45,12 @@ database.collection
 
 This performs a simple collection scan, equivalent to `db.collection.find()`.
 
+### Speeding up collection reads
+
+By default, ingestr reads the collection and buffers the batches to infer the schema before writing to DuckDB. For large collections, [parallel extract partitioning](/getting-started/extract-partitioning) can shorten that first step. For example, add `--extract-partition-by id` if `id` contains integers and is the first field of an index. A typical MongoDB `_id` containing ObjectIds cannot be used for this option.
+
+For a regular collection with a unique `_id`, let ingestr detect the primary key. Specifying `--primary-key _id` explicitly can cause an extra deduplication step during `replace` because ingestr treats user-supplied keys as potentially non-unique.
+
 ### Custom aggregation format
 ```plaintext
 database.collection:[aggregation_pipeline]

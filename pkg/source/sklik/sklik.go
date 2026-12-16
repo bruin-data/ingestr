@@ -381,9 +381,49 @@ func (s *Source) readReport(ctx context.Context, tc tableConfig, opts source.Rea
 
 	expected := env.TotalCount
 
+	// offset/limit page over the report's ENTITIES, and totalCount is that entity count
+	// (keywords for queries, campaigns for campaigns), not a row count for the window. A
+	// page whose entities had no traffic is legitimately empty while later pages carry
+	// data, and a page can return more rows than limit. So walk every page up to
+	// totalCount; never stop on an empty or short page. Stopping on page 0 drops the whole
+	// report once untrafficked keywords fill the first page (observed: pages of
+	// [0 7 4 65 124 128 0 ...] rows, 328 rows over 697 keywords).
 	limit := reportLimitFor(opts.IntervalStart, opts.IntervalEnd)
 	emitted := 0
-	for offset := 0; ; offset += limit {
+	for attempt := range reportReadAttempts {
+		if attempt > 0 {
+			select {
+			case <-time.After(time.Duration(attempt) * reportReadBackoff):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		n, err := s.readReportPass(ctx, tc, env.ReportID, expected, limit, opts, results)
+		if err != nil {
+			return err
+		}
+		emitted = n
+		// Retry the whole pass only when it found nothing although entities exist:
+		// throttled or not yet materialised. Nothing was emitted, so a retry cannot
+		// duplicate rows.
+		if emitted > 0 || expected == 0 {
+			break
+		}
+	}
+
+	if emitted == 0 && expected > 0 {
+		return fmt.Errorf(
+			"%s.createReport reported totalCount=%d but no page of readReport returned rows after %d passes over ~%s; "+
+				"the window may have no traffic, or the report is throttled or still materialising; last payload: %s",
+			tc.method, expected, reportReadAttempts, totalReportPollBudget(), s.lastEmptyPayload)
+	}
+	return nil
+}
+
+// readReportPass reads every page of a report once and emits what it finds.
+func (s *Source) readReportPass(ctx context.Context, tc tableConfig, reportID string, expected, limit int, opts source.ReadOptions, results chan<- source.RecordBatchResult) (int, error) {
+	emitted := 0
+	for offset := 0; offset == 0 || offset < expected; offset += limit {
 		readOpts := map[string]any{
 			"offset":         offset,
 			"limit":          limit,
@@ -391,29 +431,24 @@ func (s *Source) readReport(ctx context.Context, tc tableConfig, opts source.Rea
 			// The default drops entities whose statistics block is empty.
 			"allowEmptyStatistics": true,
 		}
-		rows, err := s.readReportPage(ctx, tc, env.ReportID, readOpts, offset == 0 && expected > 0)
+		page, err := s.call(ctx, tc.method+".readReport", reportID, readOpts)
 		if err != nil {
-			return err
+			return emitted, err
+		}
+		rows, err := flattenReport(page.Report)
+		if err != nil {
+			return emitted, err
 		}
 		if len(rows) == 0 {
-			break
+			s.lastEmptyPayload = truncate(page.Report, 500)
+			continue
 		}
 		if err := s.emit(ctx, rows, opts, results); err != nil {
-			return err
+			return emitted, err
 		}
 		emitted += len(rows)
-		if len(rows) < limit {
-			break
-		}
 	}
-
-	if emitted == 0 && expected > 0 {
-		return fmt.Errorf(
-			"%s.createReport reported totalCount=%d but readReport returned no rows after %d attempts over ~%s; "+
-				"the report may still be materialising, have no rows for this window, or be throttled; last payload: %s",
-			tc.method, expected, reportReadAttempts, totalReportPollBudget(), s.lastEmptyPayload)
-	}
-	return nil
+	return emitted, nil
 }
 
 func totalReportPollBudget() time.Duration {
@@ -422,43 +457,6 @@ func totalReportPollBudget() time.Duration {
 		return 0
 	}
 	return reportReadBackoff * time.Duration(n*(n+1)/2)
-}
-
-// Sklik returns an empty successful response while a report is still materialising.
-func (s *Source) readReportPage(ctx context.Context, tc tableConfig, reportID string, readOpts map[string]any, retryWhenEmpty bool) ([]map[string]any, error) {
-	attempts := 1
-	if retryWhenEmpty {
-		attempts = reportReadAttempts
-	}
-	var rows []map[string]any
-	var lastRaw json.RawMessage
-	defer func() {
-		if len(rows) == 0 && retryWhenEmpty {
-			s.lastEmptyPayload = truncate(lastRaw, 500)
-		}
-	}()
-	for attempt := range attempts {
-		if attempt > 0 {
-			select {
-			case <-time.After(time.Duration(attempt) * reportReadBackoff):
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		page, err := s.call(ctx, tc.method+".readReport", reportID, readOpts)
-		if err != nil {
-			return nil, err
-		}
-		rows, err = flattenReport(page.Report)
-		if err != nil {
-			return nil, err
-		}
-		if len(rows) > 0 {
-			return rows, nil
-		}
-		lastRaw = page.Report
-	}
-	return rows, nil
 }
 
 func truncate(raw json.RawMessage, n int) string {

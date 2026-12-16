@@ -30,7 +30,7 @@ const (
 	fileIDToken       = "\x00file_id\x00"
 )
 
-const replacePermissions = "replace needs list and delete permission on the bucket (S3: s3:ListBucket, s3:DeleteObject; GCS: storage.objects.list, storage.objects.delete; Azure: Storage Blob Data Contributor); use the append strategy to keep existing files"
+const replacePermissions = "replace needs list and delete permission on the bucket (S3: s3:ListBucket, s3:DeleteObject; GCS: storage.objects.list, storage.objects.delete; Azure: Storage Blob Data Contributor, or a SAS token with list and delete); use the append strategy to keep existing files"
 
 type replaceState struct {
 	bucket   string
@@ -44,7 +44,7 @@ func (d *BlobstoreDestination) prepareReplace(ctx context.Context, table string)
 	bucket, basePath, _ := d.resolveLocation(table)
 	listPrefix, recursive, pattern := replaceScope(d.renderLayout(table, loadIDToken, fileIDToken), basePath)
 	if strings.Trim(listPrefix, "/") == "" {
-		output.Warnf("[BLOBSTORE] replace keeps existing files for %s: its files go directly into the root of bucket %s, which is never cleared\n", table, bucket)
+		output.Warnf("[BLOBSTORE] Warning: replace keeps existing files for %s: its files go directly into the root of bucket %s, which is never cleared\n", table, bucket)
 		return nil
 	}
 

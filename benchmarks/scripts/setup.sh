@@ -11,6 +11,9 @@ compose_args=()
 if [[ "${BENCH_KAFKA:-0}" == "1" ]]; then
     compose_args+=(--profile kafka)
 fi
+if [[ "${BENCH_ORACLE:-0}" == "1" ]]; then
+    compose_args+=(--profile oracle)
+fi
 docker compose -f "$BENCH_DIR/docker-compose.yml" "${compose_args[@]}" up -d --wait
 
 echo ""

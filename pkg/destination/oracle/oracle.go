@@ -8,33 +8,46 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/internal/oracleutil"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/bruin-data/ingestr/pkg/tablename"
-	_ "github.com/sijms/go-ora/v2"
+	goora "github.com/sijms/go-ora/v2"
 )
 
 const (
+	oracleInsertChunkRows      = 5000
 	defaultOracleStagingSchema = "_bruin_staging"
 	cdcEqualLSNDeleteMarker    = "__ingestr_has_equal_lsn_delete"
 )
 
 type OracleDestination struct {
-	db          *sql.DB
-	uri         string
-	currentUser string
+	db              *sql.DB
+	uri             string
+	currentUser     string
+	identifierLimit int
+
+	createdMu       sync.Mutex
+	createdTables   map[string]bool
+	charsetOnce     sync.Once
+	charsetAL32UTF8 bool
+	directPathSlots chan struct{}
 }
 
 type oracleCDCInternalAliases struct {
 	activeRowNumber      string
 	equalLSNDeleteMarker string
 }
+
+const oracleMaxOpenConns = 10
 
 func NewOracleDestination() *OracleDestination {
 	return &OracleDestination{}
@@ -50,37 +63,52 @@ func (d *OracleDestination) Connect(ctx context.Context, uri string) error {
 		return fmt.Errorf("failed to parse Oracle URI: %w", err)
 	}
 
-	var lastErr error
-	for _, connStr := range connStrs {
+	db, _, err := oracleutil.OpenFirst(ctx, connStrs, func(connStr string) (*sql.DB, error) {
 		db, err := sql.Open("oracle", connStr)
 		if err != nil {
-			lastErr = err
-			continue
+			return nil, err
 		}
-
-		db.SetMaxOpenConns(10)
+		db.SetMaxOpenConns(oracleMaxOpenConns)
 		db.SetMaxIdleConns(5)
 		db.SetConnMaxLifetime(5 * time.Minute)
-
-		if err := db.PingContext(ctx); err != nil {
-			_ = db.Close()
-			lastErr = err
-			config.Debug("[ORACLE] Connection attempt failed: %v", err)
-			continue
-		}
-
-		d.db = db
-		d.uri = uri
-		if err := d.db.QueryRowContext(ctx, "SELECT USER FROM DUAL").Scan(&d.currentUser); err != nil {
-			_ = db.Close()
-			return fmt.Errorf("failed to get current Oracle user: %w", err)
-		}
-		config.Debug("[ORACLE] Connected as: %s", d.currentUser)
-		return nil
+		return db, nil
+	}, func(_ string, err error) {
+		config.Debug("[ORACLE] Connection attempt failed: %v", err)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to connect to Oracle: %w", err)
 	}
 
-	return fmt.Errorf("failed to connect to Oracle: %w", lastErr)
+	d.db = db
+	d.uri = uri
+	d.directPathSlots = make(chan struct{}, oracleMaxOpenConns/2)
+	if err := d.db.QueryRowContext(ctx, "SELECT USER FROM DUAL").Scan(&d.currentUser); err != nil {
+		_ = db.Close()
+		return fmt.Errorf("failed to get current Oracle user: %w", err)
+	}
+	config.Debug("[ORACLE] Connected as: %s", d.currentUser)
+	d.identifierLimit = d.queryIdentifierLimit(ctx)
+	return nil
 }
+
+// queryIdentifierLimit returns 30 or 128 by COMPATIBLE on 12.2+; servers
+// without ORA_MAX_NAME_LEN_SUPPORTED predate 12.2 and allow only 30 bytes.
+func (d *OracleDestination) queryIdentifierLimit(ctx context.Context) int {
+	var limit int
+	if err := d.db.QueryRowContext(ctx, "SELECT DBMS_STANDARD.ORA_MAX_NAME_LEN_SUPPORTED FROM DUAL").Scan(&limit); err != nil {
+		config.Debug("[ORACLE] Using 30-byte identifiers; server predates 12.2: %v", err)
+		return 30
+	}
+	config.Debug("[ORACLE] Identifier limit: %d bytes", limit)
+	return limit
+}
+
+func (d *OracleDestination) IdentifierLimit() int { return d.identifierLimit }
+
+// DefaultPageSize keeps direct-path loads, which stream through one session,
+// fed in small steps: the load starts sooner and no backlog of large batches
+// queues behind it.
+func (d *OracleDestination) DefaultPageSize() int { return 5000 }
 
 func buildConnStrings(uri string) ([]string, error) {
 	normalized := uri
@@ -91,6 +119,11 @@ func buildConnStrings(uri string) ([]string, error) {
 		}
 	}
 
+	normalized, err := oracleutil.LiftInlineDescriptor(normalized)
+	if err != nil {
+		return nil, err
+	}
+
 	u, err := url.Parse(normalized)
 	if err != nil {
 		return nil, err
@@ -98,6 +131,14 @@ func buildConnStrings(uri string) ([]string, error) {
 
 	if strings.ToLower(u.Scheme) != "oracle" {
 		return nil, fmt.Errorf("unsupported scheme: %s", u.Scheme)
+	}
+
+	connStr, hasDescriptor, err := oracleutil.DescriptorConnString(u)
+	if err != nil {
+		return nil, err
+	}
+	if hasDescriptor {
+		return []string{connStr}, nil
 	}
 
 	host := u.Hostname()
@@ -192,6 +233,7 @@ func (d *OracleDestination) PrepareTable(ctx context.Context, opts destination.P
 			}
 		} else {
 			config.Debug("[ORACLE] CREATE TABLE took %v", time.Since(startCreate))
+			d.markCreatedTable(opts.Table)
 		}
 	}
 	if opts.RequirePrimaryKeyMatch {
@@ -282,37 +324,107 @@ func (d *OracleDestination) Write(ctx context.Context, records <-chan source.Rec
 }
 
 func (d *OracleDestination) WriteParallel(ctx context.Context, records <-chan source.RecordBatchResult, opts destination.WriteOptions) error {
-	startTime := time.Now()
-	var totalRows int64
-	var batchNum int
-
-	config.Debug("[ORACLE] Starting write to %s", opts.Table)
-
-	for result := range records {
-		if result.Err != nil {
-			if result.Batch != nil {
-				result.Batch.Release()
-			}
-			return result.Err
-		}
-		if result.Batch == nil {
-			continue
-		}
-
-		batchNum++
-		startBatch := time.Now()
-
-		rows, err := d.writeRecordBatch(ctx, result.Batch, opts.Table)
-		if err != nil {
-			result.Batch.Release()
-			return fmt.Errorf("failed to write batch %d: %w", batchNum, err)
-		}
-		result.Batch.Release()
-
-		totalRows += rows
-		config.Debug("[ORACLE] Batch %d: %d rows in %v (total: %d)", batchNum, rows, time.Since(startBatch), totalRows)
+	// Only staging tables get several writers: a failed worker then never leaves a
+	// partly loaded target. Workers beyond the 10-connection pool wait for one.
+	workers := 1
+	if opts.StagingTable && opts.Parallelism > 1 {
+		workers = opts.Parallelism
 	}
 
+	startTime := time.Now()
+	config.Debug("[ORACLE] Starting write to %s with %d worker(s)", opts.Table, workers)
+
+	if opts.StagingTable {
+		schemaName, tableName, columns, ok, err := d.directPathTable(ctx, opts.Table)
+		if err != nil {
+			return err
+		}
+		if ok && d.tryAcquireDirectPathSlot(opts.Table) {
+			rows, err := d.writeDirectPath(ctx, records, opts.Table, max(workers, 1), schemaName, tableName, columns)
+			<-d.directPathSlots
+			if err != nil {
+				return err
+			}
+			config.Debug("[ORACLE] Total: %d rows written in %v", rows, time.Since(startTime))
+			return nil
+		}
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg        sync.WaitGroup
+		mu        sync.Mutex
+		firstErr  error
+		totalRows int64
+		batchNum  atomic.Int64
+	)
+	fail := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+		cancel()
+	}
+
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				var result source.RecordBatchResult
+				select {
+				case <-ctx.Done():
+					return
+				case r, ok := <-records:
+					if !ok {
+						return
+					}
+					result = r
+				}
+				if result.Err != nil {
+					if result.Batch != nil {
+						result.Batch.Release()
+					}
+					fail(result.Err)
+					return
+				}
+				if result.Batch == nil {
+					continue
+				}
+				if ctx.Err() != nil {
+					result.Batch.Release()
+					return
+				}
+
+				n := batchNum.Add(1)
+				startBatch := time.Now()
+				rows, err := d.writeRecordBatch(ctx, result.Batch, opts.Table)
+				result.Batch.Release()
+				if err != nil {
+					fail(fmt.Errorf("failed to write batch %d: %w", n, err))
+					return
+				}
+
+				mu.Lock()
+				totalRows += rows
+				total := totalRows
+				mu.Unlock()
+				config.Debug("[ORACLE] Batch %d: %d rows in %v (total: %d)", n, rows, time.Since(startBatch), total)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return firstErr
+	}
+	// A canceled caller can stop the workers between batches; never report that as success.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	config.Debug("[ORACLE] Total: %d rows written in %v", totalRows, time.Since(startTime))
 	return nil
 }
@@ -327,8 +439,9 @@ func (d *OracleDestination) writeRecordBatch(ctx context.Context, record arrow.R
 	colNames := make([]string, numCols)
 	placeholders := make([]string, numCols)
 	for i := 0; i < numCols; i++ {
-		colNames[i] = quoteColumn(record.Schema().Field(i).Name)
-		placeholders[i] = fmt.Sprintf(":%d", i+1)
+		field := record.Schema().Field(i)
+		colNames[i] = quoteColumn(field.Name)
+		placeholders[i] = insertPlaceholder(field.Type, i+1)
 	}
 
 	insertSQL := fmt.Sprintf(
@@ -350,16 +463,35 @@ func (d *OracleDestination) writeRecordBatch(ctx context.Context, record arrow.R
 	}
 	defer func() { _ = stmt.Close() }()
 
-	values := make([]interface{}, numCols)
-	for rowIdx := int64(0); rowIdx < numRows; rowIdx++ {
-		for colIdx := 0; colIdx < numCols; colIdx++ {
-			values[colIdx] = extractValue(record.Column(colIdx), int(rowIdx))
+	// go-ora sends slice arguments as one array-bound INSERT, one round trip per group.
+	values := make([][]interface{}, numCols)
+	args := make([]interface{}, numCols)
+	for start := int64(0); start < numRows; start += oracleInsertChunkRows {
+		end := min(start+oracleInsertChunkRows, numRows)
+		for colIdx := range values {
+			values[colIdx] = values[colIdx][:0]
+			for rowIdx := start; rowIdx < end; rowIdx++ {
+				values[colIdx] = append(values[colIdx], extractValue(record.Column(colIdx), int(rowIdx)))
+			}
 		}
-
-		if _, err := stmt.ExecContext(ctx, values...); err != nil {
-			config.LogFailedQuery(insertSQL, err)
-			_ = tx.Rollback()
-			return rowIdx, fmt.Errorf("failed to insert row %d: %w", rowIdx, err)
+		groups := arrayBindGroups(values)
+		for _, rows := range groups {
+			for colIdx, col := range values {
+				if len(groups) == 1 {
+					args[colIdx] = col
+					continue
+				}
+				groupValues := make([]interface{}, len(rows))
+				for i, row := range rows {
+					groupValues[i] = col[row]
+				}
+				args[colIdx] = groupValues
+			}
+			if _, err := stmt.ExecContext(ctx, args...); err != nil {
+				config.LogFailedQuery(insertSQL, err)
+				_ = tx.Rollback()
+				return 0, fmt.Errorf("failed to insert %d rows from rows %d to %d: %w", len(rows), start, end-1, err)
+			}
 		}
 	}
 
@@ -390,7 +522,7 @@ func (d *OracleDestination) SwapTable(ctx context.Context, opts destination.Swap
 	}
 	var backupTable string
 	if targetExists {
-		backupTable = backupTableName(targetSchema, targetName)
+		backupTable = backupTableName(targetSchema, targetName, destination.IdentifierLimit(d))
 		if err := d.DropTable(ctx, backupTable); err != nil {
 			return err
 		}
@@ -435,7 +567,7 @@ func (d *OracleDestination) copySwapTable(ctx context.Context, opts destination.
 	}
 	var backupTable string
 	if targetExists {
-		backupTable = backupTableName(targetSchema, targetName)
+		backupTable = backupTableName(targetSchema, targetName, destination.IdentifierLimit(d))
 		if err := d.DropTable(ctx, backupTable); err != nil {
 			return err
 		}
@@ -700,11 +832,11 @@ func (d *OracleDestination) DeleteInsertTable(ctx context.Context, opts destinat
 		}
 		return "", false
 	}
-	deleteSQL := fmt.Sprintf("DELETE FROM %s WHERE %s >= :1 AND %s <= :2", quoteTable(opts.TargetTable), key, key)
+	deleteSQL := buildDeleteInsertDeleteSQL(opts.TargetTable, key, ":1", ":2", opts.IncrementalPredicate)
 	deleteArgs := []interface{}{opts.IntervalStart, opts.IntervalEnd}
 	if start, ok := bound(opts.IntervalStart); ok {
 		if end, ok := bound(opts.IntervalEnd); ok {
-			deleteSQL = fmt.Sprintf("DELETE FROM %s WHERE %s >= %s AND %s <= %s", quoteTable(opts.TargetTable), key, start, key, end)
+			deleteSQL = buildDeleteInsertDeleteSQL(opts.TargetTable, key, start, end, opts.IncrementalPredicate)
 			deleteArgs = nil
 		}
 	}
@@ -878,6 +1010,18 @@ func (d *OracleDestination) SupportsSCD2Strategy() bool         { return true }
 func (d *OracleDestination) SupportsAtomicSwap() bool           { return true }
 func (d *OracleDestination) SupportsCDCMerge() bool             { return true }
 func (d *OracleDestination) SupportsCDCUnchangedCols() bool     { return true }
+
+func (d *OracleDestination) SupportsDeleteInsertPredicate() bool { return true }
+
+// buildDeleteInsertDeleteSQL aliases the target without AS, which Oracle
+// rejects for table aliases.
+func buildDeleteInsertDeleteSQL(targetTable, quotedKey, lower, upper, predicate string) string {
+	if strings.TrimSpace(predicate) == "" {
+		return fmt.Sprintf("DELETE FROM %s WHERE %s >= %s AND %s <= %s", quoteTable(targetTable), quotedKey, lower, quotedKey, upper)
+	}
+	return fmt.Sprintf("DELETE FROM %s target WHERE %s", quoteTable(targetTable),
+		destination.IntervalDeleteCondition("target", quotedKey, lower, upper, predicate))
+}
 
 func (d *OracleDestination) ReplaceStagingPolicy() destination.ReplaceStagingPolicy {
 	return destination.ReplaceStagingPolicy{
@@ -1221,9 +1365,9 @@ func extractTableName(table string) string {
 	return tableName
 }
 
-func backupTableName(schemaName, tableName string) string {
+func backupTableName(schemaName, tableName string, maxLen int) string {
 	candidate := fmt.Sprintf("%s_OLD_%d", canonicalIdentifier(tableName), time.Now().UnixNano())
-	backupName := destination.ShortenIdentifier(candidate, candidate, destination.MaxIdentifierLength("oracle"))
+	backupName := destination.ShortenIdentifier(candidate, candidate, maxLen)
 	backupRef := oracleResolvedIdentifierReference(backupName)
 	if schemaName == "" {
 		return backupRef
@@ -1580,6 +1724,26 @@ func oracleColumnUsesLOB(col schema.Column) bool {
 	}
 }
 
+// insertPlaceholder binds dates and timestamps as plain UTC TIMESTAMPs and attaches the
+// zone server-side: go-ora encodes time.Time as TIMESTAMP WITH TIME ZONE through a linear
+// scan of its region table per value, which dominated insert CPU. The zone is attached
+// to naive values too, because go-ora sets the session TIME_ZONE to the client's offset
+// and zoned columns would read a plain TIMESTAMP as client-local time.
+func insertPlaceholder(dt arrow.DataType, pos int) string {
+	switch underlyingType(dt).(type) {
+	case *arrow.TimestampType, *arrow.Date32Type, *arrow.Date64Type:
+		return fmt.Sprintf("FROM_TZ(CAST(:%d AS TIMESTAMP(9)), 'UTC')", pos)
+	}
+	return fmt.Sprintf(":%d", pos)
+}
+
+func underlyingType(dt arrow.DataType) arrow.DataType {
+	if ext, ok := dt.(arrow.ExtensionType); ok {
+		return underlyingType(ext.StorageType())
+	}
+	return dt
+}
+
 func extractValue(arr arrow.Array, idx int) interface{} {
 	if arr.IsNull(idx) {
 		return nil
@@ -1618,9 +1782,9 @@ func extractValue(arr arrow.Array, idx int) interface{} {
 	case *array.Binary:
 		return a.Value(idx)
 	case *array.Date32:
-		return a.Value(idx).ToTime()
+		return goora.TimeStamp(a.Value(idx).ToTime())
 	case *array.Date64:
-		return a.Value(idx).ToTime()
+		return goora.TimeStamp(a.Value(idx).ToTime())
 	case *array.Time32:
 		v := int64(a.Value(idx))
 		switch a.DataType().(*arrow.Time32Type).Unit {
@@ -1638,7 +1802,7 @@ func extractValue(arr arrow.Array, idx int) interface{} {
 		}
 		return formatTimeOfDay(micros)
 	case *array.Timestamp:
-		return a.Value(idx).ToTime(a.DataType().(*arrow.TimestampType).Unit)
+		return goora.TimeStamp(a.Value(idx).ToTime(a.DataType().(*arrow.TimestampType).Unit))
 	case *array.Decimal128:
 		return a.Value(idx).ToString(int32(a.DataType().(*arrow.Decimal128Type).Scale))
 	case *array.Decimal256:
@@ -1651,6 +1815,47 @@ func extractValue(arr arrow.Array, idx int) interface{} {
 		return extractValue(a.Storage(), idx)
 	default:
 		return fmt.Sprintf("%v", arr)
+	}
+}
+
+// arrayBindGroups splits rows into groups that each bind safely as one array. go-ora types an
+// array column by its last value and binds long strings as LONG, so each group has one size class per column.
+func arrayBindGroups(columns [][]interface{}) [][]int {
+	index := map[string]int{}
+	var groups [][]int
+	key := make([]byte, len(columns))
+	for row := range columns[0] {
+		for c, col := range columns {
+			key[c] = bindSizeClass(col[row])
+		}
+		g, ok := index[string(key)]
+		if !ok {
+			g = len(groups)
+			index[string(key)] = g
+			groups = append(groups, nil)
+		}
+		groups[g] = append(groups[g], row)
+	}
+	return groups
+}
+
+// bindSizeClass mirrors go-ora's string and RAW bind limits: 4000 bytes, or 32767 on servers
+// with extended strings, above which a value is bound as LONG or LONG RAW.
+func bindSizeClass(v interface{}) byte {
+	size := 0
+	switch v := v.(type) {
+	case string:
+		size = len(v)
+	case []byte:
+		size = len(v)
+	}
+	switch {
+	case size > 32767:
+		return 2
+	case size > 4000:
+		return 1
+	default:
+		return 0
 	}
 }
 

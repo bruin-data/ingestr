@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -227,12 +228,18 @@ func (s *salesforceSource) read(ctx context.Context, tableName, replicationKey s
 }
 
 func (s *salesforceSource) getRecords(ctx context.Context, sobject string, lastState interface{}, replicationKey string, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
-	obj := s.client.SObject(sobject)
-	meta := obj.Describe()
-	if meta == nil {
-		return fmt.Errorf("salesforce describe failed for %s", sobject)
+	var meta map[string]interface{}
+	resp, err := s.httpClient.R(ctx).
+		SetHeader("Authorization", "Bearer "+s.sessionID).
+		SetResult(&meta).
+		Get(fmt.Sprintf("%s/services/data/v%s/sobjects/%s/describe", s.instanceURL, s.apiVersion, url.PathEscape(sobject)))
+	if err != nil {
+		return fmt.Errorf("salesforce describe failed for %s: %w", sobject, err)
 	}
-	fieldsRaw, ok := (*meta)["fields"].([]interface{})
+	if !resp.IsSuccess() {
+		return fmt.Errorf("salesforce describe failed for %s: status %d: %s", sobject, resp.StatusCode(), resp.String())
+	}
+	fieldsRaw, ok := meta["fields"].([]interface{})
 	if !ok {
 		return fmt.Errorf("salesforce describe did not return fields for %s", sobject)
 	}
@@ -313,7 +320,7 @@ func (s *salesforceSource) getRecords(ctx context.Context, sobject string, lastS
 		config.Debug("[SALESFORCE] Bulk API failed for %s: %v", sobject, err)
 	}
 
-	err := s.getRecordsREST(ctx, query, dateFields, opts, results, sobject)
+	err = s.getRecordsREST(ctx, query, dateFields, opts, results, sobject)
 	if err != nil {
 		return err
 	}

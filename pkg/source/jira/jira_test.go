@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	httpclient "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/source"
+	"github.com/bruin-data/ingestr/pkg/source/atlassian"
 )
 
 func TestParseURI(t *testing.T) {
@@ -56,6 +58,26 @@ func TestParseURI(t *testing.T) {
 				apiToken: "abc123",
 				cloudID:  "1234-abcd",
 			},
+		},
+		{
+			name: "valid URI with base_url for a mock server",
+			uri:  "jira://mock?email=a@b.com&api_token=tok&base_url=http%3A%2F%2F127.0.0.1%3A8089%2F",
+			want: jiraCredentials{
+				domain:   "mock.atlassian.net",
+				email:    "a@b.com",
+				apiToken: "tok",
+				baseURL:  "http://127.0.0.1:8089",
+			},
+		},
+		{
+			name:    "base_url without scheme",
+			uri:     "jira://mock?email=a@b.com&api_token=tok&base_url=127.0.0.1:8089",
+			wantErr: true,
+		},
+		{
+			name:    "base_url with unsupported scheme",
+			uri:     "jira://mock?email=a@b.com&api_token=tok&base_url=ftp%3A%2F%2Fhost",
+			wantErr: true,
 		},
 		{
 			name:    "wrong scheme",
@@ -104,6 +126,9 @@ func TestParseURI(t *testing.T) {
 				if got.cloudID != tt.want.cloudID {
 					t.Errorf("parseURI() cloudID = %v, want %v", got.cloudID, tt.want.cloudID)
 				}
+				if got.baseURL != tt.want.baseURL {
+					t.Errorf("parseURI() baseURL = %v, want %v", got.baseURL, tt.want.baseURL)
+				}
 			}
 		})
 	}
@@ -138,6 +163,7 @@ func TestIsValidTable(t *testing.T) {
 		"projects", "issues", "users", "issue_types",
 		"statuses", "priorities", "resolutions", "events",
 		"project_versions", "project_components", "issue_changelogs",
+		"worklogs", "boards", "sprints",
 	}
 
 	for _, table := range validTables {
@@ -146,7 +172,7 @@ func TestIsValidTable(t *testing.T) {
 		}
 	}
 
-	invalidTables := []string{"", "unknown", "Projects", "ISSUES", "ticket", "boards"}
+	invalidTables := []string{"", "unknown", "Projects", "ISSUES", "ticket", "Worklogs", "sprint_issues"}
 	for _, table := range invalidTables {
 		if isValidTable(table) {
 			t.Errorf("isValidTable(%q) = true, want false", table)
@@ -345,15 +371,15 @@ func TestJiraConnectFallsBackToGateway(t *testing.T) {
 	}))
 	defer site.Close()
 
-	orig := atlassianGatewayURL
-	atlassianGatewayURL = gateway.URL
-	defer func() { atlassianGatewayURL = orig }()
+	orig := atlassian.GatewayURL
+	atlassian.GatewayURL = gateway.URL
+	defer func() { atlassian.GatewayURL = orig }()
 
 	s := &JiraSource{}
 	if err := s.connect(context.Background(), site.URL, creds); err != nil {
 		t.Fatalf("expected gateway fallback to succeed, got %v", err)
 	}
-	if len(gatewayPaths) != 1 || gatewayPaths[0] != "/abc-123/rest/api/3/myself" {
+	if len(gatewayPaths) != 1 || gatewayPaths[0] != "/jira/abc-123/rest/api/3/myself" {
 		t.Fatalf("unexpected gateway calls %v", gatewayPaths)
 	}
 
@@ -362,7 +388,7 @@ func TestJiraConnectFallsBackToGateway(t *testing.T) {
 	if err := s.connect(context.Background(), site.URL, creds); err != nil {
 		t.Fatalf("expected gateway fallback on 403 to succeed, got %v", err)
 	}
-	if len(gatewayPaths) != 1 || gatewayPaths[0] != "/abc-123/rest/api/3/myself" {
+	if len(gatewayPaths) != 1 || gatewayPaths[0] != "/jira/abc-123/rest/api/3/myself" {
 		t.Fatalf("unexpected gateway calls %v", gatewayPaths)
 	}
 
@@ -379,7 +405,7 @@ func TestJiraConnectFallsBackToGateway(t *testing.T) {
 	if err := s.connect(context.Background(), site.URL, creds); err != nil {
 		t.Fatalf("expected explicit cloud_id to succeed, got %v", err)
 	}
-	if len(gatewayPaths) != 1 || gatewayPaths[0] != "/explicit-id/rest/api/3/myself" {
+	if len(gatewayPaths) != 1 || gatewayPaths[0] != "/jira/explicit-id/rest/api/3/myself" {
 		t.Fatalf("unexpected gateway calls %v", gatewayPaths)
 	}
 }
@@ -399,4 +425,66 @@ func TestJiraConnectReportsCloudIDLookupFailure(t *testing.T) {
 	if !errors.Is(err, errJiraUnauthorized) || !strings.Contains(err.Error(), "set cloud_id") {
 		t.Fatalf("expected unauthorized error with cloud_id hint, got %v", err)
 	}
+}
+
+func TestJiraProjectsSingleFetchWith100PlusProjects(t *testing.T) {
+	const totalProjects = 105
+	projects := make([]map[string]any, totalProjects)
+	for i := range totalProjects {
+		projects[i] = map[string]any{
+			"id":   fmt.Sprintf("%d", 10000+i),
+			"key":  fmt.Sprintf("PROJ%d", i),
+			"name": fmt.Sprintf("Project %d", i),
+		}
+	}
+
+	var projectCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/project" {
+			http.NotFound(w, r)
+			return
+		}
+		projectCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(projects)
+	}))
+	defer srv.Close()
+
+	s := &JiraSource{client: httpclient.New(httpclient.WithBaseURL(srv.URL))}
+
+	t.Run("projects table", func(t *testing.T) {
+		projectCalls = 0
+		results, err := s.read(context.Background(), "projects", source.ReadOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rows int64
+		for res := range results {
+			if res.Err != nil {
+				t.Fatal(res.Err)
+			}
+			rows += res.Batch.NumRows()
+			res.Batch.Release()
+		}
+		if projectCalls != 1 {
+			t.Errorf("GET /project calls = %d, want 1", projectCalls)
+		}
+		if rows != totalProjects {
+			t.Errorf("projects rows = %d, want %d", rows, totalProjects)
+		}
+	})
+
+	t.Run("getProjectKeys", func(t *testing.T) {
+		projectCalls = 0
+		keys, err := s.getProjectKeys(context.Background(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if projectCalls != 1 {
+			t.Errorf("GET /project calls = %d, want 1", projectCalls)
+		}
+		if len(keys) != totalProjects {
+			t.Errorf("project keys = %d, want %d", len(keys), totalProjects)
+		}
+	})
 }

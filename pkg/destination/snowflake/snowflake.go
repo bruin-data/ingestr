@@ -126,7 +126,7 @@ func (d *SnowflakeDestination) PrepareTable(ctx context.Context, opts destinatio
 	clusterBy, missing := splitClusterByColumns(opts.Schema.Columns, opts.ClusterBy)
 	if len(missing) > 0 {
 		d.clusterByWarning.Do(func() {
-			output.Warnf("Snowflake: skipped cluster_by columns that are not in the table: %s\n", strings.Join(missing, ", "))
+			output.Warnf("Warning: Snowflake: skipped cluster_by columns that are not in the table: %s\n", strings.Join(missing, ", "))
 		})
 	}
 
@@ -581,7 +581,7 @@ func (w *snowflakeFileUploader) flush() (string, error) {
 	// for the worker's entire lifetime. This lets the pool (bounded by
 	// SetMaxOpenConns) be shared safely across all tables in a multi-table
 	// write, regardless of numTables * parallelism.
-	uploadCtx := sf.WithFilePutStream(w.ctx, w.buf)
+	uploadCtx := sf.WithFilePutStream(w.ctx, w.buf) //nolint:staticcheck // the file is already fully buffered in memory, so UploadStream's streaming would not save anything
 
 	// The stage path is a directory prefix; the local file name names the
 	// staged object, which COPY's FILES list references as <loadID>/<fileName>.
@@ -1117,10 +1117,7 @@ func (d *SnowflakeDestination) DeleteInsertTable(ctx context.Context, opts desti
 	startVal := formatSnowflakeValue(opts.IntervalStart, opts.IncrementalKeyType)
 	endVal := formatSnowflakeValue(opts.IntervalEnd, opts.IncrementalKeyType)
 
-	deleteSQL := fmt.Sprintf(
-		"DELETE FROM %s WHERE %s >= %s AND %s <= %s",
-		targetFull, quoteIdentifier(opts.IncrementalKey), startVal, quoteIdentifier(opts.IncrementalKey), endVal,
-	)
+	deleteSQL := destination.IntervalDeleteSQL(targetFull, "target", quoteIdentifier(opts.IncrementalKey), startVal, endVal, opts.IncrementalPredicate)
 	config.Debug("[DELETE+INSERT] Executing DELETE: %s", deleteSQL)
 
 	if _, err := tx.ExecContext(ctx, deleteSQL); err != nil {
@@ -1435,7 +1432,7 @@ func warnRewriteDropsTableProperties(tableFQN string, clusteringDropped bool) {
 	if clusteringDropped {
 		props = append(props, "clustering keys")
 	}
-	output.Warnf("Snowflake: changing an incompatible column type on %s recreated the table via CREATE OR REPLACE. These are dropped and must be re-applied: %s. Any Streams on the table become stale.\n",
+	output.Warnf("Warning: Snowflake: changing an incompatible column type on %s recreated the table via CREATE OR REPLACE. These are dropped and must be re-applied: %s. Any Streams on the table become stale.\n",
 		tableFQN, strings.Join(props, ", "))
 }
 
@@ -1563,6 +1560,9 @@ func (d *SnowflakeDestination) SupportsReplaceStrategy() bool      { return true
 func (d *SnowflakeDestination) SupportsAppendStrategy() bool       { return true }
 func (d *SnowflakeDestination) SupportsMergeStrategy() bool        { return true }
 func (d *SnowflakeDestination) SupportsIncrementalPredicate() bool { return true }
+
+func (d *SnowflakeDestination) SupportsDeleteInsertPredicate() bool { return true }
+
 func (d *SnowflakeDestination) SupportsDeleteInsertStrategy() bool { return true }
 func (d *SnowflakeDestination) SupportsSCD2Strategy() bool         { return true }
 func (d *SnowflakeDestination) SupportsAtomicSwap() bool           { return true }

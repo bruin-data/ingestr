@@ -19,6 +19,7 @@ import (
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/internal/display"
 	"github.com/bruin-data/ingestr/internal/metrics"
+	"github.com/bruin-data/ingestr/internal/oracleutil"
 	"github.com/bruin-data/ingestr/internal/output"
 	"github.com/bruin-data/ingestr/internal/uri"
 	"github.com/bruin-data/ingestr/pkg/databuffer"
@@ -40,6 +41,7 @@ const (
 	oracleComparableStringLen = 4000
 	hanaComparableStringLen   = 5000
 	resourceCloseTimeout      = 30 * time.Second
+	abandonedReadDrainTimeout = time.Second
 )
 
 type comparableColumnLimits struct {
@@ -114,6 +116,11 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 			retErr = errors.Join(retErr, fmt.Errorf("failed to close source: %w", err))
 		}
 	}()
+	// Runs before src.Close: a read abandoned by an early return must see its
+	// context cancelled, or a producer blocked on a send keeps its connection
+	// and Close waits for it forever.
+	ctx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 
 	var postgresCDCIdentity source.ConnectorIdentity
 	if isPostgresCDCSource(p.config.SourceURI) {
@@ -166,6 +173,10 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 		return fmt.Errorf("failed to get destination: %w", err)
 	}
 	p.dest = dest
+	if provider, ok := dest.(destination.PageSizeProvider); ok &&
+		!p.config.PageSizeExplicit && p.config.PageSize == config.DefaultPageSize {
+		p.config.PageSize = provider.DefaultPageSize()
+	}
 
 	if err := dest.Connect(ctx, p.config.DestURI); err != nil {
 		return fmt.Errorf("failed to connect to destination: %w", err)
@@ -451,6 +462,11 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 	}
 
 	if table.Name() == source.CustomQueryTableName {
+		_, isQuery := source.IsCustomQuery(p.config.SourceTable)
+		if _, limits := src.(source.CustomQueryLimiter); isQuery && p.config.SQLLimit > 0 && !limits {
+			output.Warnf("Warning: --sql-limit is ignored for custom queries; add a limit to the query itself (e.g. LIMIT %d or FETCH FIRST %d ROWS ONLY)\n", p.config.SQLLimit, p.config.SQLLimit)
+			p.config.SQLLimit = 0
+		}
 		if p.config.DestTable == p.config.SourceTable {
 			p.config.DestTable = source.CustomQueryTableName
 		}
@@ -598,7 +614,9 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 			if extractReadSchema != nil && len(extractReadSchema.Columns) > 0 {
 				tableSchema = extractReadSchema
 				config.Debug("[PIPELINE] Using custom query metadata schema (%d columns) for empty extract", len(extractReadSchema.Columns))
-			} else if fallback, err := table.GetSchema(ctx); err == nil && fallback != nil && len(fallback.Columns) > 0 {
+			} else if fallback, err := p.emptyExtractFallbackSchema(ctx, table); err != nil {
+				return err
+			} else if fallback != nil {
 				tableSchema = fallback
 				config.Debug("[PIPELINE] Using source-provided schema (%d columns) for empty extract", len(fallback.Columns))
 			} else if synthetic, err := schemainfer.TableSchemaFromColumnOverrides(p.config.Columns, table.Name(), p.config.SchemaNaming); err != nil {
@@ -845,7 +863,7 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 	resolvedConfig.RunID = runID
 	resolvedConfig.ReverseETLDestination = destination.IsReverseETL(dest)
 	resolvedConfig.WriteNulls = config.ResolveWriteNulls(resolvedConfig.ReverseETLDestination, resolvedConfig.WriteNullsSet, resolvedConfig.WriteNulls)
-	resolvedConfig.IntervalStart, resolvedConfig.IntervalEnd = resolveInterval(&resolvedConfig, table)
+	resolvedConfig.IntervalStart, resolvedConfig.IntervalEnd = resolveInterval(&resolvedConfig, table, fullSchema)
 
 	applyPartitionNaming(&resolvedConfig, originalSourceSchema, tableSchema, namingConv)
 	if err := validatePartitionBy(&resolvedConfig, p.config.PartitionBy, tableSchema); err != nil {
@@ -1009,6 +1027,11 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 	if err := source.ConnectorLeaseLoss(ctx); err != nil {
 		return err
 	}
+	// A reader cancelled mid-stream ends its stream without an error, so a
+	// destination that ignores ctx can return success on partial data.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("ingestion cancelled: %w", err)
+	}
 	if cdcStateManager != nil {
 		stateProvider, ok := src.(source.CDCStateProvider)
 		if !ok {
@@ -1127,6 +1150,23 @@ func (p *Pipeline) schemaFromColumnOverrides(table source.SourceTable) (*schema.
 	}
 
 	return tableSchema, nil
+}
+
+// emptyExtractFallbackSchema returns the source's own schema for an extract with no rows, with
+// --columns applied as for an inferred schema. It returns nil when the source has none.
+func (p *Pipeline) emptyExtractFallbackSchema(ctx context.Context, table source.SourceTable) (*schema.TableSchema, error) {
+	fallback, err := table.GetSchema(ctx)
+	if err != nil || fallback == nil || len(fallback.Columns) == 0 {
+		return nil, nil //nolint:nilerr // a source without a fallback schema falls through to --columns
+	}
+	fallback = cloneTableSchema(fallback)
+	if err := p.applyColumnOverrides(fallback); err != nil {
+		return nil, fmt.Errorf("failed to apply column overrides: %w", err)
+	}
+	if err := schemainfer.AppendMissingOverrideColumns(fallback, p.config.Columns, p.config.SchemaNaming); err != nil {
+		return nil, fmt.Errorf("failed to append missing override columns: %w", err)
+	}
+	return fallback, nil
 }
 
 func applyExtractReadSchemaOverrides(tableSchema *schema.TableSchema, columnsSpec, schemaNaming string) error {
@@ -1285,7 +1325,9 @@ func (p *Pipeline) inferSchemaFromData(
 		ExtractPartitionSchema:          readSchema,
 	}
 
-	records, err := table.Read(ctx, readOpts)
+	readCtx, cancelRead := context.WithCancel(ctx)
+	defer cancelRead()
+	records, err := table.Read(readCtx, readOpts)
 	if err != nil {
 		_ = buffer.Close()
 		if preStage != nil {
@@ -1298,6 +1340,10 @@ func (p *Pipeline) inferSchemaFromData(
 	if tracker != nil {
 		records = tracker.Wrap(records)
 	}
+	defer func() {
+		cancelRead()
+		source.DrainResults(records, abandonedReadDrainTimeout)
+	}()
 
 	// Feed all records to the inferrer, the replay buffer, and (when active)
 	// the destination's pre-stage writer in parallel.
@@ -1620,7 +1666,7 @@ func (p *Pipeline) runMultiTable(ctx context.Context, src source.MultiTableSourc
 	config.Debug("[PIPELINE] Multi-table mode: %d tables", len(tables))
 
 	namer, _ := p.dest.(destination.MultiTableNamer)
-	tableDestNames, err := multiTableDestinationNames(tables, p.dest.GetScheme(), namer, p.config.CDCTableNaming)
+	tableDestNames, err := multiTableDestinationNames(tables, destination.IdentifierLimit(p.dest), namer, p.config.CDCTableNaming)
 	if err != nil {
 		return err
 	}
@@ -1977,7 +2023,7 @@ func (p *Pipeline) runMultiTable(ctx context.Context, src source.MultiTableSourc
 	return nil
 }
 
-func multiTableDestinationNames(tables []source.SourceTableInfo, scheme string, namer destination.MultiTableNamer, naming config.TableNaming) (map[string]string, error) {
+func multiTableDestinationNames(tables []source.SourceTableInfo, maxLen int, namer destination.MultiTableNamer, naming config.TableNaming) (map[string]string, error) {
 	destinations := make(map[string]string, len(tables))
 	sourcesByDestination := make(map[string]string, len(tables))
 	for _, table := range tables {
@@ -1987,7 +2033,7 @@ func multiTableDestinationNames(tables []source.SourceTableInfo, scheme string, 
 		// looks like a catalog.schema.table reference; --cdc-table-naming=table drops
 		// the qualifier instead. Destinations with their own naming rules (e.g.
 		// BigQuery) override via MultiTableNamer.
-		destName := destination.ResolveMultiTableName(scheme, namer, table.DestSchema, table.Name, naming)
+		destName := destination.ResolveMultiTableName(maxLen, namer, table.DestSchema, table.Name, naming)
 		if existingSource, exists := sourcesByDestination[destName]; exists && existingSource != table.Name {
 			return nil, fmt.Errorf("multi-table destination collision: source tables %q and %q both map to destination table %q", existingSource, table.Name, destName)
 		}
@@ -2557,7 +2603,7 @@ func (p *Pipeline) normalizeMultiTableInfo(ctx context.Context, table source.Sou
 		applyColumnMappingToSchema(normalized.Schema, namingMapping)
 	}
 
-	maxLen := destination.MaxIdentifierLength(p.dest.GetScheme())
+	maxLen := destination.IdentifierLimit(p.dest)
 	shorteningMapping := destination.ShortenColumnNames(normalized.Schema.Columns, maxLen, namingMapping)
 	for sourceName := range shorteningMapping {
 		if destination.IsCDCMetaColumn(sourceName) {
@@ -2680,7 +2726,7 @@ func (p *Pipeline) applyNamingConvention(sourceSchema *schema.TableSchema, namin
 }
 
 func (p *Pipeline) shortenLongIdentifiers(sourceSchema *schema.TableSchema) {
-	maxLen := destination.MaxIdentifierLength(p.dest.GetScheme())
+	maxLen := destination.IdentifierLimit(p.dest)
 	mapping := destination.ShortenColumnNames(sourceSchema.Columns, maxLen, p.namingMapping)
 	if len(mapping) == 0 {
 		return
@@ -2903,14 +2949,37 @@ func resolveStrategy(cfg *config.IngestConfig, src source.Source, table source.S
 	return s
 }
 
-func resolveInterval(cfg *config.IngestConfig, table source.SourceTable) (*time.Time, *time.Time) {
+// resolveInterval reads the incremental key's type from keySchema, which must have --columns overrides applied.
+func resolveInterval(cfg *config.IngestConfig, table source.SourceTable, keySchema *schema.TableSchema) (*time.Time, *time.Time) {
 	if it, ok := table.(source.IntervalIgnoringTable); ok && it.IgnoresInterval() {
 		if cfg.IntervalStart != nil || cfg.IntervalEnd != nil {
 			config.Debug("[PIPELINE] Table %s ignores --interval-start/--interval-end", table.Name())
 		}
 		return nil, nil
 	}
+	if ut, ok := table.(source.IntervalUnfilteredTable); ok && ut.ReadsIgnoreInterval() &&
+		cfg.IncrementalStrategy == config.StrategyDeleteInsert && !temporalOrUnknownKey(keySchema, cfg.IncrementalKey) {
+		// The interval bounds are timestamps; a non-temporal key deletes the staged data's range instead.
+		config.Debug("[PIPELINE] Ignoring --interval-start/--interval-end for non-temporal key %s", cfg.IncrementalKey)
+		return nil, nil
+	}
 	return cfg.IntervalStart, cfg.IntervalEnd
+}
+
+func temporalOrUnknownKey(s *schema.TableSchema, key string) bool {
+	if s == nil {
+		return true
+	}
+	for _, col := range s.Columns {
+		if strings.EqualFold(col.Name, key) {
+			switch col.DataType {
+			case schema.TypeDate, schema.TypeTimestamp, schema.TypeTimestampTZ, schema.TypeUnknown:
+				return true
+			}
+			return false
+		}
+	}
+	return true
 }
 
 func resolveIncrementalKey(cfg *config.IngestConfig, src source.Source, table source.SourceTable) string {
@@ -3239,6 +3308,9 @@ func cdcTableNamingIdentity(cfg *config.IngestConfig) string {
 }
 
 func canonicalCDCStateURI(rawURI string) string {
+	if lifted, err := oracleutil.LiftInlineDescriptor(rawURI); err == nil {
+		rawURI = lifted
+	}
 	parsed, err := url.Parse(rawURI)
 	if err != nil {
 		return rawURI
@@ -3571,11 +3643,17 @@ func validateIncrementalPredicate(cfg *config.IngestConfig, dest destination.Des
 	if strings.TrimSpace(cfg.IncrementalPredicate) == "" {
 		return nil
 	}
-	if resolvedStrategy != config.StrategyMerge {
-		return fmt.Errorf("incremental-predicate can only be used with the merge incremental strategy, but the resolved strategy is %q", resolvedStrategy)
-	}
-	if sup, ok := dest.(destination.IncrementalPredicateSupport); !ok || !sup.SupportsIncrementalPredicate() {
-		return fmt.Errorf("destination scheme %q does not support --incremental-predicate", dest.GetScheme())
+	switch resolvedStrategy {
+	case config.StrategyMerge:
+		if sup, ok := dest.(destination.IncrementalPredicateSupport); !ok || !sup.SupportsIncrementalPredicate() {
+			return fmt.Errorf("destination scheme %q does not support --incremental-predicate with the merge strategy", dest.GetScheme())
+		}
+	case config.StrategyDeleteInsert:
+		if !destination.SupportsDeleteInsertPredicate(dest) {
+			return fmt.Errorf("destination scheme %q does not support --incremental-predicate with the delete+insert strategy", dest.GetScheme())
+		}
+	default:
+		return fmt.Errorf("incremental-predicate can only be used with the merge or delete+insert incremental strategies, but the resolved strategy is %q", resolvedStrategy)
 	}
 	return nil
 }

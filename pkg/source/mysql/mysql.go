@@ -444,14 +444,14 @@ func (s *MySQLSource) readQuery(ctx context.Context, table string, columns []sch
 		usedDirect, err := s.readQueryDirect(ctx, query, columns, arrowSchema, batchSize, opts.MaxBatchBytes, startTotal, results)
 		if usedDirect {
 			if err != nil {
-				results <- source.RecordBatchResult{Err: err}
+				source.SendResult(ctx, results, source.RecordBatchResult{Err: err})
 			}
 			return
 		}
 
 		q, cleanup, err := s.querier(ctx)
 		if err != nil {
-			results <- source.RecordBatchResult{Err: err}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: err})
 			return
 		}
 		defer cleanup()
@@ -459,7 +459,7 @@ func (s *MySQLSource) readQuery(ctx context.Context, table string, columns []sch
 		startQuery := time.Now()
 		rows, closeStmt, err := queryRows(ctx, q, query)
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to query: %w", err)}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: fmt.Errorf("failed to query: %w", err)})
 			return
 		}
 		defer closeStmt()
@@ -473,7 +473,7 @@ func (s *MySQLSource) readQuery(ctx context.Context, table string, columns []sch
 			startBatch := time.Now()
 			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, batchSize, opts.MaxBatchBytes)
 			if err != nil {
-				results <- source.RecordBatchResult{Err: err}
+				source.SendResult(ctx, results, source.RecordBatchResult{Err: err})
 				return
 			}
 
@@ -485,7 +485,9 @@ func (s *MySQLSource) readQuery(ctx context.Context, table string, columns []sch
 			totalRows += count
 			config.Debug("[SOURCE] Batch %d: %d rows read in %v (total: %d)", batchNum, count, time.Since(startBatch), totalRows)
 
-			results <- source.RecordBatchResult{Batch: record}
+			if !source.SendResult(ctx, results, source.RecordBatchResult{Batch: record}) {
+				return
+			}
 		}
 
 		config.Debug("[SOURCE] Total: %d rows in %d batches, read time: %v", totalRows, batchNum, time.Since(startTotal))
@@ -658,14 +660,14 @@ func (s *MySQLSource) ExecuteCustomQuery(ctx context.Context, query string, opts
 		config.Debug("[SOURCE] Executing custom query: %s", query)
 		q, cleanup, err := s.querier(ctx)
 		if err != nil {
-			results <- source.RecordBatchResult{Err: err}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: err})
 			return
 		}
 		defer cleanup()
 
 		rows, closeStmt, err := queryRows(ctx, q, query)
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to execute custom query: %w", err)}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: fmt.Errorf("failed to execute custom query: %w", err)})
 			return
 		}
 		defer closeStmt()
@@ -673,7 +675,7 @@ func (s *MySQLSource) ExecuteCustomQuery(ctx context.Context, query string, opts
 
 		colTypes, err := rows.ColumnTypes()
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to get column types: %w", err)}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: fmt.Errorf("failed to get column types: %w", err)})
 			return
 		}
 
@@ -683,13 +685,15 @@ func (s *MySQLSource) ExecuteCustomQuery(ctx context.Context, query string, opts
 		for {
 			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, batchSize, opts.MaxBatchBytes)
 			if err != nil {
-				results <- source.RecordBatchResult{Err: err}
+				source.SendResult(ctx, results, source.RecordBatchResult{Err: err})
 				return
 			}
 			if count == 0 {
 				break
 			}
-			results <- source.RecordBatchResult{Batch: record}
+			if !source.SendResult(ctx, results, source.RecordBatchResult{Batch: record}) {
+				return
+			}
 		}
 	}()
 

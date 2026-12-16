@@ -221,7 +221,7 @@ func (p *LinkHeaderPaginator) NextPage(ctx context.Context, client *Client, resu
 		return nil, err
 	}
 
-	p.NextURL = parseLinkHeader(resp.Header().Get("Link"), "next")
+	p.NextURL = ParseLinkHeader(resp.Header().Get("Link"), "next")
 	p.hasMore = p.NextURL != ""
 	p.started = true
 
@@ -236,7 +236,8 @@ func (p *LinkHeaderPaginator) Reset() {
 
 var linkHeaderPattern = regexp.MustCompile(`<([^>]+)>;\s*rel="([^"]+)"`)
 
-func parseLinkHeader(header, rel string) string {
+// ParseLinkHeader returns the URL for the given rel in an RFC 8288 Link header, or "" if absent.
+func ParseLinkHeader(header, rel string) string {
 	if header == "" {
 		return ""
 	}

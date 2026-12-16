@@ -712,6 +712,7 @@ func maskURI(uri string) string {
 			strings.Contains(lower, "token") ||
 			strings.Contains(lower, "key") ||
 			strings.Contains(lower, "private") ||
+			strings.Contains(lower, "signature") ||
 			strings.Contains(lower, "sas") {
 			query.Set(key, "xxxxx")
 		}

@@ -10,6 +10,7 @@ import (
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
+	"github.com/bruin-data/ingestr/pkg/source"
 )
 
 func (d *StarRocksDestination) SupportsCDCMerge() bool         { return true }
@@ -29,10 +30,13 @@ func (d *StarRocksDestination) mergeCDC(ctx context.Context, opts destination.Me
 	if err := d.checkCDCIncarnation(ctx, opts.TargetTable, opts.CDCExpectedIncarnation); err != nil {
 		return err
 	}
-	if err := d.insertVisibleWithHint(ctx, opts.TargetTable, cdcMergeHint, d.buildCDCMergeSQL(opts)); err != nil {
-		return fmt.Errorf("merge StarRocks CDC changes: %w", err)
+	if err := d.mergeCDCChanges(ctx, opts); err != nil {
+		return err
 	}
 	if opts.CDCHardDelete && !opts.CDCSnapshot {
+		if err := source.ConnectorLeaseLoss(ctx); err != nil {
+			return err
+		}
 		query := d.buildCDCHardDeleteSQL(opts)
 		if err := d.deleteVisible(ctx, opts.TargetTable, query); err != nil {
 			config.LogFailedQuery(query, err)
@@ -40,6 +44,55 @@ func (d *StarRocksDestination) mergeCDC(ctx context.Context, opts destination.Me
 		}
 	}
 	return d.checkCDCIncarnation(ctx, opts.TargetTable, opts.CDCExpectedIncarnation)
+}
+
+// mergeCDCChanges publishes the batch's upserts and tombstones. A batch newer
+// than every target row needs no stale-change guard: keys with only complete
+// row images are written from staging, and only keys with a change that
+// carries values forward read the target, in one INSERT. Once the run has
+// certified the table, those keys are instead written as partial-update
+// upserts that read nothing; a crash between them is repaired by keyed replay
+// from that certificate. Any other batch runs the guarded merge.
+func (d *StarRocksDestination) mergeCDCChanges(ctx context.Context, opts destination.MergeOptions) error {
+	mode := cdcMergeModeFromEnv()
+	if mode == cdcMergeLegacy || opts.CDCSnapshot {
+		return d.runCDCMerge(ctx, opts, d.buildCDCMergeSQL(opts))
+	}
+	fresh, err := d.cdcBatchIsFresh(ctx, opts)
+	if err != nil {
+		return err
+	}
+	if !fresh {
+		config.Debug("[STARROCKS] CDC merge %s: guarded", opts.TargetTable)
+		return d.runCDCMerge(ctx, opts, d.buildCDCSingleReadMergeSQL(opts))
+	}
+	skipDeleteCarry, err := d.cdcHardDeleteCanSkipCarry(ctx, opts)
+	if err != nil {
+		return err
+	}
+	if mode == cdcMergeAuto && opts.CDCRunCertified {
+		upserts, err := d.mergeCDCPartial(ctx, opts, skipDeleteCarry)
+		if upserts > 0 || err != nil {
+			config.Debug("[STARROCKS] CDC merge %s: partial (%d upserts)", opts.TargetTable, upserts)
+			return err
+		}
+	}
+	filter, err := d.stagedKeyFilter(ctx, opts, cdcCarryForwardCondition(opts, skipDeleteCarry))
+	if err != nil {
+		return err
+	}
+	config.Debug("[STARROCKS] CDC merge %s: fresh", opts.TargetTable)
+	return d.runCDCMerge(ctx, opts, d.buildCDCFreshMergeSQL(opts, filter, skipDeleteCarry))
+}
+
+func (d *StarRocksDestination) runCDCMerge(ctx context.Context, opts destination.MergeOptions, body string) error {
+	if err := source.ConnectorLeaseLoss(ctx); err != nil {
+		return err
+	}
+	if err := d.insertVisibleWithHint(ctx, opts.TargetTable, cdcMergeHint, body); err != nil {
+		return fmt.Errorf("merge StarRocks CDC changes: %w", err)
+	}
+	return nil
 }
 
 // buildCDCHardDeleteSQL removes the tombstones the preceding merge published
@@ -57,10 +110,10 @@ func (d *StarRocksDestination) buildCDCHardDeleteSQL(opts destination.MergeOptio
 	lsn, deleted := quoteColumn(destination.CDCLSNColumn), quoteColumn(destination.CDCDeletedColumn)
 	conditions := make([]string, 0, len(opts.PrimaryKeys)+3)
 	for _, key := range opts.PrimaryKeys {
-		conditions = append(conditions, t+"."+quoteColumn(key)+" = s."+quoteColumn(key))
+		conditions = append(conditions, t+"."+quoteColumn(key)+" = __ingestr_s."+quoteColumn(key))
 	}
-	conditions = append(conditions, t+"."+deleted+" = TRUE", "s."+deleted+" = TRUE", "s."+lsn+" = "+t+"."+lsn)
-	return fmt.Sprintf("DELETE FROM %s USING %s s WHERE %s",
+	conditions = append(conditions, t+"."+deleted+" = TRUE", "__ingestr_s."+deleted+" = TRUE", "__ingestr_s."+lsn+" = "+t+"."+lsn)
+	return fmt.Sprintf("DELETE FROM %s USING %s __ingestr_s WHERE %s",
 		d.tableRef(opts.TargetTable), d.tableRef(opts.StagingTable), strings.Join(conditions, " AND "))
 }
 
@@ -77,6 +130,17 @@ func sqlString(value string) string {
 // one flush retain the most recent materialized value, including explicit NULL.
 // Publish payload and tombstone metadata together in a single INSERT SELECT.
 func (d *StarRocksDestination) buildCDCMergeSQL(opts destination.MergeOptions) string {
+	return d.buildCDCMergeSQLReading(opts, false)
+}
+
+// buildCDCSingleReadMergeSQL is the guarded merge reading the target once:
+// only target rows sharing a staged key, materialized for both the change
+// filter and the history.
+func (d *StarRocksDestination) buildCDCSingleReadMergeSQL(opts destination.MergeOptions) string {
+	return d.buildCDCMergeSQLReading(opts, true)
+}
+
+func (d *StarRocksDestination) buildCDCMergeSQLReading(opts destination.MergeOptions, singleRead bool) string {
 	cols := destination.DestinationColumns(opts.Columns)
 	keys := strings.Join(quoteColumns(opts.PrimaryKeys), ", ")
 	keySet := map[string]bool{}
@@ -106,7 +170,7 @@ func (d *StarRocksDestination) buildCDCMergeSQL(opts destination.MergeOptions) s
 	origin, rank := unique("__ingestr_target"), unique("__ingestr_rank")
 	unchanged := "'[]'"
 	if destination.HasCDCUnchangedColsColumn(opts.Columns) {
-		unchanged = "s." + quoteColumn(destination.CDCUnchangedColsColumn)
+		unchanged = "__ingestr_s." + quoteColumn(destination.CDCUnchangedColsColumn)
 	}
 	target, stage := d.tableRef(opts.TargetTable), d.tableRef(opts.StagingTable)
 	if opts.CDCSnapshot {
@@ -115,39 +179,45 @@ func (d *StarRocksDestination) buildCDCMergeSQL(opts destination.MergeOptions) s
 		}
 	}
 	lsn, deleted := quoteColumn(destination.CDCLSNColumn), quoteColumn(destination.CDCDeletedColumn)
-	ctes := []string{
-		fmt.Sprintf(`changes AS (
- SELECT %s, %s AS %s FROM %s s LEFT JOIN %s t ON %s
- WHERE t.%s IS NULL OR t.%s IS NULL OR s.%s > t.%s
- OR (s.%s = t.%s AND COALESCE(t.%s, FALSE) = FALSE
-     AND EXISTS (SELECT 1 FROM %s tombstone WHERE %s AND tombstone.%s = s.%s AND tombstone.%s = TRUE))
-)`, prefixed("s"), unchanged, quoteColumn(destination.CDCUnchangedColsColumn), stage, target, join("s", "t"), quoteColumn(opts.PrimaryKeys[0]), lsn, lsn, lsn, lsn, lsn, deleted, stage, join("s", "tombstone"), lsn, lsn, deleted),
+	var ctes []string
+	if singleRead && !opts.CDCSnapshot {
+		ctes = append(ctes, fmt.Sprintf("__ingestr_tgt AS (SELECT %s FROM %s __ingestr_f WHERE EXISTS (SELECT 1 FROM %s __ingestr_k WHERE %s))",
+			prefixed("__ingestr_f"), target, stage, join("__ingestr_k", "__ingestr_f")))
+		target = "__ingestr_tgt"
 	}
+	ctes = append(ctes,
+		fmt.Sprintf(`changes AS (
+ SELECT %s, %s AS %s FROM %s __ingestr_s LEFT JOIN %s __ingestr_t ON %s
+ WHERE __ingestr_t.%s IS NULL OR __ingestr_t.%s IS NULL OR __ingestr_s.%s > __ingestr_t.%s
+ OR (__ingestr_s.%s = __ingestr_t.%s AND COALESCE(__ingestr_t.%s, FALSE) = FALSE
+     AND EXISTS (SELECT 1 FROM %s __ingestr_tombstone WHERE %s AND __ingestr_tombstone.%s = __ingestr_s.%s AND __ingestr_tombstone.%s = TRUE))
+)`, prefixed("__ingestr_s"), unchanged, quoteColumn(destination.CDCUnchangedColsColumn), stage, target, join("__ingestr_s", "__ingestr_t"), quoteColumn(opts.PrimaryKeys[0]), lsn, lsn, lsn, lsn, lsn, deleted, stage, join("__ingestr_s", "__ingestr_tombstone"), lsn, lsn, deleted),
+	)
 	if opts.CDCSnapshot {
 		ctes = append(ctes, fmt.Sprintf("latest AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s DESC, %s DESC) AS %s FROM changes)", keys, lsn, deleted, rank))
-		return fmt.Sprintf("(%s) WITH %s SELECT %s FROM latest l WHERE l.%s = 1", strings.Join(quoteColumns(cols), ", "), strings.Join(ctes, ",\n"), prefixed("l"), rank)
+		return fmt.Sprintf("(%s) WITH %s SELECT %s FROM latest __ingestr_l WHERE __ingestr_l.%s = 1", strings.Join(quoteColumns(cols), ", "), strings.Join(ctes, ",\n"), prefixed("__ingestr_l"), rank)
 	}
 	ctes = append(ctes,
 		fmt.Sprintf(`history AS (
  SELECT %s, %s, 0 AS %s FROM changes
  UNION ALL
- SELECT %s, '[]', 1 FROM %s t WHERE EXISTS (SELECT 1 FROM changes s WHERE %s)
-)`, strings.Join(quoteColumns(cols), ", "), quoteColumn(destination.CDCUnchangedColsColumn), origin, prefixed("t"), target, join("s", "t")),
+ SELECT %s, '[]', 1 FROM %s __ingestr_t WHERE EXISTS (SELECT 1 FROM changes __ingestr_s WHERE %s)
+)`, strings.Join(quoteColumns(cols), ", "), quoteColumn(destination.CDCUnchangedColsColumn), origin, prefixed("__ingestr_t"), target, join("__ingestr_s", "__ingestr_t")),
 		fmt.Sprintf("latest AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s DESC, %s DESC, %s DESC) AS %s FROM history)", keys, lsn, deleted, origin, rank),
 	)
 	selected, joins := make([]string, len(cols)), []string{}
 	for i, col := range cols {
-		selected[i] = "l." + quoteColumn(col)
+		selected[i] = "__ingestr_l." + quoteColumn(col)
 		if keySet[strings.ToLower(col)] || destination.IsCDCColumn(col) {
 			continue
 		}
 		materialized := fmt.Sprintf("%s = 1 OR (COALESCE(%s, FALSE) = FALSE AND NOT COALESCE(array_contains(CAST(parse_json(%s) AS ARRAY<VARCHAR>), %s), FALSE))", origin, deleted, quoteColumn(destination.CDCUnchangedColsColumn), sqlString(col))
-		name := fmt.Sprintf("value_%d", i)
+		name := fmt.Sprintf("__ingestr_value_%d", i)
 		ctes = append(ctes, fmt.Sprintf("%s AS (SELECT %s, %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s DESC, %s ASC) AS %s FROM history WHERE %s)", name, keys, quoteColumn(col), keys, lsn, origin, rank, materialized))
-		joins = append(joins, fmt.Sprintf("LEFT JOIN %s ON %s AND %s.%s = 1", name, join("l", name), name, rank))
+		joins = append(joins, fmt.Sprintf("LEFT JOIN %s ON %s AND %s.%s = 1", name, join("__ingestr_l", name), name, rank))
 		selected[i] = name + "." + quoteColumn(col)
 	}
-	return fmt.Sprintf("(%s) WITH %s SELECT %s FROM latest l %s WHERE l.%s = 1", strings.Join(quoteColumns(cols), ", "), strings.Join(ctes, ",\n"), strings.Join(selected, ", "), strings.Join(joins, "\n"), rank)
+	return fmt.Sprintf("(%s) WITH %s SELECT %s FROM latest __ingestr_l %s WHERE __ingestr_l.%s = 1", strings.Join(quoteColumns(cols), ", "), strings.Join(ctes, ",\n"), strings.Join(selected, ", "), strings.Join(joins, "\n"), rank)
 }
 
 func snapshotKeyRange(opts destination.MergeOptions) string {

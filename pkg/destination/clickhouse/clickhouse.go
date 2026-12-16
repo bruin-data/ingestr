@@ -106,7 +106,7 @@ func (d *ClickHouseDestination) prepareTable(ctx context.Context, opts destinati
 
 	if opts.Schema != nil {
 		startCreate := time.Now()
-		createSQL := buildCreateTableSQLWithOptions(database, tableName, opts.Schema.Columns, opts.PrimaryKeys, opts.CDCKeys, opts.CDCMode, exclusive, d.engineType, d.engineSettings, d.cluster)
+		createSQL := buildCreateTableSQLWithOptions(database, tableName, opts.Schema.Columns, opts.PrimaryKeys, opts.CDCKeys, opts.CDCMode, isKeyedCDCTarget(opts), exclusive, d.engineType, d.engineSettings, d.cluster)
 		config.Debug("[CLICKHOUSE] CREATE SQL: %s", createSQL)
 		if err := d.conn.Exec(ctx, createSQL); err != nil {
 			config.LogFailedQuery(createSQL, err)
@@ -305,6 +305,16 @@ func (d *ClickHouseDestination) SwapTable(ctx context.Context, opts destination.
 		if renamedOld {
 			dropOldSQL := fmt.Sprintf("DROP TABLE IF EXISTS %s.%s%s", quoteIdentifier(targetDB), quoteIdentifier(oldName), onClusterClause(d.cluster))
 			_ = d.conn.Exec(context.WithoutCancel(ctx), dropOldSQL)
+		}
+	} else {
+		// EXCHANGE succeeded, so the staging name now holds the previous target table.
+		// The replace strategy drops staging only when the swap fails, so without this
+		// every successful replace leaves a full copy of the old table behind in the
+		// staging database (on every replica when a cluster is configured). Best effort,
+		// like dropOldSQL above: the swap itself has already succeeded.
+		dropDisplacedSQL := fmt.Sprintf("DROP TABLE IF EXISTS %s.%s%s", quoteIdentifier(stagingDB), quoteIdentifier(stagingName), onClusterClause(d.cluster))
+		if err := d.conn.Exec(context.WithoutCancel(ctx), dropDisplacedSQL); err != nil {
+			config.Debug("[CLICKHOUSE] Warning: failed to drop displaced table %s.%s: %v", stagingDB, stagingName, err)
 		}
 	}
 
@@ -518,8 +528,8 @@ func (d *ClickHouseDestination) SCD2Table(ctx context.Context, opts destination.
 
 	// Build column comparison for change detection (excluding SCD columns and PKs)
 	nonPKColumns := filterColumns(opts.Columns, destination.SCD2NonDataColumns(opts.PrimaryKeys))
-	changeConditions := buildChangeConditionsClickHouse(nonPKColumns, "target", "source")
-	onCondition := buildJoinCondition(opts.PrimaryKeys, "target", "source")
+	changeConditions := buildChangeConditionsClickHouse(nonPKColumns, "__ingestr_target", "__ingestr_source")
+	onCondition := buildJoinCondition(opts.PrimaryKeys, "__ingestr_target", "__ingestr_source")
 	// Format timestamp as ClickHouse DateTime64 literal
 	tsLiteral := fmt.Sprintf("toDateTime64('%s', 6)", opts.Timestamp.Format("2006-01-02 15:04:05.999999"))
 
@@ -552,7 +562,7 @@ func (d *ClickHouseDestination) SCD2Table(ctx context.Context, opts destination.
 	// that finds PKs of records that exist in staging AND have changed
 	pkSelectTarget := make([]string, len(opts.PrimaryKeys))
 	for i, pk := range opts.PrimaryKeys {
-		pkSelectTarget[i] = fmt.Sprintf("target.%s", quoteIdentifier(pk))
+		pkSelectTarget[i] = fmt.Sprintf("__ingestr_target.%s", quoteIdentifier(pk))
 	}
 	updateSQL := fmt.Sprintf(
 		`
@@ -562,9 +572,9 @@ func (d *ClickHouseDestination) SCD2Table(ctx context.Context, opts destination.
 			_scd_is_current = 0
 		WHERE _scd_is_current = 1
 		  AND (%s) IN (
-			SELECT %s FROM %s.%s AS target
-			INNER JOIN %s.%s AS source ON %s
-			WHERE target._scd_is_current = 1 AND (%s)
+			SELECT %s FROM %s.%s AS __ingestr_target
+			INNER JOIN %s.%s AS __ingestr_source ON %s
+			WHERE __ingestr_target._scd_is_current = 1 AND (%s)
 		  )%s`,
 		quoteIdentifier(targetDB), quoteIdentifier(targetName), onClusterClause(d.cluster),
 		tsLiteral,
@@ -618,16 +628,16 @@ func (d *ClickHouseDestination) SCD2Table(ctx context.Context, opts destination.
 	quotedColumns := quoteColumns(allColumns)
 	sourceColumns := make([]string, len(quotedColumns))
 	for i, col := range quotedColumns {
-		sourceColumns[i] = "source." + col
+		sourceColumns[i] = "__ingestr_source." + col
 	}
 
 	// ANTI JOIN works with either join_use_nulls setting; unmatched keys normally contain defaults.
 	insertSQL := fmt.Sprintf(
 		`
 		INSERT INTO %s.%s (%s)
-		SELECT %s FROM %s.%s AS source
-		LEFT ANTI JOIN %s.%s AS target
-		  ON %s AND target._scd_is_current = 1`,
+		SELECT %s FROM %s.%s AS __ingestr_source
+		LEFT ANTI JOIN %s.%s AS __ingestr_target
+		  ON %s AND __ingestr_target._scd_is_current = 1`,
 		quoteIdentifier(targetDB), quoteIdentifier(targetName),
 		strings.Join(quotedColumns, ", "),
 		strings.Join(sourceColumns, ", "), quoteIdentifier(stagingDB), quoteIdentifier(stagingName),
@@ -957,10 +967,10 @@ func (d *ClickHouseDestination) ListStagingTables(ctx context.Context, schemaNam
 }
 
 func buildCreateTableSQL(database, table string, columns []schema.Column, primaryKeys []string, engineType string, engineSettings map[string]string, cluster string) string {
-	return buildCreateTableSQLWithOptions(database, table, columns, primaryKeys, nil, false, false, engineType, engineSettings, cluster)
+	return buildCreateTableSQLWithOptions(database, table, columns, primaryKeys, nil, false, false, false, engineType, engineSettings, cluster)
 }
 
-func buildCreateTableSQLWithOptions(database, table string, columns []schema.Column, primaryKeys, cdcKeys []string, cdcMode, exclusive bool, engineType string, engineSettings map[string]string, cluster string) string {
+func buildCreateTableSQLWithOptions(database, table string, columns []schema.Column, primaryKeys, cdcKeys []string, cdcMode, keyedCDCTarget, exclusive bool, engineType string, engineSettings map[string]string, cluster string) string {
 	pkSet := make(map[string]bool, len(primaryKeys))
 	for _, pk := range primaryKeys {
 		pkSet[strings.ToLower(pk)] = true
@@ -985,6 +995,9 @@ func buildCreateTableSQLWithOptions(database, table string, columns []schema.Col
 	}
 
 	engine, isMergeTree := validateEngineType(engineType, len(primaryKeys) > 0)
+	if keyedCDCTarget && len(primaryKeys) > 0 {
+		engine = replacingEngine(engine)
+	}
 
 	createKeyword := "CREATE TABLE IF NOT EXISTS"
 	if exclusive {
@@ -1015,6 +1028,38 @@ func buildCreateTableSQLWithOptions(database, table string, columns []schema.Col
 	}
 
 	return strings.Join(parts, "\n")
+}
+
+// isKeyedCDCTarget reports whether a table will receive keyed CDC merges, which
+// rely on ReplacingMergeTree collapsing rows by key. Soft-delete full refreshes
+// are not CDCMode but still carry _cdc_deleted; append keeps every change row.
+func isKeyedCDCTarget(opts destination.PrepareOptions) bool {
+	if len(opts.PrimaryKeys) == 0 || opts.Strategy == string(config.StrategyAppend) {
+		return false
+	}
+	if opts.CDCMode || opts.RequirePrimaryKeyMatch {
+		return true
+	}
+	for _, col := range opts.Schema.Columns {
+		if col.Name == destination.CDCDeletedColumn {
+			return true
+		}
+	}
+	return false
+}
+
+// replacingEngine maps a MergeTree-family engine to its replacing variant so
+// keyed CDC targets also work with engine=replicated_merge_tree or shared_merge_tree.
+func replacingEngine(engine string) string {
+	switch engine {
+	case "MergeTree()":
+		return "ReplacingMergeTree()"
+	case "ReplicatedMergeTree()":
+		return "ReplicatedReplacingMergeTree()"
+	case "SharedMergeTree()":
+		return "SharedReplacingMergeTree()"
+	}
+	return engine
 }
 
 func onClusterClause(cluster string) string {

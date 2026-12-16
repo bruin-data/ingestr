@@ -61,7 +61,13 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 
+	// One retry: on a loaded CI runner the Docker daemon itself sometimes
+	// times out mid-startup, which no wait deadline can absorb.
 	container, uri, err := startMSSQLContainer(ctx)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "MSSQL container start failed, retrying once (%s): %v\n", mssqlImage, err)
+		container, uri, err = startMSSQLContainer(ctx)
+	}
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "failed to start MSSQL container (%s): %v\n", mssqlImage, err)
 		os.Exit(1)
@@ -86,17 +92,18 @@ func startMSSQLContainer(ctx context.Context) (testcontainers.Container, string,
 		mssqlImage,
 		tcmssql.WithAcceptEULA(),
 		tcmssql.WithPassword(mssqlPassword),
-		testcontainers.WithWaitStrategy(
-			wait.ForAll(
-				wait.ForListeningPort("1433/tcp"),
-				wait.ForLog("Recovery is complete."),
-				wait.ForSQL("1433/tcp", "sqlserver", func(host string, port network.Port) string {
-					return fmt.Sprintf("server=%s;user id=sa;password=%s;port=%s;database=master;encrypt=disable", host, mssqlPassword, port.Port())
-				}),
-			).WithDeadline(3*time.Minute),
+		testcontainers.WithWaitStrategyAndDeadline(3*time.Minute,
+			wait.ForListeningPort("1433/tcp").WithStartupTimeout(3*time.Minute),
+			wait.ForLog("Recovery is complete.").WithStartupTimeout(3*time.Minute),
+			wait.ForSQL("1433/tcp", "sqlserver", func(host string, port network.Port) string {
+				return fmt.Sprintf("server=%s;user id=sa;password=%s;port=%s;database=master;encrypt=disable", host, mssqlPassword, port.Port())
+			}).WithStartupTimeout(3*time.Minute),
 		),
 	)
 	if err != nil {
+		// Run returns the container even when the wait strategy fails; remove
+		// it so a retry does not compete with a half-started instance.
+		_ = testcontainers.TerminateContainer(container)
 		return nil, "", err
 	}
 

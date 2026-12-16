@@ -12,7 +12,7 @@ type RedshiftSource struct {
 }
 
 func NewRedshiftSource() *RedshiftSource {
-	return &RedshiftSource{PostgresSource: postgres.NewPostgresSource()}
+	return &RedshiftSource{PostgresSource: postgres.NewPostgresSourceWithSchemaFunc(getSchema)}
 }
 
 func (s *RedshiftSource) Schemes() []string {

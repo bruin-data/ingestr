@@ -27,11 +27,9 @@ func startPublishTestClickHouse(t *testing.T, ctx context.Context) *ClickHouseDe
 		chmodule.WithDatabase("testdb"),
 		chmodule.WithUsername("default"),
 		chmodule.WithPassword("clickhouse"),
-		testcontainers.WithWaitStrategy(
-			wait.ForAll(
-				wait.ForListeningPort("9000/tcp"),
-				wait.ForHTTP("/ping").WithPort("8123/tcp").WithStatusCodeMatcher(func(status int) bool { return status == 200 }),
-			).WithDeadline(120*time.Second),
+		testcontainers.WithWaitStrategyAndDeadline(120*time.Second,
+			wait.ForListeningPort("9000/tcp").WithStartupTimeout(120*time.Second),
+			wait.ForHTTP("/ping").WithPort("8123/tcp").WithStatusCodeMatcher(func(status int) bool { return status == 200 }).WithStartupTimeout(120*time.Second),
 		),
 	)
 	if err != nil {

@@ -489,9 +489,12 @@ func drainAndReleaseDuckDBRecords(records <-chan source.RecordBatchResult) {
 // with primary keys, where concurrent index appends can raise transaction
 // conflicts.
 func (d *DuckDBDestination) ingestConnections(opts destination.WriteOptions) int {
+	if strings.HasPrefix(d.filePath, "md:") {
+		return 1
+	}
 	preparedSchema := d.lookupSchema(opts.Table)
-	if strings.HasPrefix(d.filePath, "md:") || len(opts.PrimaryKeys) > 0 ||
-		(preparedSchema != nil && len(preparedSchema.PrimaryKeys) > 0) {
+	if len(opts.PrimaryKeys) > 0 || (preparedSchema != nil && len(preparedSchema.PrimaryKeys) > 0) {
+		config.Debug("[DUCKDB] Using one ingest connection for %s to avoid concurrent primary key index updates", opts.Table)
 		return 1
 	}
 	if v := os.Getenv("INGESTR_DUCKDB_INGEST_CONNS"); v != "" {
@@ -1227,8 +1230,10 @@ func (d *DuckDBDestination) mergeTableLocked(ctx context.Context, opts destinati
 	}
 
 	runInsert := func() error {
+		// An anti-join keeps both aliases in one scope; in a correlated NOT EXISTS,
+		// DuckDB binds source."col" to a target column named "source" (field access).
 		insertSQL := fmt.Sprintf(
-			`INSERT INTO %s (%s) SELECT %s FROM %s WHERE NOT EXISTS (SELECT 1 FROM %s AS target WHERE %s)`,
+			`INSERT INTO %s (%s) SELECT %s FROM %s ANTI JOIN %s AS target ON %s`,
 			quotedTargetTable,
 			strings.Join(destQuoted, ", "),
 			strings.Join(destQuoted, ", "),
@@ -1438,10 +1443,7 @@ func (d *DuckDBDestination) DeleteInsertTable(ctx context.Context, opts destinat
 	quotedTargetTable := destination.QuoteTableName(opts.TargetTable)
 	quotedStagingTable := destination.QuoteTableName(opts.StagingTable)
 
-	deleteSQL := fmt.Sprintf(
-		`DELETE FROM %s WHERE %s >= ? AND %s <= ?`,
-		quotedTargetTable, quoteIdentifier(opts.IncrementalKey), quoteIdentifier(opts.IncrementalKey),
-	)
+	deleteSQL := destination.IntervalDeleteSQL(quotedTargetTable, "target", quoteIdentifier(opts.IncrementalKey), "?", "?", opts.IncrementalPredicate)
 	config.Debug("[DUCKDB DELETE+INSERT] Executing DELETE: %s", deleteSQL)
 
 	if err := d.exec(ctx, deleteSQL, opts.IntervalStart, opts.IntervalEnd); err != nil {
@@ -1515,16 +1517,18 @@ func (d *DuckDBDestination) SCD2Table(ctx context.Context, opts destination.SCD2
 
 	// Step 2: Soft-delete missing records (only if no incremental_key)
 	if opts.IncrementalKey == "" {
+		// The correlated subquery binds target."col" to a staging column named
+		// "target" first, so the outer table needs an alias no column uses.
 		softDeleteSQL := fmt.Sprintf(
 			`
-			UPDATE %s AS target SET
+			UPDATE %s AS __ingestr_target SET
 				"_scd_valid_to" = $1,
 				"_scd_is_current" = false
-			WHERE target."_scd_is_current" = true
+			WHERE __ingestr_target."_scd_is_current" = true
 			  AND NOT EXISTS (SELECT 1 FROM %s AS source WHERE %s)`,
 			quotedTargetTable,
 			quotedStagingTable,
-			onCondition,
+			buildJoinCondition(opts.PrimaryKeys, "__ingestr_target", "source"),
 		)
 		config.Debug("[DUCKDB SCD2] Step 2 - Soft-delete missing: %s", softDeleteSQL)
 
@@ -1544,11 +1548,9 @@ func (d *DuckDBDestination) SCD2Table(ctx context.Context, opts destination.SCD2
 		`
 		INSERT INTO %s (%s)
 		SELECT %s FROM %s AS source
-		WHERE NOT EXISTS (
-			SELECT 1 FROM %s AS target
-			WHERE %s
-			  AND target."_scd_is_current" = true
-		)`,
+		ANTI JOIN %s AS target
+			ON %s
+			AND target."_scd_is_current" = true`,
 		quotedTargetTable,
 		strings.Join(quotedColumns, ", "),
 		strings.Join(quotedColumns, ", "),
@@ -1693,6 +1695,9 @@ func (d *DuckDBDestination) SupportsReplaceStrategy() bool      { return true }
 func (d *DuckDBDestination) SupportsAppendStrategy() bool       { return true }
 func (d *DuckDBDestination) SupportsMergeStrategy() bool        { return true }
 func (d *DuckDBDestination) SupportsIncrementalPredicate() bool { return true }
+
+func (d *DuckDBDestination) SupportsDeleteInsertPredicate() bool { return true }
+
 func (d *DuckDBDestination) SupportsDeleteInsertStrategy() bool { return true }
 func (d *DuckDBDestination) SupportsSCD2Strategy() bool         { return true }
 func (d *DuckDBDestination) SupportsAtomicSwap() bool           { return true }
@@ -2635,24 +2640,13 @@ func (d *DuckDBDestination) exec(ctx context.Context, sql string, args ...interf
 		return qerr
 	}
 
-	_, uerr := stmt.ExecuteUpdate(ctx)
-	if uerr == nil {
-		return nil
+	// Don't retry: the first execution consumes the bound parameters, and DuckDB 1.4/1.5
+	// drivers answer a parameterless retry with a broken stream that segfaults on import.
+	if _, err := stmt.ExecuteUpdate(ctx); err != nil {
+		config.LogFailedQuery(sql, err)
+		return err
 	}
-	rdr, _, qerr := stmt.ExecuteQuery(ctx)
-	if qerr == nil {
-		defer rdr.Release()
-		for rdr.Next() {
-			// drain
-		}
-		if err := rdr.Err(); err != nil {
-			config.LogFailedQuery(sql, err)
-			return err
-		}
-		return nil
-	}
-	config.LogFailedQuery(sql, uerr)
-	return uerr
+	return nil
 }
 
 func buildParameterRecord(args []interface{}) (arrow.RecordBatch, error) {

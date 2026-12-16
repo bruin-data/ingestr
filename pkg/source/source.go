@@ -160,6 +160,11 @@ type RecordBatchResult struct {
 	CDCSnapshotChunkEnd *CDCSnapshotChunk
 	CDCChunkTiming      *CDCChunkTiming
 	CDCFlush            bool // Flush preceding data and acknowledge its commit token before reading further.
+	// CDCStageWithoutMerge writes Batch into the CDC staging table and releases
+	// it. The next CDCFlush merges those rows and acknowledges the slot. A
+	// finite chunked run uses this for WAL once it is no longer copying a
+	// snapshot, so that catch-up follows batch mode.
+	CDCStageWithoutMerge bool
 	// CDCSnapshot identifies full snapshot row images without WAL changes,
 	// deletes, or unchanged TOAST values. It applies only to Batch.
 	CDCSnapshot bool
@@ -434,6 +439,12 @@ type TableExistenceChecker interface {
 	TableExists(ctx context.Context, table string) (bool, error)
 }
 
+// CustomQueryLimiter marks a source that applies --sql-limit to custom queries;
+// for every other source the pipeline ignores the limit and warns.
+type CustomQueryLimiter interface {
+	LimitsCustomQueries()
+}
+
 // TableRequest contains user-provided configuration for table instantiation.
 // The source uses this to resolve final values for the SourceTable.
 type TableRequest struct {
@@ -489,6 +500,12 @@ type SnapshotResetEmitter interface {
 // IntervalIgnoringTable is implemented by tables that ignore --interval-start/--interval-end.
 type IntervalIgnoringTable interface {
 	IgnoresInterval() bool
+}
+
+// IntervalUnfilteredTable is implemented by tables whose reads are never filtered by the interval.
+// For delete+insert with a non-temporal key, the pipeline drops the interval so the delete uses the data's range.
+type IntervalUnfilteredTable interface {
+	ReadsIgnoreInterval() bool
 }
 
 // PartitionedTable is an optional interface that a SourceTable can implement

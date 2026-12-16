@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 )
 
 type Server struct {
+	host     string
 	port     int
 	creds    *CredentialsManager
 	jobs     *JobManager
@@ -24,24 +26,37 @@ type Server struct {
 	upgrader websocket.Upgrader
 }
 
+// DefaultHost is the interface the server binds to unless told otherwise. The
+// server has no authentication, so it must not be reachable from the network
+// by default.
+const DefaultHost = "127.0.0.1"
+
 func New(port int, credsFile string, logsDir string, dbPath string) (*Server, error) {
 	return NewWithBinary(port, credsFile, logsDir, dbPath, "")
 }
 
 func NewWithBinary(port int, credsFile string, logsDir string, dbPath string, binaryPath string) (*Server, error) {
+	return NewWithHost(DefaultHost, port, credsFile, logsDir, dbPath, binaryPath)
+}
+
+func NewWithHost(host string, port int, credsFile string, logsDir string, dbPath string, binaryPath string) (*Server, error) {
+	if host == "" {
+		host = DefaultHost
+	}
 	repo, err := NewSQLiteRepository(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create repository: %w", err)
 	}
 
 	s := &Server{
+		host:  host,
 		port:  port,
 		creds: NewCredentialsManager(credsFile),
 		jobs:  NewJobManager(logsDir, repo, binaryPath),
 		repo:  repo,
-		upgrader: websocket.Upgrader{
-			CheckOrigin: func(r *http.Request) bool { return true },
-		},
+		// The default CheckOrigin only accepts same-origin upgrades (or requests
+		// without an Origin header), which is what the embedded UI needs.
+		upgrader: websocket.Upgrader{},
 	}
 	s.setupRoutes()
 	return s, nil
@@ -51,6 +66,8 @@ func (s *Server) setupRoutes() {
 	s.router = chi.NewRouter()
 	s.router.Use(middleware.Logger)
 	s.router.Use(middleware.Recoverer)
+	s.router.Use(s.hostGuard)
+	s.router.Use(crossSiteGuard)
 
 	s.router.Route("/api", func(r chi.Router) {
 		r.Get("/connectors", s.handleGetConnectors)
@@ -93,8 +110,11 @@ func (s *Server) Run(ctx context.Context) error {
 		return fmt.Errorf("failed to load credentials: %w", err)
 	}
 
-	addr := fmt.Sprintf(":%d", s.port)
-	fmt.Printf("Starting ingestr web UI on http://localhost%s\n", addr)
+	addr := net.JoinHostPort(s.host, strconv.Itoa(s.port))
+	fmt.Printf("Starting ingestr web UI on http://%s\n", addr)
+	if !isLoopbackHost(s.host) {
+		fmt.Println("WARNING: the web UI has no authentication and is listening on a non-loopback address; anyone who can reach it can read saved credentials and run jobs.")
+	}
 
 	server := &http.Server{
 		Addr:    addr,

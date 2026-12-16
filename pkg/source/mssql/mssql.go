@@ -468,7 +468,7 @@ func (s *MSSQLSource) readQuery(ctx context.Context, table string, columns []sch
 		startQuery := time.Now()
 		rows, err := s.db.QueryContext(ctx, query)
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to query: %w", err)}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: fmt.Errorf("failed to query: %w", err)})
 			return
 		}
 		defer func() { _ = rows.Close() }()
@@ -481,7 +481,7 @@ func (s *MSSQLSource) readQuery(ctx context.Context, table string, columns []sch
 			startBatch := time.Now()
 			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, batchSize, opts.MaxBatchBytes, s.guidConversion)
 			if err != nil {
-				results <- source.RecordBatchResult{Err: err}
+				source.SendResult(ctx, results, source.RecordBatchResult{Err: err})
 				return
 			}
 
@@ -493,7 +493,9 @@ func (s *MSSQLSource) readQuery(ctx context.Context, table string, columns []sch
 			totalRows += count
 			config.Debug("[SOURCE] Batch %d: %d rows read in %v (total: %d)", batchNum, count, time.Since(startBatch), totalRows)
 
-			results <- source.RecordBatchResult{Batch: record}
+			if !source.SendResult(ctx, results, source.RecordBatchResult{Batch: record}) {
+				return
+			}
 		}
 
 		config.Debug("[SOURCE] Total: %d rows in %d batches, read time: %v", totalRows, batchNum, time.Since(startTotal))
@@ -550,14 +552,14 @@ func (s *MSSQLSource) ExecuteCustomQuery(ctx context.Context, query string, opts
 		config.Debug("[SOURCE] Executing custom query: %s", query)
 		rows, err := s.db.QueryContext(ctx, query)
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to execute custom query: %w", err)}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: fmt.Errorf("failed to execute custom query: %w", err)})
 			return
 		}
 		defer func() { _ = rows.Close() }()
 
 		colTypes, err := rows.ColumnTypes()
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to get column types: %w", err)}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: fmt.Errorf("failed to get column types: %w", err)})
 			return
 		}
 
@@ -567,13 +569,15 @@ func (s *MSSQLSource) ExecuteCustomQuery(ctx context.Context, query string, opts
 		for {
 			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, batchSize, opts.MaxBatchBytes, s.guidConversion)
 			if err != nil {
-				results <- source.RecordBatchResult{Err: err}
+				source.SendResult(ctx, results, source.RecordBatchResult{Err: err})
 				return
 			}
 			if count == 0 {
 				break
 			}
-			results <- source.RecordBatchResult{Batch: record}
+			if !source.SendResult(ctx, results, source.RecordBatchResult{Batch: record}) {
+				return
+			}
 		}
 	}()
 

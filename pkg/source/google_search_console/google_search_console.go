@@ -127,11 +127,24 @@ func (s *GoogleSearchConsoleSource) GetTable(ctx context.Context, req source.Tab
 		return nil, err
 	}
 
+	// `sites`, `sitemaps` and `searchAppearance` default to StrategyReplace because
+	// each is a full snapshot. But sitemaps and searchAppearance are PER-SITE API
+	// calls, and all three declare primary keys that already include site_url — so a
+	// caller ingesting SEVERAL sites into ONE destination table must be able to ask
+	// for merge. Without this, every site truncates the previous one and only the
+	// last survives, silently.
+	// Honour an explicitly-supplied strategy, exactly as other sources do. The
+	// replace default is unchanged when the caller says nothing.
+	strategy := cfg.strategy
+	if req.StrategySet {
+		strategy = req.Strategy
+	}
+
 	return &source.DynamicSourceTable{
 		TableName:           req.Name,
 		TablePrimaryKeys:    cfg.primaryKeys,
 		TableIncrementalKey: cfg.incrementalKey,
-		TableStrategy:       cfg.strategy,
+		TableStrategy:       strategy,
 		KnownSchema:         false,
 		SchemaFn: func(ctx context.Context) (*schema.TableSchema, error) {
 			return nil, fmt.Errorf("google search console source does not have a predefined schema; schema inference is required")

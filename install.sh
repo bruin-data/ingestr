@@ -538,7 +538,14 @@ untar() {
   case "${tarball}" in
     *.tar.gz | *.tgz) tar --no-same-owner -xzf "${tarball}" ;;
     *.tar) tar --no-same-owner -xf "${tarball}" ;;
-    *.zip) unzip "${tarball}" ;;
+    # Git for Windows 2.56.1.windows.2 no longer ships unzip; PowerShell is on every Windows machine.
+    *.zip)
+      if is_command unzip; then
+        unzip "${tarball}"
+      else
+        powershell.exe -NoProfile -Command "Expand-Archive -Force -LiteralPath '${tarball}' -DestinationPath ."
+      fi
+      ;;
     *)
       log_err "untar unknown archive format for ${tarball}"
       return 1

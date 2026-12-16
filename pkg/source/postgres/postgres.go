@@ -21,14 +21,24 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// SchemaFunc reads the schema of schemaName.tableName over conn. It lets a
+// source that speaks the Postgres wire protocol but has its own catalog, such
+// as Redshift, replace the information_schema and pg_catalog queries.
+type SchemaFunc func(ctx context.Context, conn *pgx.Conn, schemaName, tableName string) (*schema.TableSchema, error)
+
 type PostgresSource struct {
-	pool     *pgxpool.Pool
-	uri      string
-	snapshot string
+	pool       *pgxpool.Pool
+	uri        string
+	snapshot   string
+	schemaFunc SchemaFunc
 }
 
 func NewPostgresSource() *PostgresSource {
 	return &PostgresSource{}
+}
+
+func NewPostgresSourceWithSchemaFunc(fn SchemaFunc) *PostgresSource {
+	return &PostgresSource{schemaFunc: fn}
 }
 
 func (s *PostgresSource) Schemes() []string {
@@ -132,6 +142,15 @@ func (s *PostgresSource) GetTable(ctx context.Context, req source.TableRequest) 
 
 func (s *PostgresSource) getSchema(ctx context.Context, table string) (*schema.TableSchema, error) {
 	schemaName, tableName := parseTableName(table)
+
+	if s.schemaFunc != nil {
+		conn, release, err := s.acquireReadConnection(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		return s.schemaFunc(ctx, conn.Conn(), schemaName, tableName)
+	}
 
 	query := `
 		WITH primary_keys AS (
@@ -295,7 +314,7 @@ func (s *PostgresSource) read(ctx context.Context, table string, tableSchema *sc
 		return s.readQuery(ctx, table, columns, arrowSchema, batchSize, startTotal, readOpts)
 	}
 	discover := func(ctx context.Context, readOpts source.ReadOptions) (source.ExtractPartitionBounds, error) {
-		return s.discoverExtractPartitionBounds(ctx, table, readOpts)
+		return s.discoverExtractPartitionBounds(ctx, table, tableSchema, readOpts)
 	}
 
 	return source.ReadExtractPartitions(ctx, opts, tableSchema, read, discover)
@@ -310,7 +329,7 @@ func (s *PostgresSource) readQuery(ctx context.Context, table string, columns []
 		startConn := time.Now()
 		conn, release, err := s.acquireReadConnection(ctx)
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to acquire connection: %w", err)}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: fmt.Errorf("failed to acquire connection: %w", err)})
 			return
 		}
 		defer release()
@@ -321,7 +340,7 @@ func (s *PostgresSource) readQuery(ctx context.Context, table string, columns []
 		startQuery := time.Now()
 		rows, err := queryWithTextStrings(ctx, conn, query, columns)
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to query: %w", err)}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: fmt.Errorf("failed to query: %w", err)})
 			return
 		}
 		defer rows.Close()
@@ -334,7 +353,7 @@ func (s *PostgresSource) readQuery(ctx context.Context, table string, columns []
 			startBatch := time.Now()
 			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, batchSize, opts.MaxBatchBytes)
 			if err != nil {
-				results <- source.RecordBatchResult{Err: err}
+				source.SendResult(ctx, results, source.RecordBatchResult{Err: err})
 				return
 			}
 
@@ -346,7 +365,9 @@ func (s *PostgresSource) readQuery(ctx context.Context, table string, columns []
 			totalRows += count
 			config.Debug("[SOURCE] Batch %d: %d rows read in %v (total: %d)", batchNum, count, time.Since(startBatch), totalRows)
 
-			results <- source.RecordBatchResult{Batch: record}
+			if !source.SendResult(ctx, results, source.RecordBatchResult{Batch: record}) {
+				return
+			}
 		}
 
 		config.Debug("[SOURCE] Total: %d rows in %d batches, read time: %v", totalRows, batchNum, time.Since(startTotal))
@@ -355,15 +376,27 @@ func (s *PostgresSource) readQuery(ctx context.Context, table string, columns []
 	return results, nil
 }
 
-func (s *PostgresSource) discoverExtractPartitionBounds(ctx context.Context, table string, opts source.ReadOptions) (source.ExtractPartitionBounds, error) {
-	query := source.SQLExtractPartitionBoundsQuery(table, opts.ExtractPartitionBy, opts.IncrementalKey, opts.IncrementalKeyDataType, opts.IntervalStart, opts.IntervalEnd, quoteIdentifier, quoteTableName, source.DefaultSQLTimeFormat)
-
+func (s *PostgresSource) discoverExtractPartitionBounds(ctx context.Context, table string, tableSchema *schema.TableSchema, opts source.ReadOptions) (source.ExtractPartitionBounds, error) {
 	conn, release, err := s.acquireReadConnection(ctx)
 	if err != nil {
 		return source.ExtractPartitionBounds{}, fmt.Errorf("failed to acquire connection: %w", err)
 	}
 	defer release()
 
+	// COUNT(*) forces a full scan; MIN/MAX on an indexed NOT NULL column does not.
+	if opts.IncrementalKey == "" && postgresColumnIsNonNullable(tableSchema, opts.ExtractPartitionBy) {
+		query := fmt.Sprintf("SELECT MIN(%[1]s), MAX(%[1]s) FROM %[2]s", quoteIdentifier(opts.ExtractPartitionBy), quoteTableName(table))
+		var minValue, maxValue any
+		if err := conn.QueryRow(ctx, query).Scan(&minValue, &maxValue); err != nil {
+			return source.ExtractPartitionBounds{}, fmt.Errorf("failed to discover extract partition bounds: %w", err)
+		}
+		if minValue == nil || maxValue == nil {
+			return source.ExtractPartitionBounds{}, nil
+		}
+		return source.ExtractPartitionBoundsFromValues(opts.ExtractPartitionKind, minValue, maxValue, 1, 1)
+	}
+
+	query := source.SQLExtractPartitionBoundsQuery(table, opts.ExtractPartitionBy, opts.IncrementalKey, opts.IncrementalKeyDataType, opts.IntervalStart, opts.IntervalEnd, quoteIdentifier, quoteTableName, source.DefaultSQLTimeFormat)
 	var minValue, maxValue any
 	var totalCount, nonNullCount int64
 	if err := conn.QueryRow(ctx, query).Scan(&minValue, &maxValue, &totalCount, &nonNullCount); err != nil {
@@ -438,7 +471,7 @@ func (s *PostgresSource) ExecuteCustomQuery(ctx context.Context, query string, o
 
 		conn, release, err := s.acquireReadConnection(ctx)
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to acquire connection: %w", err)}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: fmt.Errorf("failed to acquire connection: %w", err)})
 			return
 		}
 		defer release()
@@ -456,7 +489,7 @@ func (s *PostgresSource) ExecuteCustomQuery(ctx context.Context, query string, o
 			rows, err = conn.Query(ctx, query)
 		}
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to execute custom query: %w", err)}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: fmt.Errorf("failed to execute custom query: %w", err)})
 			return
 		}
 		defer rows.Close()
@@ -468,13 +501,15 @@ func (s *PostgresSource) ExecuteCustomQuery(ctx context.Context, query string, o
 		for {
 			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, batchSize, opts.MaxBatchBytes)
 			if err != nil {
-				results <- source.RecordBatchResult{Err: err}
+				source.SendResult(ctx, results, source.RecordBatchResult{Err: err})
 				return
 			}
 			if count == 0 {
 				break
 			}
-			results <- source.RecordBatchResult{Batch: record}
+			if !source.SendResult(ctx, results, source.RecordBatchResult{Batch: record}) {
+				return
+			}
 		}
 	}()
 
@@ -808,3 +843,15 @@ func convertUUIDValue(val interface{}) interface{} {
 }
 
 var _ source.Source = (*PostgresSource)(nil)
+
+func postgresColumnIsNonNullable(tableSchema *schema.TableSchema, columnName string) bool {
+	if tableSchema == nil {
+		return false
+	}
+	for _, column := range tableSchema.Columns {
+		if column.Name == columnName {
+			return !column.Nullable
+		}
+	}
+	return false
+}

@@ -234,7 +234,7 @@ func TestBuildCreateTableSQL_CDCModeAndKeys(t *testing.T) {
 
 	targetSQL := buildCreateTableSQLWithOptions(
 		"warehouse", "users", cols, []string{"id"}, []string{"id", "tenant"},
-		true, true, "", nil, "",
+		true, true, true, "", nil, "",
 	)
 	require.Contains(t, targetSQL, "CREATE TABLE `warehouse`.`users`")
 	require.NotContains(t, targetSQL, "IF NOT EXISTS")
@@ -249,13 +249,59 @@ func TestBuildCreateTableSQL_CDCModeAndKeys(t *testing.T) {
 
 	stagingSQL := buildCreateTableSQLWithOptions(
 		"warehouse", "users_stage", cols, nil, []string{"id"},
-		true, false, "", nil, "",
+		true, true, false, "", nil, "",
 	)
 	require.Contains(t, stagingSQL, "CREATE TABLE IF NOT EXISTS `warehouse`.`users_stage`")
 	require.Contains(t, stagingSQL, "`id` Int64")
 	require.Contains(t, stagingSQL, "`tenant` Nullable(String)")
 	require.Contains(t, stagingSQL, "ENGINE = MergeTree()")
 	require.Contains(t, stagingSQL, "ORDER BY (tuple())")
+}
+
+func TestPrepareTableUsesReplacingEngineForKeyedCDCTargets(t *testing.T) {
+	t.Parallel()
+
+	cdcCols := []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64},
+		{Name: "name", DataType: schema.TypeString},
+		{Name: destination.CDCLSNColumn, DataType: schema.TypeString},
+		{Name: destination.CDCDeletedColumn, DataType: schema.TypeBoolean},
+	}
+	plainCols := cdcCols[:2]
+
+	tests := []struct {
+		name       string
+		engineType string
+		opts       destination.PrepareOptions
+		plain      bool
+		want       string
+	}{
+		{"replicated CDC merge target", "replicated_merge_tree", destination.PrepareOptions{PrimaryKeys: []string{"id"}, CDCMode: true}, false, "ReplicatedReplacingMergeTree()"},
+		{"shared CDC merge target", "shared_merge_tree", destination.PrepareOptions{PrimaryKeys: []string{"id"}, CDCMode: true}, false, "SharedReplacingMergeTree()"},
+		{"explicit merge_tree CDC target", "merge_tree", destination.PrepareOptions{PrimaryKeys: []string{"id"}, CDCMode: true}, false, "ReplacingMergeTree()"},
+		{"soft-delete full refresh carries _cdc_deleted", "replicated_merge_tree", destination.PrepareOptions{PrimaryKeys: []string{"id"}}, false, "ReplicatedReplacingMergeTree()"},
+		{"default engine unchanged", "", destination.PrepareOptions{PrimaryKeys: []string{"id"}, CDCMode: true}, false, "ReplacingMergeTree()"},
+		{"unkeyed CDC staging keeps engine", "replicated_merge_tree", destination.PrepareOptions{CDCMode: true}, false, "ReplicatedMergeTree()"},
+		{"CDC append keeps every change row", "replicated_merge_tree", destination.PrepareOptions{PrimaryKeys: []string{"id"}, CDCMode: true, Strategy: "append"}, false, "ReplicatedMergeTree()"},
+		{"non-CDC keyed table keeps engine", "replicated_merge_tree", destination.PrepareOptions{PrimaryKeys: []string{"id"}}, true, "ReplicatedMergeTree()"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			opts := tt.opts
+			opts.Table = "users"
+			opts.Schema = &schema.TableSchema{Columns: cdcCols}
+			if tt.plain {
+				opts.Schema = &schema.TableSchema{Columns: plainCols}
+			}
+			conn := &mockCDCConn{}
+			dest := &ClickHouseDestination{conn: conn, database: "warehouse", engineType: tt.engineType}
+			require.NoError(t, dest.PrepareTable(t.Context(), opts))
+			createSQL := conn.execs[len(conn.execs)-1]
+			require.True(t, strings.HasPrefix(createSQL, "CREATE TABLE "), createSQL)
+			require.Contains(t, createSQL, "ENGINE = "+tt.want+" ")
+		})
+	}
 }
 
 func TestPrepareTable_RequirePrimaryKeyMatch(t *testing.T) {
@@ -328,6 +374,62 @@ func TestPrepareTable_RequirePrimaryKeyMatch(t *testing.T) {
 			} else {
 				require.ErrorContains(t, err, tt.wantError)
 			}
+		})
+	}
+}
+
+func TestParseClickHouseKeyList(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		expr string
+		want []string
+	}{
+		{expr: "", want: nil},
+		{expr: "tuple()", want: nil},
+		{expr: "id", want: []string{"id"}},
+		{expr: "(id)", want: []string{"id"}},
+		{expr: " ( id ) ", want: []string{"id"}},
+		{expr: "(`id`)", want: []string{"id"}},
+		{expr: "tenant, id", want: []string{"tenant", "id"}},
+		{expr: "(tenant, id)", want: []string{"tenant", "id"}},
+		{expr: "intHash32(id, tenant), id", want: []string{"intHash32(id, tenant)", "id"}},
+		{expr: "(toDate(ts))", want: []string{"toDate(ts)"}},
+		{expr: "(a), (b)", want: []string{"(a)", "(b)"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.expr, func(t *testing.T) {
+			require.Equal(t, tt.want, parseClickHouseKeyList(tt.expr))
+		})
+	}
+}
+
+// ClickHouse reports a single-column ORDER BY as "(id)" in system.tables.sorting_key.
+func TestPrepareTable_RequirePrimaryKeyMatch_SingleColumnKey(t *testing.T) {
+	t.Parallel()
+
+	for _, engine := range []string{"ReplacingMergeTree", "SharedReplacingMergeTree"} {
+		t.Run(engine, func(t *testing.T) {
+			conn := &mockCDCConn{
+				queryRules: []mockQueryRule{
+					{
+						match: func(q string, _ []any) bool {
+							return strings.Contains(q, "SELECT engine, sorting_key FROM system.tables")
+						},
+						rows: [][]any{{engine, "(id)"}},
+					},
+				},
+			}
+			dest := &ClickHouseDestination{conn: conn, database: "warehouse"}
+			err := dest.PrepareTable(t.Context(), destination.PrepareOptions{
+				Table:                  "users",
+				PrimaryKeys:            []string{"id"},
+				CDCMode:                true,
+				CDCKeys:                []string{"id"},
+				RequirePrimaryKeyMatch: true,
+			})
+			require.NoError(t, err)
 		})
 	}
 }
@@ -409,7 +511,7 @@ func TestBuildCDCMergeInsertAndHardDeleteSQL(t *testing.T) {
 	sqlStr := buildCDCMergeInsert("warehouse", "users", "_bruin_staging", "users_stage", opts)
 	require.Contains(t, sqlStr, "INSERT INTO `warehouse`.`users` (`id`, `name`, `bio`, `_cdc_lsn`, `_cdc_deleted`, `_cdc_synced_at`)")
 	require.NotContains(t, sqlStr, "INSERT INTO `warehouse`.`users` (`id`, `name`, `bio`, `_cdc_lsn`, `_cdc_deleted`, `_cdc_synced_at`, `_cdc_unchanged_cols`)")
-	require.Contains(t, sqlStr, "ifNull(t.`__ingestr_present`, 0) = 0 OR t.`_cdc_lsn` IS NULL OR s.`_cdc_lsn` > t.`_cdc_lsn`")
+	require.Contains(t, sqlStr, "ifNull(__ingestr_target.`__ingestr_present`, 0) = 0 OR __ingestr_target.`_cdc_lsn` IS NULL OR __ingestr_source.`_cdc_lsn` > __ingestr_target.`_cdc_lsn`")
 	require.Contains(t, sqlStr, "ifNull(__ingestr_tb.`__ingestr_tombstone`, 0) = 1")
 	require.Contains(t, sqlStr, "arrayMap(x -> lowerUTF8(x), JSONExtract(ifNull(`__ingestr_unchanged`, '[]'), 'Array(String)'))")
 	require.Contains(t, sqlStr, "argMaxIf(tuple(`bio`), (ifNull(`_cdc_lsn`, ''), `__ingestr_origin`),")
@@ -430,7 +532,7 @@ func TestBuildCDCMergeInsertAndHardDeleteSQL(t *testing.T) {
 
 	hardDeleteSQL := buildCDCHardDeleteSQL("warehouse", "users", "_bruin_staging", "users_stage", []string{"tenant", "id"}, "c1", " SETTINGS allow_nondeterministic_mutations = 1, mutations_sync = 2")
 	require.Equal(t,
-		"ALTER TABLE `warehouse`.`users` ON CLUSTER `c1` DELETE WHERE (`tenant`, `id`) IN (SELECT (target.`tenant`, target.`id`) FROM `warehouse`.`users` AS target FINAL INNER JOIN `_bruin_staging`.`users_stage` AS s ON target.`tenant` = s.`tenant` AND target.`id` = s.`id` WHERE target.`_cdc_deleted` = true AND s.`_cdc_deleted` = true AND target.`_cdc_lsn` = s.`_cdc_lsn`) SETTINGS allow_nondeterministic_mutations = 1, mutations_sync = 2",
+		"ALTER TABLE `warehouse`.`users` ON CLUSTER `c1` DELETE WHERE (`tenant`, `id`) IN (SELECT (__ingestr_target.`tenant`, __ingestr_target.`id`) FROM `warehouse`.`users` AS __ingestr_target FINAL INNER JOIN `_bruin_staging`.`users_stage` AS __ingestr_source ON __ingestr_target.`tenant` = __ingestr_source.`tenant` AND __ingestr_target.`id` = __ingestr_source.`id` WHERE __ingestr_target.`_cdc_deleted` = true AND __ingestr_source.`_cdc_deleted` = true AND __ingestr_target.`_cdc_lsn` = __ingestr_source.`_cdc_lsn`) SETTINGS allow_nondeterministic_mutations = 1, mutations_sync = 2",
 		hardDeleteSQL,
 	)
 }

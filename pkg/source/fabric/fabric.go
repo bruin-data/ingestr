@@ -3,6 +3,7 @@ package fabric
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -15,7 +16,7 @@ import (
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
-	_ "github.com/microsoft/go-mssqldb"         // registers the "sqlserver" driver
+	mssql "github.com/microsoft/go-mssqldb"     // registers the "sqlserver" driver
 	_ "github.com/microsoft/go-mssqldb/azuread" // registers the "azuresql" driver (Microsoft Entra auth)
 )
 
@@ -59,6 +60,16 @@ func (s *FabricSource) Connect(ctx context.Context, uri string) error {
 	s.db = db
 	s.uri = uri
 	return nil
+}
+
+// withObjectHint adds a permission hint to "Invalid object name" errors, since
+// Fabric reports tables the login can't read as missing.
+func withObjectHint(err error) error {
+	var sqlErr mssql.Error
+	if errors.As(err, &sqlErr) && sqlErr.Number == 208 {
+		return fmt.Errorf("%w The table or view may not exist, or it exists but the connection's login has no permission to read it, so check the name or that login's access to the lakehouse or warehouse", err)
+	}
+	return err
 }
 
 // uriToConnString converts a fabric:// URI into a sqlserver:// DSN understood by
@@ -321,7 +332,7 @@ func (s *FabricSource) read(ctx context.Context, table string, tableSchema *sche
 		startQuery := time.Now()
 		rows, err := s.db.QueryContext(ctx, query)
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to query: %w", err)}
+			results <- source.RecordBatchResult{Err: withObjectHint(fmt.Errorf("failed to query: %w", err))}
 			return
 		}
 		defer func() { _ = rows.Close() }()
@@ -369,7 +380,7 @@ func (s *FabricSource) ExecuteCustomQuery(ctx context.Context, query string, opt
 		config.Debug("[SOURCE] Executing custom query: %s", query)
 		rows, err := s.db.QueryContext(ctx, query)
 		if err != nil {
-			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to execute custom query: %w", err)}
+			results <- source.RecordBatchResult{Err: withObjectHint(fmt.Errorf("failed to execute custom query: %w", err))}
 			return
 		}
 		defer func() { _ = rows.Close() }()
