@@ -476,9 +476,7 @@ func (d *ClickHouseDestination) publishCDCShadowPlans(ctx context.Context, plans
 		}
 		if err := d.exchangeShadow(ctx, p); err != nil {
 			publishErr := fmt.Errorf("publish ClickHouse CDC shadow table for %s (EXCHANGE TABLES requires an Atomic, Replicated, or Shared database): %w", p.table, err)
-			if checkErr := d.verifyPlanSource(context.WithoutCancel(ctx), p, p.targetDB, p.targetName); checkErr != nil {
-				publishErr = checkErr
-			}
+			published, publishErr = d.resolveFailedExchange(context.WithoutCancel(ctx), p, published, publishErr)
 			return errors.Join(publishErr, d.rollbackPublishedShadows(ctx, published))
 		}
 		published = append(published, p)
@@ -496,6 +494,35 @@ func (d *ClickHouseDestination) publishCDCShadowPlans(ctx context.Context, plans
 		}
 	}
 	return nil
+}
+
+// resolveFailedExchange decides what a failed EXCHANGE actually did. If the
+// shadow is live the exchange took effect (its response was lost), so the plan
+// joins the published set and is rolled back with the usual checks. Otherwise
+// the shadow name is dropped later only if it still holds this run's shadow;
+// anything else there may be a table another writer put at the target.
+func (d *ClickHouseDestination) resolveFailedExchange(ctx context.Context, p *cdcShadowPlan, published []*cdcShadowPlan, publishErr error) ([]*cdcShadowPlan, error) {
+	live, liveExists, err := d.readTableMeta(ctx, p.targetDB, p.targetName)
+	if err != nil {
+		p.keepShadow = true
+		return published, errors.Join(publishErr, err)
+	}
+	if liveExists && live.physicalID() == p.shadowID {
+		return append(published, p), publishErr
+	}
+	if checkErr := d.verifyPlanSource(ctx, p, p.targetDB, p.targetName); checkErr != nil {
+		publishErr = checkErr
+	}
+	shadow, shadowExists, err := d.readTableMeta(ctx, p.shadowDB, p.shadowName)
+	if err != nil {
+		p.keepShadow = true
+		return published, errors.Join(publishErr, err)
+	}
+	if shadowExists && shadow.physicalID() != p.shadowID {
+		p.keepShadow = true
+		return published, errors.Join(publishErr, fmt.Errorf("the table now at %s is not this run's shadow and is kept", p.shadowTable()))
+	}
+	return published, publishErr
 }
 
 // rollbackPublishedShadows exchanges published tables back in reverse order,

@@ -2310,3 +2310,76 @@ func TestClickHouseDestination_MySQLCDC_EndToEnd(t *testing.T) {
 		require.Equal(t, "a2", name1)
 	})
 }
+
+func TestClickHouseDestination_BackslashIdentifiersAndCDCAppendEngine(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	ctx := context.Background()
+	container, uri, err := startClickHouseContainer(ctx)
+	if err != nil {
+		t.Skipf("failed to start ClickHouse container: %v", err)
+	}
+	t.Cleanup(func() { _ = container.Terminate(ctx) })
+
+	dest := chdest.NewClickHouseDestination()
+	require.NoError(t, dest.Connect(ctx, uri))
+	t.Cleanup(func() { _ = dest.Close(ctx) })
+
+	opts, err := clickhouse.ParseDSN(uri)
+	require.NoError(t, err)
+	conn := clickhouse.OpenDB(opts)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	t.Run("backslashes in table and column names are kept literally", func(t *testing.T) {
+		name := fmt.Sprintf(`bs_%d_a\nb\`, time.Now().UnixNano())
+		require.NoError(t, dest.PrepareTable(ctx, destpkg.PrepareOptions{
+			Table: clickhouseDB + "." + name,
+			Schema: &schema.TableSchema{Columns: []schema.Column{
+				{Name: "id", DataType: schema.TypeInt64},
+				{Name: `odd\col`, DataType: schema.TypeString, Nullable: true},
+			}},
+			PrimaryKeys: []string{"id"},
+		}))
+		var count uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT count() FROM system.columns WHERE database = ? AND table = ? AND name = ?", clickhouseDB, name, `odd\col`).Scan(&count))
+		require.Equal(t, uint64(1), count, "table and column must exist under their literal names")
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT count() FROM system.tables WHERE database = ? AND name LIKE 'bs_%' AND position(name, '\n') > 0", clickhouseDB).Scan(&count))
+		require.Equal(t, uint64(0), count, "no table name may contain a decoded newline")
+		require.NoError(t, dest.DropTable(ctx, clickhouseDB+"."+name))
+	})
+
+	t.Run("CDC append with keys keeps every change row", func(t *testing.T) {
+		table := fmt.Sprintf("cdc_append_engine_%d", time.Now().UnixNano())
+		defer cleanupClickHouseTable(ctx, uri, clickhouseDB+"."+table)
+		require.NoError(t, dest.PrepareTable(ctx, destpkg.PrepareOptions{
+			Table: clickhouseDB + "." + table,
+			Schema: &schema.TableSchema{Columns: []schema.Column{
+				{Name: "id", DataType: schema.TypeInt64},
+				{Name: "name", DataType: schema.TypeString},
+				{Name: destpkg.CDCLSNColumn, DataType: schema.TypeString},
+				{Name: destpkg.CDCDeletedColumn, DataType: schema.TypeBoolean},
+			}},
+			PrimaryKeys: []string{"id"},
+			CDCMode:     true,
+			CDCKeys:     []string{"id"},
+			Strategy:    string(config.StrategyAppend),
+		}))
+		var engine string
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT engine FROM system.tables WHERE database = ? AND name = ?", clickhouseDB, table).Scan(&engine))
+		require.Equal(t, "MergeTree", engine)
+		for _, lsn := range []string{"1", "2"} {
+			execCH(t, conn, ctx, fmt.Sprintf("INSERT INTO %s.%s VALUES (7, 'v%s', '%s', false)", clickhouseDB, table, lsn, lsn))
+		}
+		execCH(t, conn, ctx, fmt.Sprintf("OPTIMIZE TABLE %s.%s FINAL", clickhouseDB, table))
+		var rows uint64
+		require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("SELECT count() FROM %s.%s", clickhouseDB, table)).Scan(&rows))
+		require.Equal(t, uint64(2), rows, "both change events for id=7 must survive a merge")
+	})
+}
+
+func execCH(t *testing.T, conn *sql.DB, ctx context.Context, query string) {
+	t.Helper()
+	_, err := conn.ExecContext(ctx, query)
+	require.NoError(t, err)
+}

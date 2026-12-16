@@ -169,5 +169,5 @@ func (d *Dialect) TypeName(col schema.Column) string {
 }
 
 func (d *Dialect) QuoteIdentifier(name string) string {
-	return fmt.Sprintf("`%s`", strings.ReplaceAll(name, "`", "``"))
+	return quoteIdentifier(name)
 }
