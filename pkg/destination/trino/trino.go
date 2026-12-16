@@ -1066,7 +1066,7 @@ func (d *TrinoDestination) MergeTable(ctx context.Context, opts destination.Merg
 	if err := d.mergeTableLocked(ctx, opts, incarnationPred, verifyLocks); err != nil {
 		return err
 	}
-	return d.checkCDCIncarnation(ctx, opts.TargetTable, opts.CDCExpectedIncarnation)
+	return d.checkGuardedCDCIncarnation(ctx, opts.TargetTable, opts.CDCExpectedIncarnation, marker)
 }
 
 func (d *TrinoDestination) mergeTableLocked(

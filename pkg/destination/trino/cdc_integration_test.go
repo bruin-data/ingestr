@@ -1402,6 +1402,42 @@ func TestTrinoCDCIntegration(t *testing.T) {
 
 		require.NoError(t, dest.Exec(ctx, `DELETE FROM `+journalFQN+` WHERE batch_id = 'foreignb'`))
 		require.NoError(t, dest.Exec(ctx, "DROP TABLE IF EXISTS "+qualifyTrinoTable("iceberg", trinoCDCLeaseSchema, foreignBak)))
+
+		// A batch that crashed after journaling but before publishing: an unrelated commit that happens
+		// to be a direct child of the pre-batch snapshot must not be mistaken for the batch's publish.
+		_, marker, err := dest.ensureCheckedCDCIncarnation(ctx, target, inc)
+		require.NoError(t, err)
+		_, hasPre, preID, err := dest.readTrinoMainSnapshotRef(ctx, "iceberg", "cdc_it", "restart_t1")
+		require.NoError(t, err)
+		nowMS := time.Now().UnixMilli()
+		unpubBak := formatTrinoAtomicStagingTableName("bak", nowMS, "unpubb", 0)
+		unpubShd := formatTrinoAtomicStagingTableName("shd", nowMS, "unpubb", 0)
+		for _, name := range []string{unpubBak, unpubShd} {
+			require.NoError(t, dest.Exec(ctx, buildCreateTableFromStagingSQL(
+				qualifyTrinoTable("iceberg", trinoCDCLeaseSchema, name),
+				targetFQN,
+				strings.Join(quoteColumns(colNames), ", "),
+				dest.jsonType,
+				trinoIncarnationCommentPrefix+marker,
+				"",
+			)))
+		}
+		require.NoError(t, dest.Exec(ctx, `INSERT INTO `+qualifyTrinoTable("iceberg", trinoCDCLeaseSchema, unpubShd)+` VALUES (6, 'batch-row', '050', false, CURRENT_TIMESTAMP)`))
+		require.NoError(t, dest.insertAtomicBatchJournalRows(ctx, journalFQN, "unpubb", "crashed-owner", 0, []*trinoAtomicTargetPlan{{
+			index: 0, table: target, catalog: "iceberg", schemaName: "cdc_it", tableName: "restart_t1",
+			expectedIncarnation: inc, targetMarker: marker,
+			hasRefs: true, hasPreSnapshot: hasPre, preSnapshotID: preID,
+			backupName: unpubBak, backupMarker: marker, shadowName: unpubShd,
+		}}))
+		require.NoError(t, dest.Exec(ctx, `INSERT INTO `+targetFQN+` VALUES (7, 'external-append', '060', false, CURRENT_TIMESTAMP)`))
+		_, _, err = restarted.CDCTargetIncarnation(ctx, target)
+		require.ErrorContains(t, err, "refusing to roll back")
+		require.Equal(t, []string{"1:base", "3:after-restart", "4:crashed-again", "5:foreign-newer", "7:external-append"}, readIDs())
+
+		require.NoError(t, dest.Exec(ctx, `DELETE FROM `+journalFQN+` WHERE batch_id = 'unpubb'`))
+		for _, name := range []string{unpubBak, unpubShd} {
+			require.NoError(t, dest.Exec(ctx, "DROP TABLE IF EXISTS "+qualifyTrinoTable("iceberg", trinoCDCLeaseSchema, name)))
+		}
 	})
 }
 

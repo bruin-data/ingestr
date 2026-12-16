@@ -505,6 +505,23 @@ func markerFromTableIncarnation(catalog, schemaName, tableName, incarnation stri
 	return marker, trinoTableIncarnation(catalog, schemaName, tableName, marker) == incarnation
 }
 
+// checkGuardedCDCIncarnation is the post-write check for DML whose inline guard matched the table
+// comment marker: it requires that same table comment, because the column-comment fallback of
+// checkCDCIncarnation would accept a target whose guard silently filtered out every row.
+func (d *TrinoDestination) checkGuardedCDCIncarnation(ctx context.Context, table, expected, marker string) error {
+	if err := d.checkCDCIncarnation(ctx, table, expected); err != nil {
+		return err
+	}
+	meta, exists, err := d.trinoTargetMetadata(ctx, table)
+	if err != nil {
+		return err
+	}
+	if !exists || trinoIncarnationMarker(meta.tableComment) != marker {
+		return fmt.Errorf("trino CDC target %q physical incarnation changed", table)
+	}
+	return nil
+}
+
 func (d *TrinoDestination) checkCDCIncarnation(ctx context.Context, table, expected string) error {
 	if expected == "" {
 		return nil
@@ -806,11 +823,23 @@ func (d *TrinoDestination) TruncateCDCTableIfIncarnation(ctx context.Context, ta
 	if err != nil {
 		return err
 	}
-	incarnationPred := trinoIncarnationExistsPredicate(meta.catalog, meta.schemaName, meta.tableName, marker)
-	if err := d.truncateCDCTableIfIncarnationLocked(ctx, table, meta.fqn, incarnationPred, verifyLocks); err != nil {
+	guard := trinoIncarnationExistsPredicate(meta.catalog, meta.schemaName, meta.tableName, marker)
+	hasRefs, hasSnap, snapID, err := d.readTrinoMainSnapshotRef(ctx, meta.catalog, meta.schemaName, meta.tableName)
+	if err != nil {
 		return err
 	}
-	return d.checkCDCIncarnation(ctx, table, expectedIncarnation)
+	if refPred := trinoSnapshotRefPredicate(meta.catalog, meta.schemaName, meta.tableName, hasRefs, hasSnap, snapID); refPred != "" {
+		// Fails loudly if another writer committed after the lease checks, e.g. a successor that took
+		// over while this process was paused, instead of deleting the successor's rows.
+		guard = fmt.Sprintf("%s AND (CASE WHEN %s THEN TRUE ELSE %s END)", guard, refPred, trinoInlineGuardAbortExpr())
+	}
+	if err := d.truncateCDCTableIfIncarnationLocked(ctx, table, meta.fqn, guard, verifyLocks); err != nil {
+		if strings.Contains(err.Error(), trinoCDCIncarnationGuardSentinel) {
+			return fmt.Errorf("trino CDC target %q snapshot changed concurrently before truncate: %w", table, err)
+		}
+		return err
+	}
+	return d.checkGuardedCDCIncarnation(ctx, table, expectedIncarnation, marker)
 }
 
 func (d *TrinoDestination) truncateCDCTableIfIncarnationLocked(

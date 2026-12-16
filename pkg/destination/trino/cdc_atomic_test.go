@@ -272,6 +272,7 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 		expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+marker)
 		mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."t1" AS t`).WillReturnResult(sqlmock.NewResult(0, 1))
 		expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+marker)
+		expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+marker)
 		expectTargetLockRelease(mock, "iceberg", "analytics", "t1", "single-tok")
 
 		require.NoError(t, d.MergeCDCTablesAtomically(t.Context(), []destination.CDCAtomicTableMerge{{
@@ -457,6 +458,7 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 			mock.ExpectExec(`INSERT INTO "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).WillReturnResult(sqlmock.NewResult(0, 1))
 			mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."t1" AS t`).WillReturnResult(sqlmock.NewResult(0, 2))
 			expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+m1)
+			expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+m1)
 
 			// Step 1 fails via beforeAtomicPublishStep -> rollback t1!
 			if replacedExternally {
@@ -466,7 +468,7 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 				expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+m1)
 				mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."t1\$refs"`).
 					WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(int64(105)))
-				expectSnapshotLineage(mock, "iceberg", "analytics", "t1", 105, 101, "overwrite")
+				expectPublishLineage(mock, "iceberg", "analytics", "t1", 105, 101)
 				mock.ExpectQuery(`FROM "iceberg".information_schema.columns`).
 					WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}).
 						AddRow("id", "bigint", "YES").AddRow("_cdc_lsn", "varchar", "YES"))
@@ -554,8 +556,8 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 				AddRow("active-b1", int64(0), "own1", "analytics.t1", "iceberg", "analytics", "t1", inc1, m1, true, true, int64(101), "__ingestr_cdc_bak_b1_0", bakMarker, "__ingestr_cdc_shd_b1_0"))
 		expectTargetLockAcquire(mock, "iceberg", "analytics", firstTable, "rec-tok-1")
 		expectTargetLockAcquire(mock, "iceberg", "analytics", secondTable, "rec-tok-2")
-		mock.ExpectQuery(`SELECT COUNT\(\*\), COALESCE\(MAX\("expires_at_ms"`).
-			WillReturnRows(sqlmock.NewRows([]string{"cnt", "expired"}).AddRow(int64(2), false))
+		mock.ExpectExec(`UPDATE "[a-z]+"."_bruin_staging"."__ingestr_cdc_batch_journal" SET "expires_at_ms" = .*\s+WHERE "batch_id" = .* AND "expires_at_ms" <=`).
+			WillReturnResult(sqlmock.NewResult(0, 0))
 		expectTargetLockRelease(mock, "iceberg", "analytics", secondTable, "rec-tok-2")
 		expectTargetLockRelease(mock, "iceberg", "analytics", firstTable, "rec-tok-1")
 		mock.ExpectQuery(`SELECT table_name FROM "iceberg".information_schema.tables`).
@@ -576,8 +578,8 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 				AddRow("crashed-b2", int64(0), "own2", "analytics.t1", "iceberg", "analytics", "t1", inc1, m1, true, true, int64(101), "__ingestr_cdc_bak_b2_0", bakMarker, "__ingestr_cdc_shd_b2_0"))
 		expectTargetLockAcquire(mock, "iceberg", "analytics", firstTable, "rec-tok-3")
 		expectTargetLockAcquire(mock, "iceberg", "analytics", secondTable, "rec-tok-4")
-		mock.ExpectQuery(`SELECT COUNT\(\*\), COALESCE\(MAX\("expires_at_ms"`).
-			WillReturnRows(sqlmock.NewRows([]string{"cnt", "expired"}).AddRow(int64(2), true))
+		mock.ExpectExec(`UPDATE "[a-z]+"."_bruin_staging"."__ingestr_cdc_batch_journal" SET "expires_at_ms" = .*\s+WHERE "batch_id" = .* AND "expires_at_ms" <=`).
+			WillReturnResult(sqlmock.NewResult(0, 2))
 		mock.ExpectQuery(`FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).
 			WillReturnRows(sqlmock.NewRows(journalCols).
 				AddRow("crashed-b2", int64(1), "own2", "analytics.t2", "iceberg", "analytics", "t2", inc2, m2, true, true, int64(202), "__ingestr_cdc_bak_b2_1", bakMarker, "__ingestr_cdc_shd_b2_1").
@@ -592,7 +594,7 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 		expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+m1)
 		mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."t1\$refs"`).
 			WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(int64(109)))
-		expectSnapshotLineage(mock, "iceberg", "analytics", "t1", 109, 101, "overwrite")
+		expectPublishLineage(mock, "iceberg", "analytics", "t1", 109, 101)
 		mock.ExpectQuery(`FROM "iceberg".information_schema.columns`).
 			WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}).
 				AddRow("id", "bigint", "YES").AddRow("_cdc_lsn", "varchar", "YES"))
@@ -685,16 +687,18 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 		mock.ExpectExec(`INSERT INTO "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."t1" AS t`).WillReturnResult(sqlmock.NewResult(0, 2))
 		expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+m1)
+		expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+m1)
 
 		mock.ExpectExec(`INSERT INTO "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."t2" AS t`).WillReturnResult(sqlmock.NewResult(0, 2))
+		expectIncarnationLookup(mock, "iceberg", "analytics", "t2", true, trinoIncarnationCommentPrefix+m2)
 		expectIncarnationLookup(mock, "iceberg", "analytics", "t2", true, trinoIncarnationCommentPrefix+m2)
 
 		// Commit-point DELETE FROM journal fails -> MUST NOT return nil; enters rollback across t2 then t1!
 		mock.ExpectExec(`DELETE FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).
 			WillReturnError(errors.New("ACCESS_DENIED: cannot delete journal at commit"))
-		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).
-			WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(int64(3)))
+		expectJournalFence(mock).
+			WillReturnResult(sqlmock.NewResult(0, 3))
 
 		for _, rb := range []struct {
 			name   string
@@ -707,7 +711,7 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 			expectIncarnationLookup(mock, "iceberg", "analytics", rb.name, true, trinoIncarnationCommentPrefix+rb.marker)
 			mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."` + rb.name + `\$refs"`).
 				WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(rb.snapID))
-			expectSnapshotLineage(mock, "iceberg", "analytics", rb.name, rb.snapID, map[string]int64{"t1": 101, "t2": 202}[rb.name], "overwrite")
+			expectPublishLineage(mock, "iceberg", "analytics", rb.name, rb.snapID, map[string]int64{"t1": 101, "t2": 202}[rb.name])
 			mock.ExpectQuery(`FROM "iceberg".information_schema.columns`).
 				WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}).
 					AddRow("id", "bigint", "YES").AddRow("_cdc_lsn", "varchar", "YES"))
@@ -723,9 +727,7 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 		mock.ExpectExec(`UPDATE "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal" SET "expires_at_ms" = BIGINT '0'`).
 			WillReturnResult(sqlmock.NewResult(0, 2))
 
-		// Only shadow tables are dropped; backup tables are retained for subsequent journal recovery!
-		mock.ExpectExec(`DROP TABLE IF EXISTS "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectExec(`DROP TABLE IF EXISTS "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 0))
+		// Backup and shadow tables are retained for subsequent journal recovery.
 		expectTargetLockRelease(mock, "iceberg", "analytics", secondTable, "cp-tok-b")
 		expectTargetLockRelease(mock, "iceberg", "analytics", firstTable, "cp-tok-a")
 
@@ -828,7 +830,7 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 			expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+m1)
 			mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."t1\$refs"`).
 				WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(int64(109)))
-			expectSnapshotLineage(mock, "iceberg", "analytics", "t1", 109, 101, "overwrite")
+			expectPublishLineage(mock, "iceberg", "analytics", "t1", 109, 101)
 			mock.ExpectQuery(`FROM "iceberg".information_schema.columns`).
 				WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}).
 					AddRow("id", "bigint", "YES").AddRow("_cdc_lsn", "varchar", "YES"))
@@ -852,8 +854,6 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 					WillReturnResult(sqlmock.NewResult(0, 1))
 				mock.ExpectExec(`UPDATE "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal" SET "expires_at_ms" = BIGINT '0'`).
 					WillReturnResult(sqlmock.NewResult(0, 1))
-				mock.ExpectExec(`DROP TABLE IF EXISTS "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 0))
-				mock.ExpectExec(`DROP TABLE IF EXISTS "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 0))
 			}
 			expectTargetLockRelease(mock, "iceberg", "analytics", secondTable, "ext-tok-b")
 			expectTargetLockRelease(mock, "iceberg", "analytics", firstTable, "ext-tok-a")
@@ -924,8 +924,8 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows(journalCols).
 				AddRow("othercat-b1", int64(0), "own-cat", "lakehouse.analytics.t1", "lakehouse", "analytics", "t1", inc1, m1, true, true, int64(301), "__ingestr_cdc_bak_other_0", bakMarker, "__ingestr_cdc_shd_other_0"))
 		expectTargetLockAcquire(mock, "lakehouse", "analytics", "t1", "cat-tok-1")
-		mock.ExpectQuery(`SELECT COUNT\(\*\), COALESCE\(MAX\("expires_at_ms"`).
-			WillReturnRows(sqlmock.NewRows([]string{"cnt", "expired"}).AddRow(int64(1), true))
+		mock.ExpectExec(`UPDATE "[a-z]+"."_bruin_staging"."__ingestr_cdc_batch_journal" SET "expires_at_ms" = .*\s+WHERE "batch_id" = .* AND "expires_at_ms" <=`).
+			WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(`FROM "lakehouse"."_bruin_staging"."__ingestr_cdc_batch_journal"`).
 			WillReturnRows(sqlmock.NewRows(journalCols).
 				AddRow("othercat-b1", int64(0), "own-cat", "lakehouse.analytics.t1", "lakehouse", "analytics", "t1", inc1, m1, true, true, int64(301), "__ingestr_cdc_bak_other_0", bakMarker, "__ingestr_cdc_shd_other_0"))
@@ -933,7 +933,7 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 		expectIncarnationLookup(mock, "lakehouse", "analytics", "t1", true, trinoIncarnationCommentPrefix+m1)
 		mock.ExpectQuery(`SELECT snapshot_id FROM "lakehouse"."analytics"."t1\$refs"`).
 			WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(int64(309)))
-		expectSnapshotLineage(mock, "lakehouse", "analytics", "t1", 309, 301, "overwrite")
+		expectPublishLineage(mock, "lakehouse", "analytics", "t1", 309, 301)
 		mock.ExpectQuery(`FROM "lakehouse".information_schema.columns`).
 			WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}).
 				AddRow("id", "bigint", "YES"))

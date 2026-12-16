@@ -46,7 +46,7 @@ func (d *TrinoDestination) mergeCDC(ctx context.Context, opts destination.MergeO
 	if err := d.mergeCDCLocked(ctx, opts, incarnationPred, verifyLocks); err != nil {
 		return err
 	}
-	return d.checkCDCIncarnation(ctx, opts.TargetTable, opts.CDCExpectedIncarnation)
+	return d.checkGuardedCDCIncarnation(ctx, opts.TargetTable, opts.CDCExpectedIncarnation, marker)
 }
 
 func (d *TrinoDestination) mergeCDCLocked(

@@ -872,12 +872,43 @@ func TestConditionalSwapAndTruncate(t *testing.T) {
 
 		expectTargetLockAcquire(mock, "iceberg", "analytics", "orders", "trunctok1")
 		expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
-		mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM "iceberg"."analytics"."orders" WHERE ` + guard)).
+		mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."orders\$refs"`).
+			WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(int64(77)))
+		mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM "iceberg"."analytics"."orders" WHERE ` + guard + ` AND (CASE WHEN EXISTS (SELECT 1 FROM "iceberg"."analytics"."orders$refs" WHERE name = 'main' AND snapshot_id = 77) THEN TRUE ELSE CAST(concat('INGESTR_CDC_INCARNATION_CHANGED:'`)).
 			WillReturnResult(sqlmock.NewResult(0, 5))
+		expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
 		expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
 		expectTargetLockRelease(mock, "iceberg", "analytics", "orders", "trunctok1")
 
 		require.NoError(t, d.TruncateCDCTableIfIncarnation(t.Context(), "analytics.orders", inc))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("TruncateCDCTableIfIncarnation aborts instead of deleting a successor's newer snapshot", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{
+			db:            db,
+			catalog:       "iceberg",
+			schema:        "analytics",
+			newLeaseToken: deterministicTokenGen("trunctok2"),
+		}
+
+		marker := "45454545454545454545454545454545"
+		inc := trinoTableIncarnation("iceberg", "analytics", "orders", marker)
+
+		expectTargetLockAcquire(mock, "iceberg", "analytics", "orders", "trunctok2")
+		expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
+		mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."orders\$refs"`).
+			WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(int64(77)))
+		mock.ExpectExec(`DELETE FROM "iceberg"."analytics"."orders" WHERE`).
+			WillReturnError(errors.New("INVALID_CAST_ARGUMENT: Cannot cast 'INGESTR_CDC_INCARNATION_CHANGED:1' to BOOLEAN"))
+		expectTargetLockRelease(mock, "iceberg", "analytics", "orders", "trunctok2")
+
+		err = d.TruncateCDCTableIfIncarnation(t.Context(), "analytics.orders", inc)
+		require.ErrorContains(t, err, "snapshot changed concurrently before truncate")
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
