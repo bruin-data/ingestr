@@ -1070,7 +1070,7 @@ func (d *FabricDestination) takePreparedSwap(stagingTable string) (string, bool)
 }
 
 func (d *FabricDestination) cloneStagingIntoTargetSchema(ctx context.Context, targetID fabricTargetIdentity, stagingTable string) (string, error) {
-	if err := d.ensureSchemaExists(ctx, targetID.schema); err != nil {
+	if err := d.ensureTargetSchemaExists(ctx, targetID); err != nil {
 		return "", fmt.Errorf("failed to ensure target schema exists: %w", err)
 	}
 	cloneCandidate := fmt.Sprintf("%s_swap_%d", targetID.table, time.Now().UnixNano())
@@ -1104,7 +1104,7 @@ func (d *FabricDestination) swapTable(ctx context.Context, opts destination.Swap
 	swapSource := opts.StagingTable
 	dropSourceAfterCommit := false
 	if prepared, ok := d.takePreparedSwap(opts.StagingTable); ok {
-		if err := d.ensureSchemaExists(ctx, targetID.schema); err != nil {
+		if err := d.ensureTargetSchemaExists(ctx, targetID); err != nil {
 			return fmt.Errorf("failed to ensure target schema exists: %w", err)
 		}
 		swapSource = prepared
@@ -1121,7 +1121,7 @@ func (d *FabricDestination) swapTable(ctx context.Context, opts destination.Swap
 			}
 			swapSource = cloned
 			dropSourceAfterCommit = true
-		} else if err := d.ensureSchemaExists(ctx, targetID.schema); err != nil {
+		} else if err := d.ensureTargetSchemaExists(ctx, targetID); err != nil {
 			return fmt.Errorf("failed to ensure target schema exists: %w", err)
 		}
 	}

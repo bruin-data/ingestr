@@ -197,8 +197,11 @@ func (d *FabricDestination) PrepareTable(ctx context.Context, opts destination.P
 }
 
 func (d *FabricDestination) prepareTable(ctx context.Context, opts destination.PrepareOptions, strictCreate bool) error {
-	schemaName, _ := parseTableName(opts.Table)
-	if err := d.ensureSchemaExists(ctx, schemaName); err != nil {
+	targetID, err := d.resolveTargetIdentity(opts.Table)
+	if err != nil {
+		return err
+	}
+	if err := d.ensureTargetSchemaExists(ctx, targetID); err != nil {
 		return fmt.Errorf("failed to ensure schema exists: %w", err)
 	}
 
@@ -238,25 +241,42 @@ func (d *FabricDestination) prepareTable(ctx context.Context, opts destination.P
 }
 
 func (d *FabricDestination) ensureSchemaExists(ctx context.Context, schemaName string) error {
+	return d.ensureSchemaExistsIn(ctx, "", schemaName)
+}
+
+func (d *FabricDestination) ensureTargetSchemaExists(ctx context.Context, target fabricTargetIdentity) error {
+	return d.ensureSchemaExistsIn(ctx, target.catalogPrefix(d.database), target.schema)
+}
+
+func (d *FabricDestination) ensureSchemaExistsIn(ctx context.Context, databasePrefix, schemaName string) error {
 	if schemaName == "" || schemaName == "dbo" {
 		return nil
 	}
 
-	createSchemaSQL := buildEnsureSchemaSQL(schemaName)
+	createSchemaSQL := buildEnsureSchemaSQLIn(databasePrefix, schemaName)
 	if _, err := d.db.ExecContext(ctx, createSchemaSQL); err != nil {
 		config.LogFailedQuery(createSchemaSQL, err)
 		return fmt.Errorf("failed to create schema %s: %w", schemaName, err)
 	}
-	config.Debug("[Fabric] Ensured schema exists: %s", schemaName)
+	config.Debug("[Fabric] Ensured schema exists: %s%s", databasePrefix, schemaName)
 	return nil
 }
 
 func buildEnsureSchemaSQL(schemaName string) string {
-	createSchema := "CREATE SCHEMA [" + strings.ReplaceAll(schemaName, "]", "]]") + "]"
+	return buildEnsureSchemaSQLIn("", schemaName)
+}
+
+// buildEnsureSchemaSQLIn creates the schema in the warehouse named by
+// databasePrefix; EXEC('...') would run in the connected warehouse.
+func buildEnsureSchemaSQLIn(databasePrefix, schemaName string) string {
+	createSchema := strings.ReplaceAll("CREATE SCHEMA ["+strings.ReplaceAll(schemaName, "]", "]]")+"]", "'", "''")
+	quotedName := strings.ReplaceAll(schemaName, "'", "''")
+	if databasePrefix == "" {
+		return fmt.Sprintf("IF NOT EXISTS (SELECT * FROM sys.schemas WHERE name = '%s') EXEC('%s')", quotedName, createSchema)
+	}
 	return fmt.Sprintf(
-		"IF NOT EXISTS (SELECT * FROM sys.schemas WHERE name = '%s') EXEC('%s')",
-		strings.ReplaceAll(schemaName, "'", "''"),
-		strings.ReplaceAll(createSchema, "'", "''"),
+		"IF NOT EXISTS (SELECT * FROM %[1]ssys.schemas WHERE name = N'%[2]s') EXEC %[1]ssys.sp_executesql N'%[3]s'",
+		databasePrefix, quotedName, createSchema,
 	)
 }
 
