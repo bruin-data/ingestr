@@ -858,6 +858,9 @@ func (d *FabricDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Context, c
 		if newlyClaimed {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
+			if !d.canReleaseFailedCDCClaim(ctx, cleanupCtx, opts.Table) {
+				return "", err
+			}
 			ownerID, _ := claim.OwnerID()
 			marker := d.claimMarker(claimTable, target)
 			_, dropErr := d.db.ExecContext(cleanupCtx, "DROP VIEW IF EXISTS "+marker)
@@ -875,6 +878,19 @@ func (d *FabricDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Context, c
 		return "", fmt.Errorf("claimed Fabric CDC target %q disappeared after creation", opts.Table)
 	}
 	return incarnation, nil
+}
+
+// canReleaseFailedCDCClaim keeps the claim when the target exists or the run
+// lease is gone: a successor of this connector may already own the target.
+func (d *FabricDestination) canReleaseFailedCDCClaim(ctx, cleanupCtx context.Context, table string) bool {
+	if source.ConnectorLeaseLoss(ctx) != nil {
+		return false
+	}
+	if d.checkCDCLeasesTx(cleanupCtx, d.db) != nil {
+		return false
+	}
+	_, exists, err := d.CDCTargetIncarnation(cleanupCtx, table)
+	return err == nil && !exists
 }
 
 func (d *FabricDestination) TruncateCDCTable(ctx context.Context, table string) error {
