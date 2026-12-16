@@ -66,7 +66,7 @@ func (d *RedshiftDestination) MergeCDCTablesAtomically(ctx context.Context, merg
 			if err != nil {
 				return err
 			}
-			canon := s + "." + t
+			canon := quoteTable(s, t)
 			if existing, ok := byCanonical[canon]; ok {
 				if existing.expectedInc != "" && m.Options.CDCExpectedIncarnation != "" && existing.expectedInc != m.Options.CDCExpectedIncarnation {
 					return fmt.Errorf("conflicting expected incarnations for Redshift CDC target %q", m.Options.TargetTable)

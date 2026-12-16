@@ -3008,3 +3008,14 @@ func TestRedshiftPoolPinsSessionTimeZoneToUTC(t *testing.T) {
 	require.NotNil(t, cfg.AfterConnect)
 	require.Equal(t, "SET timezone TO 'UTC'", redshiftSessionSetupSQL)
 }
+
+func TestRedshiftCanonicalCDCTargetDistinguishesDottedComponents(t *testing.T) {
+	ctx := t.Context()
+	d, _ := newConnectedFakeRedshift()
+	a, err := d.CanonicalCDCTarget(ctx, `"a.b"."c"`)
+	require.NoError(t, err)
+	b, err := d.CanonicalCDCTarget(ctx, `"a"."b.c"`)
+	require.NoError(t, err)
+	require.NotEqual(t, a, b)
+	require.Equal(t, `"a.b"."c"`, a)
+}

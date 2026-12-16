@@ -425,7 +425,7 @@ func (d *RedshiftDestination) CanonicalCDCTarget(ctx context.Context, table stri
 	if err != nil {
 		return "", err
 	}
-	return schemaName + "." + tableName, nil
+	return quoteTable(schemaName, tableName), nil
 }
 
 func (d *RedshiftDestination) resolveDBOID(ctx context.Context, queryer redshiftQueryer) (int64, error) {
@@ -581,8 +581,8 @@ func (d *RedshiftDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Context,
 	if err != nil {
 		return "", err
 	}
-	if targetSchema+"."+targetTable != canonicalClaimTarget {
-		return "", fmt.Errorf("CDC claim target %q does not match prepare target %q", canonicalClaimTarget, targetSchema+"."+targetTable)
+	if quoteTable(targetSchema, targetTable) != canonicalClaimTarget {
+		return "", fmt.Errorf("CDC claim target %q does not match prepare target %q", canonicalClaimTarget, quoteTable(targetSchema, targetTable))
 	}
 	if opts.Schema == nil || len(opts.Schema.Columns) == 0 {
 		return "", fmt.Errorf("cannot prepare empty CDC target %s without schema columns", opts.Table)
