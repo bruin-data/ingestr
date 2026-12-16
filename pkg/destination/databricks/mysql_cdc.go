@@ -331,6 +331,21 @@ func (d *DatabricksDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Contex
 	if !exists {
 		return "", fmt.Errorf("claimed Databricks CDC target %q disappeared after creation", opts.Table)
 	}
+	// CREATE does not report the identity it produced, so the table bound
+	// above could be an outside replacement. Only an empty table is accepted,
+	// and its identity is re-checked so the emptiness probe saw that table.
+	probeSQL := fmt.Sprintf("SELECT 1 FROM %s LIMIT 1", d.quoteTableRef(opts.Table))
+	probe, err := d.queryStatement(ctx, probeSQL)
+	if err != nil {
+		config.LogFailedQuery(probeSQL, err)
+		return "", fmt.Errorf("verify newly created Databricks CDC target %q: %w", opts.Table, err)
+	}
+	if len(probe.rows) > 0 {
+		return "", fmt.Errorf("newly created Databricks CDC target %q already contains rows; it was replaced after creation", opts.Table)
+	}
+	if err := d.checkCDCIncarnation(ctx, opts.Table, incarnation); err != nil {
+		return "", err
+	}
 	return incarnation, nil
 }
 

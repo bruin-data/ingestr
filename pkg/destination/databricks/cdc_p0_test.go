@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bruin-data/ingestr/pkg/destination"
+	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	dbsql "github.com/databricks/databricks-sdk-go/service/sql"
 	"github.com/stretchr/testify/assert"
@@ -418,4 +419,40 @@ func TestFormatValueKeepsWallClockTimestampBounds(t *testing.T) {
 	start := time.Date(2026, 1, 10, 10, 0, 0, 0, loc)
 	assert.Equal(t, "TIMESTAMP '2026-01-10 10:00:00.000000'", dest.formatValue(start))
 	assert.Equal(t, "TIMESTAMP '2026-01-10 10:00:00.000000'", dest.formatValue(&start))
+}
+
+func TestClaimAndPrepareEmptyCDCTargetRejectsReplacementAfterCreate(t *testing.T) {
+	ctx := context.Background()
+	lateRef := "`main`.`analytics`.`late_orders`"
+	claim := destination.CDCTargetClaim{DestinationTable: "analytics.late_orders", ConnectorID: "conn-late", SourceTable: "public.orders"}
+	prep := destination.PrepareOptions{
+		Table:  "analytics.late_orders",
+		Schema: &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}},
+	}
+
+	uc := newMockUCState(nil)
+	created := false
+	replaced := false
+	uc.onStmt = func(stmt string, state *mockUCState) error {
+		if strings.HasPrefix(stmt, "CREATE TABLE "+lateRef) {
+			created = true
+			return nil
+		}
+		if created && !replaced && stmt == "DESCRIBE DETAIL "+lateRef {
+			replaced = true
+			state.tables[lateRef] = mockUCTable{id: "uuid-outside", rows: 5}
+		}
+		return nil
+	}
+	dest, _ := newTestDatabricksDestination(t, uc.handle)
+	_, err := dest.ClaimAndPrepareEmptyCDCTarget(ctx, "ingestr_staging.cdc_targets", claim, prep)
+	require.ErrorContains(t, err, "already contains rows")
+	tbl, _ := uc.getTable(lateRef)
+	assert.Equal(t, 5, tbl.rows)
+
+	clean := newMockUCState(nil)
+	dest2, _ := newTestDatabricksDestination(t, clean.handle)
+	inc, err := dest2.ClaimAndPrepareEmptyCDCTarget(ctx, "ingestr_staging.cdc_targets", claim, prep)
+	require.NoError(t, err)
+	assert.NotEmpty(t, inc)
 }
