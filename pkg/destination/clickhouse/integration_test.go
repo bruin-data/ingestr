@@ -2559,3 +2559,86 @@ func TestClickHouseDestination_HardDeleteFullRefreshPurgesCatchUpDeletes(t *test
 		require.Equal(t, []int64{8}, liveIDs(target))
 	})
 }
+
+func TestClickHouseDestination_ReplaceStagingKeysCollapseVersions(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	ctx := context.Background()
+	container, uri, err := startClickHouseContainer(ctx)
+	if err != nil {
+		t.Skipf("failed to start ClickHouse container: %v", err)
+	}
+	t.Cleanup(func() { _ = container.Terminate(ctx) })
+
+	dest := chdest.NewClickHouseDestination()
+	require.NoError(t, dest.Connect(ctx, uri))
+	t.Cleanup(func() { _ = dest.Close(ctx) })
+	opts, err := clickhouse.ParseDSN(uri)
+	require.NoError(t, err)
+	conn := clickhouse.OpenDB(opts)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	ts := &schema.TableSchema{Columns: []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64},
+		{Name: "name", DataType: schema.TypeString, Nullable: true},
+		{Name: destpkg.CDCLSNColumn, DataType: schema.TypeString},
+		{Name: destpkg.CDCDeletedColumn, DataType: schema.TypeBoolean},
+	}, PrimaryKeys: []string{"id"}}
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: destpkg.CDCLSNColumn, Type: arrow.BinaryTypes.String},
+		{Name: destpkg.CDCDeletedColumn, Type: arrow.FixedWidthTypes.Boolean},
+	}, nil)
+
+	publish := func(t *testing.T, label string, stagingKeys []string) (string, string, uint64) {
+		suffix := time.Now().UnixNano()
+		target := fmt.Sprintf("%s.versions_%s_%d", clickhouseDB, label, suffix)
+		staging := fmt.Sprintf("_bruin_staging.versions_%s_stage_%d", label, suffix)
+		t.Cleanup(func() { cleanupClickHouseTable(ctx, uri, target) })
+		require.NoError(t, dest.PrepareTable(ctx, destpkg.PrepareOptions{
+			Table: staging, TargetTable: target, Schema: ts, DropFirst: true, PrimaryKeys: stagingKeys,
+		}))
+		b := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+		defer b.Release()
+		for _, row := range []struct {
+			name, lsn string
+		}{{"snapshot", "0/10"}, {"updated", "0/20"}} {
+			b.Field(0).(*array.Int64Builder).Append(7)
+			b.Field(1).(*array.StringBuilder).Append(row.name)
+			b.Field(2).(*array.StringBuilder).Append(row.lsn)
+			b.Field(3).(*array.BooleanBuilder).Append(false)
+		}
+		records := make(chan source.RecordBatchResult, 1)
+		records <- source.RecordBatchResult{Batch: b.NewRecordBatch()}
+		close(records)
+		require.NoError(t, dest.WriteParallel(ctx, records, destpkg.WriteOptions{Table: staging, Schema: ts, StagingTable: true}))
+		require.NoError(t, dest.SwapTable(ctx, destpkg.SwapOptions{StagingTable: staging, TargetTable: target, PrimaryKeys: ts.PrimaryKeys}))
+
+		db, name, _ := strings.Cut(target, ".")
+		var engine, sortingKey string
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT engine, sorting_key FROM system.tables WHERE database = ? AND name = ?", db, name).Scan(&engine, &sortingKey))
+		final := ""
+		if strings.Contains(engine, "Replacing") {
+			final = " FINAL"
+		}
+		var rows uint64
+		require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("SELECT count() FROM %s%s WHERE id = 7", target, final)).Scan(&rows))
+		return engine, sortingKey, rows
+	}
+
+	t.Run("unkeyed staging publishes both versions", func(t *testing.T) {
+		engine, sortingKey, rows := publish(t, "unkeyed", nil)
+		require.Equal(t, "MergeTree", engine)
+		require.Empty(t, sortingKey)
+		require.Equal(t, uint64(2), rows)
+	})
+
+	t.Run("keyed staging collapses versions by the primary key", func(t *testing.T) {
+		engine, sortingKey, rows := publish(t, "keyed", []string{"id"})
+		require.Equal(t, "ReplacingMergeTree", engine)
+		require.Equal(t, "id", sortingKey)
+		require.Equal(t, uint64(1), rows)
+	})
+}

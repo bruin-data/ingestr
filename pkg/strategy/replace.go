@@ -689,6 +689,11 @@ func (s *ReplaceStrategy) ExecuteMultiTable(ctx context.Context, job *MultiTable
 			if dedup {
 				prepareOpts.PrimaryKeys = ti.PrimaryKeys
 			}
+			// As in single-table replace, ClickHouse staging without staged dedup
+			// carries the keys so its engine collapses versions by them.
+			if useStaging && job.Destination.GetScheme() == "clickhouse" && !replaceShouldDedup(job.Destination, ti.PrimaryKeys, hardDelete) {
+				prepareOpts.PrimaryKeys = ti.PrimaryKeys
+			}
 			if useStaging {
 				prepareOpts.ExpiresAfter = destination.ManagedStagingTTL
 			}
