@@ -324,7 +324,7 @@ func (d *TrinoDestination) SwapTable(ctx context.Context, opts destination.SwapO
 	replaceSQL := buildReplaceTableFromStagingSQL(targetFQN, stagingFQN, selectList, d.jsonType)
 	if _, err := d.db.ExecContext(ctx, replaceSQL); err != nil {
 		if isTrinoReplaceTableUnsupported(err) {
-			if fallbackErr := d.swapTableWithoutReplaceSupport(ctx, targetCatalog, targetSchema, targetName, targetFQN, stagingFQN, selectList); fallbackErr != nil {
+			if fallbackErr := d.swapTableWithoutReplaceSupport(ctx, targetCatalog, targetSchema, targetName, stagingCatalog, stagingSchema, stagingName, opts.Schema); fallbackErr != nil {
 				return fallbackErr
 			}
 			config.Debug("[TRINO] Table swap completed via fallback in %v", time.Since(startSwap))
@@ -990,8 +990,11 @@ func isTrinoReplaceTableUnsupported(err error) bool {
 
 func (d *TrinoDestination) swapTableWithoutReplaceSupport(
 	ctx context.Context,
-	targetCatalog, targetSchema, targetName, targetFQN, stagingFQN, selectList string,
+	targetCatalog, targetSchema, targetName, stagingCatalog, stagingSchema, stagingName string,
+	tableSchema *schema.TableSchema,
 ) error {
+	targetFQN := qualifyTrinoTable(targetCatalog, targetSchema, targetName)
+	stagingFQN := qualifyTrinoTable(stagingCatalog, stagingSchema, stagingName)
 	existsSQL := fmt.Sprintf(
 		`SELECT 1 FROM %s.information_schema.tables
 		WHERE lower(table_schema) = lower(%s) AND lower(table_name) = lower(%s) AND table_type = 'BASE TABLE'`,
@@ -1014,6 +1017,12 @@ func (d *TrinoDestination) swapTableWithoutReplaceSupport(
 		return fmt.Errorf("failed to inspect target table %s before swap: %w", targetFQN, err)
 	}
 
+	insertCols, err := d.replacementInsertColumns(ctx, targetCatalog, targetSchema, targetName, stagingCatalog, stagingSchema, stagingName, tableSchema)
+	if err != nil {
+		return err
+	}
+	colList := strings.Join(quoteColumns(insertCols), ", ")
+
 	tx, err := d.BeginTransaction(ctx)
 	if err != nil {
 		return fmt.Errorf("atomic table replacement is not supported by Trino catalog %q: %w", targetCatalog, err)
@@ -1031,7 +1040,7 @@ func (d *TrinoDestination) swapTableWithoutReplaceSupport(
 	if err := tx.Exec(ctx, "DELETE FROM "+targetFQN); err != nil {
 		return fmt.Errorf("atomic table replacement is not supported by Trino catalog %q: %w", targetCatalog, err)
 	}
-	insertSQL := fmt.Sprintf("INSERT INTO %s SELECT %s FROM %s", targetFQN, selectList, stagingFQN)
+	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) SELECT %s FROM %s", targetFQN, colList, colList, stagingFQN)
 	if err := tx.Exec(ctx, insertSQL); err != nil {
 		return fmt.Errorf("failed to populate target table %s during transactional swap: %w", targetFQN, err)
 	}
@@ -1041,6 +1050,63 @@ func (d *TrinoDestination) swapTableWithoutReplaceSupport(
 	committed = true
 	_, _ = d.db.ExecContext(context.WithoutCancel(ctx), "DROP TABLE IF EXISTS "+stagingFQN)
 	return nil
+}
+
+// replacementInsertColumns returns the replacement's columns, matched to the existing target by name,
+// for catalogs that cannot replace a table. Such a replace keeps the target's schema, so it only
+// proceeds when the target already has exactly the replacement's columns and types.
+func (d *TrinoDestination) replacementInsertColumns(
+	ctx context.Context,
+	targetCatalog, targetSchema, targetName, stagingCatalog, stagingSchema, stagingName string,
+	tableSchema *schema.TableSchema,
+) ([]string, error) {
+	targetSpecs, err := d.readTrinoSwapColumnSpecs(ctx, targetCatalog, targetSchema, targetName)
+	if err != nil {
+		return nil, err
+	}
+	stagingSpecs, err := d.readTrinoSwapColumnSpecs(ctx, stagingCatalog, stagingSchema, stagingName)
+	if err != nil {
+		return nil, err
+	}
+	stagingByLower := make(map[string]trinoSwapColumnSpec, len(stagingSpecs))
+	for _, spec := range stagingSpecs {
+		stagingByLower[strings.ToLower(spec.name)] = spec
+	}
+	var wanted []string
+	if tableSchema != nil {
+		wanted = destination.DestinationColumns(tableSchema.ColumnNames())
+	}
+	if len(wanted) == 0 {
+		for _, spec := range stagingSpecs {
+			wanted = append(wanted, spec.name)
+		}
+	}
+	targetByLower := make(map[string]trinoSwapColumnSpec, len(targetSpecs))
+	for _, spec := range targetSpecs {
+		targetByLower[strings.ToLower(spec.name)] = spec
+	}
+	mismatch := func(detail string) error {
+		return fmt.Errorf(
+			"cannot replace Trino table %s: catalog %q does not support replacing tables and the existing table's columns differ from the replacement's (%s); drop the table or align its columns first",
+			qualifyTrinoTable(targetCatalog, targetSchema, targetName), targetCatalog, detail,
+		)
+	}
+	if len(wanted) != len(targetSpecs) {
+		return nil, mismatch(fmt.Sprintf("%d target columns, %d replacement columns", len(targetSpecs), len(wanted)))
+	}
+	cols := make([]string, 0, len(wanted))
+	for _, name := range wanted {
+		lower := strings.ToLower(name)
+		tSpec, ok := targetByLower[lower]
+		if !ok {
+			return nil, mismatch(fmt.Sprintf("column %q is missing from the target", name))
+		}
+		if sSpec, ok := stagingByLower[lower]; ok && !strings.EqualFold(sSpec.dataType, tSpec.dataType) {
+			return nil, mismatch(fmt.Sprintf("column %q is %s in the target and %s in the replacement", name, tSpec.dataType, sSpec.dataType))
+		}
+		cols = append(cols, tSpec.name)
+	}
+	return cols, nil
 }
 
 func (d *TrinoDestination) MergeTable(ctx context.Context, opts destination.MergeOptions) error {

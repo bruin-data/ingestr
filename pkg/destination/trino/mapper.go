@@ -75,6 +75,7 @@ func mapTrinoTypeToColumn(dataType string) schema.Column {
 			ArrayType: elem.DataType,
 			Precision: elem.Precision,
 			Scale:     elem.Scale,
+			MaxLength: elem.MaxLength,
 		}
 	}
 
@@ -125,7 +126,13 @@ func mapTrinoTypeToColumn(dataType string) schema.Column {
 		}
 		return col
 	case "char":
-		return schema.Column{DataType: schema.TypeString}
+		col := schema.Column{DataType: schema.TypeString, MaxLength: 1}
+		if len(params) == 1 {
+			if n, err := strconv.Atoi(params[0]); err == nil && n > 0 {
+				col.MaxLength = n
+			}
+		}
+		return col
 	case "varbinary":
 		return schema.Column{DataType: schema.TypeBinary}
 	case "date":
