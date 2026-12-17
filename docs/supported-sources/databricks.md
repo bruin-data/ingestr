@@ -52,3 +52,13 @@ Large results are downloaded in parts, several at a time. `--extract-parallelism
 When using Databricks as a destination, ingestr supports `replace`, `append`, `merge`, and `delete+insert`.
 
 `delete+insert` is executed as a Databricks `BEGIN ATOMIC ... END` compound statement so the delete and insert run together. `scd2` is not supported for Databricks destinations. ingestr does not expose a separate destination transaction API for Databricks; transaction requests fail instead of returning a no-op transaction wrapper.
+
+When the source gains new columns, `append`, `merge` and `delete+insert` runs add them to the existing table. Column type changes are not applied in place. The run fails instead, so rebuild the table with `replace` or `--full-refresh`.
+
+Staging tables left behind by failed runs are cleaned up automatically only in the default `ingestr_staging` schema. If you point `--staging-dataset` at another schema, drop leftover staging tables there yourself.
+
+## CDC destination notes
+
+- **Lost leases.** Each CDC connector holds a run lease. If another run takes it over, for example an overlapping run, or a run that stalled long enough for its lease to expire, the displaced run fails with `connector lease lost`. Its write in progress is rolled back, and it doesn't undo the other run's work. Keep one run of a connector in flight at a time, then rerun.
+- **Swap orphans.** Unity Catalog has no conditional DDL. When a table swap finds a table it can't prove is its own, ingestr renames that table to `__ingestr_swap_orphan_<table>_<suffix>` instead of dropping it. The renamed table stays in its own schema, which is the target's schema or the staging schema. This can happen, for example, when another process replaced the target mid-swap. ingestr never drops these tables. Check what each one holds, keep anything you need, then drop it.
+- **Nullable keys.** CDC merges match key columns NULL-safely (`<=>`), so a row with a NULL key column is updated in place instead of being inserted again.
