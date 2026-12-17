@@ -1604,28 +1604,22 @@ func (d *TrinoDestination) restoreAtomicTargetEntry(
 	backupPred := trinoIncarnationExistsPredicate(batchCatalog, trinoCDCLeaseSchema, entry.backupName, entry.backupMarker)
 
 	for attempt := 0; attempt < trinoAtomicJournalConflictRetries; attempt++ {
+		// Identity comes from the table comment alone: column-level access control can hide _cdc_lsn
+		// from this session, and that must not read as a replaced target.
+		meta, exists, metaErr := d.trinoTargetMetadata(ctx, targetFQN)
+		if metaErr != nil {
+			return metaErr
+		}
+		if !exists {
+			return d.confirmTrinoTableAbsent(ctx, targetFQN)
+		}
+		tableMarker := trinoIncarnationMarker(meta.tableComment)
 		if entry.expectedIncarnation != "" {
-			actualInc, exists, incErr := d.CDCTargetIncarnation(ctx, targetFQN)
-			if incErr != nil {
-				return incErr
-			}
-			if !exists {
-				return d.confirmTrinoTableAbsent(ctx, targetFQN)
-			}
-			if actualInc != entry.expectedIncarnation {
+			if tableMarker == "" || trinoTableIncarnation(meta.catalog, meta.schemaName, meta.tableName, tableMarker) != entry.expectedIncarnation {
 				return nil
 			}
-		} else {
-			meta, exists, metaErr := d.trinoTargetMetadata(ctx, targetFQN)
-			if metaErr != nil {
-				return metaErr
-			}
-			if !exists {
-				return d.confirmTrinoTableAbsent(ctx, targetFQN)
-			}
-			if entry.targetMarker != "" && trinoIncarnationMarker(meta.tableComment) != entry.targetMarker {
-				return nil
-			}
+		} else if entry.targetMarker != "" && tableMarker != entry.targetMarker {
+			return nil
 		}
 
 		var curHasSnap bool

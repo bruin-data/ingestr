@@ -565,3 +565,31 @@ func TestRestoreAtomicTargetEntry_HiddenTargetIsNotTreatedAsDropped(t *testing.T
 		})
 	}
 }
+
+func TestRestoreAtomicTargetEntry_HiddenLSNColumnStillRestores(t *testing.T) {
+	t.Parallel()
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+
+	marker := "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1"
+	entry := trinoAtomicJournalEntry{
+		batchID: "hiddencol", stepOrd: 0, ownerToken: "own",
+		targetTable: "analytics.t1", targetCatalog: "iceberg", targetSchema: "analytics", targetName: "t1",
+		expectedIncarnation: trinoTableIncarnation("iceberg", "analytics", "t1", marker), targetMarker: marker,
+		hasRefs: true, hasPreSnapshot: true, preSnapshotID: 101,
+		backupName: "__ingestr_cdc_bak_1_hiddencol_0", backupMarker: marker, shadowName: "__ingestr_cdc_shd_1_hiddencol_0",
+	}
+
+	expectIncarnationLookup(mock, "iceberg", "analytics", "t1", false, trinoIncarnationCommentPrefix+marker)
+	mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."t1\$refs"`).
+		WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(int64(109)))
+	expectPublishLineage(mock, "iceberg", "analytics", "t1", 109, 101)
+	expectTrinoSwapColumns(mock, "iceberg")
+	expectTrinoSwapColumns(mock, "iceberg")
+	mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."t1" AS t`).WillReturnResult(sqlmock.NewResult(0, 2))
+
+	require.NoError(t, d.restoreAtomicTargetEntry(t.Context(), "iceberg", entry, false))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
