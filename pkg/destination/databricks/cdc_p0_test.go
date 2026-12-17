@@ -526,4 +526,6 @@ func TestSwapTableCopiesCrossCatalogStagingForOrdinaryReplace(t *testing.T) {
 	require.True(t, ok)
 	assert.NotEqual(t, "uuid-orig", tbl.id, "the target must be replaced by the copied staging table")
 	assert.Contains(t, strings.Join(*stmts, "\n"), "CREATE TABLE `main`.`analytics`.`orders_swap_")
+	_, ok = uc.getTable(otherStagingRef)
+	assert.False(t, ok, "the original staging table is dropped once its copy is published")
 }
