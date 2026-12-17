@@ -3069,3 +3069,47 @@ func TestRedshiftCDCMergeInternalAliasesAvoidSourceColumns(t *testing.T) {
 	}
 	require.Equal(t, "__ingestr", internalAliasPrefix([]string{"id", "name"}))
 }
+
+func TestRedshiftFencedCDCAppendWithTruncateBoundaries(t *testing.T) {
+	ctx := t.Context()
+	newInput := func() chan source.RecordBatchResult {
+		ch := make(chan source.RecordBatchResult, 3)
+		ch <- source.RecordBatchResult{Batch: makeTestIDBatch(1)}
+		ch <- source.RecordBatchResult{Truncate: true}
+		ch <- source.RecordBatchResult{Batch: makeTestIDBatch(2)}
+		close(ch)
+		return ch
+	}
+
+	t.Run("bound_incarnation_truncates_conditionally_and_fences_writes", func(t *testing.T) {
+		d, db := newConnectedFakeRedshift()
+		oid := db.addTable("public", "events", []schema.Column{{Name: "id", DataType: schema.TypeInt64}}, nil)
+		require.True(t, destination.SupportsCDCConditionalTruncate(d))
+
+		truncated, err := destination.WriteWithTruncateBoundaries(ctx, d, newInput(), destination.WriteOptions{
+			Table:                  "public.events",
+			CDCExpectedIncarnation: fmt.Sprintf("42:%d", oid),
+		})
+		require.NoError(t, err)
+		require.True(t, truncated)
+		joined := strings.Join(db.execLog, "\n")
+		require.Contains(t, joined, `DELETE FROM "public"."events"`)
+		require.NotContains(t, joined, `TRUNCATE`)
+		require.Equal(t, 2, strings.Count(joined, `INSERT INTO "public"."events"`))
+		require.GreaterOrEqual(t, strings.Count(joined, `LOCK "public"."events"`), 3, "truncate and both fenced inserts lock the target")
+	})
+
+	t.Run("replaced_target_is_neither_truncated_nor_written", func(t *testing.T) {
+		d, db := newConnectedFakeRedshift()
+		oid := db.addTable("public", "events", []schema.Column{{Name: "id", DataType: schema.TypeInt64}}, nil)
+
+		_, err := destination.WriteWithTruncateBoundaries(ctx, d, newInput(), destination.WriteOptions{
+			Table:                  "public.events",
+			CDCExpectedIncarnation: fmt.Sprintf("42:%d", oid+999),
+		})
+		require.Error(t, err)
+		joined := strings.Join(db.execLog, "\n")
+		require.NotContains(t, joined, `DELETE FROM "public"."events"`)
+		require.NotContains(t, joined, `INSERT INTO "public"."events"`)
+	})
+}
