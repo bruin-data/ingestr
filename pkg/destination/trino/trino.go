@@ -1063,6 +1063,10 @@ func (d *TrinoDestination) swapTableWithoutReplaceSupport(
 	}
 
 	insertCols, err := d.replacementInsertColumns(ctx, targetCatalog, targetSchema, targetName, stagingCatalog, stagingSchema, stagingName, tableSchema)
+	if errors.Is(err, errTrinoReplacementSchemaMismatch) {
+		config.Debug("[TRINO] %v; replacing %s by drop and rename", err, targetFQN)
+		return d.replaceTableByDropAndRename(ctx, targetFQN, stagingFQN)
+	}
 	if err != nil {
 		return err
 	}
@@ -1070,20 +1074,30 @@ func (d *TrinoDestination) swapTableWithoutReplaceSupport(
 
 	tx, err := d.BeginTransaction(ctx)
 	if err != nil {
-		return fmt.Errorf("atomic table replacement is not supported by Trino catalog %q: %w", targetCatalog, err)
+		if isTrinoOperationUnsupported(err) {
+			return d.replaceTableByDropAndRename(ctx, targetFQN, stagingFQN)
+		}
+		return fmt.Errorf("failed to start transactional swap for %s: %w", targetFQN, err)
 	}
 	committed := false
-	defer func() {
-		if committed {
-			return
-		}
+	rollback := func() {
 		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer cancel()
 		_ = tx.Rollback(rollbackCtx)
+	}
+	defer func() {
+		if !committed {
+			rollback()
+		}
 	}()
 
 	if err := tx.Exec(ctx, "DELETE FROM "+targetFQN); err != nil {
-		return fmt.Errorf("atomic table replacement is not supported by Trino catalog %q: %w", targetCatalog, err)
+		if isTrinoOperationUnsupported(err) {
+			rollback()
+			committed = true
+			return d.replaceTableByDropAndRename(ctx, targetFQN, stagingFQN)
+		}
+		return fmt.Errorf("failed to clear target table %s during transactional swap: %w", targetFQN, err)
 	}
 	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) SELECT %s FROM %s", targetFQN, colList, colList, stagingFQN)
 	if err := tx.Exec(ctx, insertSQL); err != nil {
@@ -1097,9 +1111,38 @@ func (d *TrinoDestination) swapTableWithoutReplaceSupport(
 	return nil
 }
 
+var errTrinoReplacementSchemaMismatch = errors.New("existing table's columns differ from the replacement's")
+
+// replaceTableByDropAndRename is the replace path for catalogs that support neither CREATE OR REPLACE
+// nor a transactional DELETE+INSERT, or whose existing table has a different schema. It is not atomic:
+// readers can briefly see no table, as with the plain drop-and-create replace.
+func (d *TrinoDestination) replaceTableByDropAndRename(ctx context.Context, targetFQN, stagingFQN string) error {
+	dropSQL := "DROP TABLE IF EXISTS " + targetFQN
+	if _, err := d.db.ExecContext(ctx, dropSQL); err != nil {
+		config.LogFailedQuery(dropSQL, err)
+		return fmt.Errorf("failed to drop target table %s before replacing it: %w", targetFQN, err)
+	}
+	renameSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", stagingFQN, targetFQN)
+	if _, err := d.db.ExecContext(context.WithoutCancel(ctx), renameSQL); err != nil {
+		config.LogFailedQuery(renameSQL, err)
+		return fmt.Errorf("failed to move staging table %s to %s (the replacement rows remain in the staging table): %w", stagingFQN, targetFQN, err)
+	}
+	return nil
+}
+
+func isTrinoOperationUnsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not support") ||
+		strings.Contains(msg, "not_supported") ||
+		strings.Contains(msg, "did not return a transaction id")
+}
+
 // replacementInsertColumns returns the replacement's columns, matched to the existing target by name,
-// for catalogs that cannot replace a table. Such a replace keeps the target's schema, so it only
-// proceeds when the target already has exactly the replacement's columns and types.
+// for catalogs that cannot replace a table. DELETE+INSERT keeps the target's schema, so any column or
+// type difference returns errTrinoReplacementSchemaMismatch.
 func (d *TrinoDestination) replacementInsertColumns(
 	ctx context.Context,
 	targetCatalog, targetSchema, targetName, stagingCatalog, stagingSchema, stagingName string,
@@ -1131,10 +1174,7 @@ func (d *TrinoDestination) replacementInsertColumns(
 		targetByLower[strings.ToLower(spec.name)] = spec
 	}
 	mismatch := func(detail string) error {
-		return fmt.Errorf(
-			"cannot replace Trino table %s: catalog %q does not support replacing tables and the existing table's columns differ from the replacement's (%s); drop the table or align its columns first",
-			qualifyTrinoTable(targetCatalog, targetSchema, targetName), targetCatalog, detail,
-		)
+		return fmt.Errorf("trino table %s: %w (%s)", qualifyTrinoTable(targetCatalog, targetSchema, targetName), errTrinoReplacementSchemaMismatch, detail)
 	}
 	if len(wanted) != len(targetSpecs) {
 		return nil, mismatch(fmt.Sprintf("%d target columns, %d replacement columns", len(targetSpecs), len(wanted)))

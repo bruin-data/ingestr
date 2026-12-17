@@ -93,6 +93,34 @@ func TestTrinoCDCIntegration(t *testing.T) {
 
 	dest, uri := startTrinoIcebergForCDC(t, ctx, "cdc_it")
 
+	t.Run("repeat replace on a connector without REPLACE or DELETE support", func(t *testing.T) {
+		var memoryCatalogs int
+		require.NoError(t, dest.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM system.metadata.catalogs WHERE catalog_name = 'memory'`).Scan(&memoryCatalogs))
+		if memoryCatalogs == 0 {
+			t.Skip("memory catalog is not configured")
+		}
+		require.NoError(t, dest.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS memory.rpl`))
+		require.NoError(t, dest.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS memory."_bruin_staging"`))
+		require.NoError(t, dest.Exec(ctx, `DROP TABLE IF EXISTS memory.rpl.tgt`))
+		require.NoError(t, dest.Exec(ctx, `CREATE TABLE memory.rpl.tgt AS SELECT CAST(1 AS BIGINT) AS id, CAST('old' AS VARCHAR) AS val`))
+		for i, stageSQL := range []string{
+			`CREATE TABLE memory."_bruin_staging".stg AS SELECT CAST(2 AS BIGINT) AS id, CAST('same-schema' AS VARCHAR) AS val`,
+			`CREATE TABLE memory."_bruin_staging".stg AS SELECT CAST(3 AS BIGINT) AS id, CAST('new-schema' AS VARCHAR) AS label`,
+		} {
+			require.NoError(t, dest.Exec(ctx, `DROP TABLE IF EXISTS memory."_bruin_staging".stg`))
+			require.NoError(t, dest.Exec(ctx, stageSQL))
+			require.NoError(t, dest.SwapTable(ctx, destination.SwapOptions{TargetTable: "memory.rpl.tgt", StagingTable: "memory._bruin_staging.stg"}), "replace %d", i)
+			var n int
+			var id int64
+			require.NoError(t, dest.db.QueryRowContext(ctx, `SELECT COUNT(*), MAX(id) FROM memory.rpl.tgt`).Scan(&n, &id))
+			require.Equal(t, 1, n)
+			require.Equal(t, int64(i+2), id)
+		}
+		var label string
+		require.NoError(t, dest.db.QueryRowContext(ctx, `SELECT label FROM memory.rpl.tgt`).Scan(&label))
+		require.Equal(t, "new-schema", label)
+	})
+
 	t.Run("managed CDC state", func(t *testing.T) {
 		require.NoError(t, dest.ValidateManagedCDCState())
 		require.Equal(t, "iceberg", dest.ManagedCDCStateCatalog())
