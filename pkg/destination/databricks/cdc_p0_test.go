@@ -456,3 +456,17 @@ func TestClaimAndPrepareEmptyCDCTargetRejectsReplacementAfterCreate(t *testing.T
 	require.NoError(t, err)
 	assert.NotEmpty(t, inc)
 }
+
+func TestCDCMergeMatchesNullableKeysNullSafely(t *testing.T) {
+	dest := &DatabricksDestination{catalog: "main", schemaName: "analytics"}
+	for _, hard := range []bool{false, true} {
+		sql := dest.buildCDCMergeSQL(destination.MergeOptions{
+			TargetTable:   "analytics.orders",
+			StagingTable:  "ingestr_staging.stg_orders",
+			Columns:       []string{"tenant", "id", "value", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at"},
+			PrimaryKeys:   []string{"tenant", "id"},
+			CDCHardDelete: hard,
+		})
+		assert.Contains(t, sql, "\nON target.`tenant` <=> source.`tenant` AND target.`id` <=> source.`id`\n")
+	}
+}

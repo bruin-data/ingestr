@@ -58,7 +58,9 @@ func (d *DatabricksDestination) buildCDCMergeSQLForTarget(opts destination.Merge
 		pkMap[strings.ToLower(pk)] = true
 		qPK := quoteIdentifier(pk)
 		quotedPKs[i] = qPK
-		onConditions[i] = fmt.Sprintf("target.%s = source.%s", qPK, qPK)
+		// Nullable user-chosen keys (e.g. REPLICA IDENTITY FULL) must match
+		// their existing rows, so CDC merges compare keys NULL-safely.
+		onConditions[i] = fmt.Sprintf("target.%s <=> source.%s", qPK, qPK)
 	}
 	primaryKeyOnClause := strings.Join(onConditions, " AND ")
 
