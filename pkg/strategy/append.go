@@ -64,10 +64,16 @@ func (s *AppendStrategy) Execute(ctx context.Context, job *IngestionJob) error {
 	if err := job.ApplyEvolution(ctx); err != nil {
 		return fmt.Errorf("failed to apply schema evolution: %w", err)
 	}
+	expectedIncarnation := ""
 	if job.CDCStateManager != nil {
 		if err := job.CDCStateManager.BindDestinationIncarnation(ctx, job.Config.SourceTable, job.Config.DestTable); err != nil {
 			return fmt.Errorf("failed to bind CDC destination before append: %w", err)
 		}
+		boundIncarnation, err := job.CDCStateManager.BoundDestinationIncarnation(job.Config.SourceTable)
+		if err != nil {
+			return err
+		}
+		expectedIncarnation = boundIncarnation
 	}
 
 	parallelism := job.Config.ExtractParallelism
@@ -117,6 +123,11 @@ func (s *AppendStrategy) Execute(ctx context.Context, job *IngestionJob) error {
 		LoaderFileSize:   job.Config.LoaderFileSize,
 		LoaderFileFormat: job.Config.LoaderFileFormat,
 		PreStaged:        job.PreStaged,
+	}
+	// As in multi-table merge, only destinations that can truncate conditionally
+	// get the fence, since it also selects the conditional source-TRUNCATE path.
+	if isCDC && expectedIncarnation != "" && destination.SupportsCDCConditionalTruncate(job.Destination) {
+		writeOpts.CDCExpectedIncarnation = expectedIncarnation
 	}
 	var writeErr error
 	if isCDC {

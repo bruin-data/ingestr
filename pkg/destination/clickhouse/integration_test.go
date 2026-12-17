@@ -2652,3 +2652,76 @@ func TestClickHouseDestination_ReplaceStagingKeysCollapseVersions(t *testing.T) 
 		require.Equal(t, uint64(1), rows)
 	})
 }
+
+func TestClickHouseDestination_PostgresCDC_ManagedAppendFenced(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	ctx := context.Background()
+	chContainer, chURI, err := startClickHouseContainer(ctx)
+	if err != nil {
+		t.Skipf("failed to start ClickHouse container: %v", err)
+	}
+	t.Cleanup(func() { _ = chContainer.Terminate(ctx) })
+	pgContainer, pgURI := startPostgresCDCContainerForClickHouse(t, ctx)
+	t.Cleanup(func() { _ = pgContainer.Terminate(ctx) })
+	pool, err := pgxpool.New(ctx, pgURI)
+	require.NoError(t, err)
+	defer pool.Close()
+	pgExec := func(q string) {
+		t.Helper()
+		_, execErr := pool.Exec(ctx, q)
+		require.NoError(t, execErr)
+	}
+
+	schemaName := fmt.Sprintf("ch_pg_append_%d", time.Now().UnixNano())
+	pgExec(fmt.Sprintf(`
+		CREATE SCHEMA %[1]s;
+		CREATE TABLE %[1]s.items (id BIGINT PRIMARY KEY, value TEXT);
+		INSERT INTO %[1]s.items VALUES (1, 'a'), (2, 'b'), (3, 'c');
+		CREATE PUBLICATION %[1]s FOR TABLE %[1]s.items;
+	`, schemaName))
+	destTable := clickhouseDB + "." + schemaName + "_items"
+
+	cfg := config.DefaultConfig()
+	cfg.SourceURI = strings.Replace(pgURI, "postgres://", "postgres+cdc://", 1) + "&publication=" + schemaName + "&slot=" + schemaName
+	cfg.SourceTable = schemaName + ".items"
+	cfg.DestURI = chURI
+	cfg.DestTable = destTable
+	cfg.IncrementalStrategy = config.StrategyAppend
+
+	dest := chdest.NewClickHouseDestination()
+	require.NoError(t, dest.Connect(ctx, chURI))
+	t.Cleanup(func() { _ = dest.Close(ctx) })
+
+	require.NoError(t, pipeline.New(cfg).Run(ctx))
+	require.Equal(t, 3, countClickHouseRows(t, ctx, chURI, destTable))
+	inc, exists, err := dest.CDCTargetIncarnation(ctx, destTable)
+	require.NoError(t, err)
+	require.True(t, exists)
+
+	pgExec(fmt.Sprintf("INSERT INTO %[1]s.items VALUES (4, 'd'); UPDATE %[1]s.items SET value = 'a2' WHERE id = 1", schemaName))
+	require.NoError(t, pipeline.New(cfg).Run(ctx))
+	require.Equal(t, 5, countClickHouseRows(t, ctx, chURI, destTable), "append keeps every change event")
+	opts, err := clickhouse.ParseDSN(chURI)
+	require.NoError(t, err)
+	chDB := clickhouse.OpenDB(opts)
+	t.Cleanup(func() { _ = chDB.Close() })
+	_, err = chDB.ExecContext(ctx, "SYSTEM FLUSH LOGS")
+	require.NoError(t, err)
+	var fencedPublishes int
+	require.NoError(t, chDB.QueryRowContext(ctx,
+		"SELECT count() FROM system.query_log WHERE type = 'QueryFinish' AND query LIKE 'EXCHANGE TABLES%__ingestr_cdc_shw%' AND position(query, ?) > 0",
+		schemaName+"_items",
+	).Scan(&fencedPublishes))
+	require.Positive(t, fencedPublishes, "the managed CDC append must publish through the incarnation-fenced shadow")
+
+	pgExec(fmt.Sprintf("TRUNCATE %[1]s.items; INSERT INTO %[1]s.items VALUES (9, 'z')", schemaName))
+	require.NoError(t, pipeline.New(cfg).Run(ctx))
+	require.Equal(t, 1, countClickHouseRows(t, ctx, chURI, destTable), "a source TRUNCATE resets the fenced target")
+
+	after, exists, err := dest.CDCTargetIncarnation(ctx, destTable)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, inc, after, "fenced writes keep the bound logical incarnation")
+}
