@@ -574,6 +574,13 @@ func (d *DatabricksDestination) SwapTable(ctx context.Context, opts destination.
 
 	if physicalStaging != opts.StagingTable {
 		d.forgetSwapCopy(physicalStaging)
+		// The caller only drops staging when the swap fails; the original was
+		// copied rather than renamed, so it would otherwise be left behind.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		if err := d.DropTable(cleanupCtx, opts.StagingTable); err != nil {
+			config.Debug("[DATABRICKS] Failed to drop copied staging table %s: %v", opts.StagingTable, err)
+		}
+		cancel()
 	}
 
 	if targetMoved {
