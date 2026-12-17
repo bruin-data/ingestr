@@ -1,10 +1,16 @@
 package trino
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
+	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/require"
 )
 
@@ -96,4 +102,76 @@ func TestMapTrinoTypeToColumn_PreservesStringLengths(t *testing.T) {
 	} {
 		require.Equal(t, tc.want, mapTrinoTypeToColumn(tc.dataType), tc.dataType)
 	}
+}
+
+func TestWriteBatch_FencesAppendsToExpectedIncarnation(t *testing.T) {
+	t.Parallel()
+
+	marker := "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+	inc := trinoTableIncarnation("iceberg", "analytics", "events", marker)
+	records := func() <-chan source.RecordBatchResult {
+		b := array.NewRecordBuilder(memory.DefaultAllocator, arrow.NewSchema([]arrow.Field{
+			{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+			{Name: "_cdc_lsn", Type: arrow.BinaryTypes.String},
+		}, nil))
+		defer b.Release()
+		b.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2}, nil)
+		b.Field(1).(*array.StringBuilder).AppendValues([]string{"a", "b"}, nil)
+		ch := make(chan source.RecordBatchResult, 1)
+		ch <- source.RecordBatchResult{Batch: b.NewRecordBatch()}
+		close(ch)
+		return ch
+	}
+	guardedInsert := `(?s)INSERT INTO "iceberg"."analytics"."events" \("id", "_cdc_lsn"\)\s+SELECT "id", "_cdc_lsn" FROM \(VALUES .*\) AS __ingestr_rows \("id", "_cdc_lsn"\)\s+WHERE CASE WHEN EXISTS \(SELECT 1 FROM system.metadata.table_comments .*'` + trinoIncarnationCommentPrefix + marker + `'\) THEN TRUE ELSE CAST\(concat\('` + trinoCDCIncarnationGuardSentinel
+
+	t.Run("bound target receives guarded inserts", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics", newLeaseToken: deterministicTokenGen("app-tok")}
+
+		expectTargetLockAcquire(mock, "iceberg", "analytics", "events", "app-tok")
+		expectIncarnationLookup(mock, "iceberg", "analytics", "events", true, trinoIncarnationCommentPrefix+marker)
+		mock.ExpectExec(guardedInsert).WillReturnResult(sqlmock.NewResult(0, 2))
+		expectIncarnationLookup(mock, "iceberg", "analytics", "events", true, trinoIncarnationCommentPrefix+marker)
+		expectIncarnationLookup(mock, "iceberg", "analytics", "events", true, trinoIncarnationCommentPrefix+marker)
+		expectTargetLockRelease(mock, "iceberg", "analytics", "events", "app-tok")
+
+		require.NoError(t, d.WriteParallel(t.Context(), records(), destination.WriteOptions{Table: "analytics.events", CDCExpectedIncarnation: inc}))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("replaced target is refused before any insert", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics", newLeaseToken: deterministicTokenGen("app-tok2")}
+
+		expectTargetLockAcquire(mock, "iceberg", "analytics", "events", "app-tok2")
+		expectIncarnationLookup(mock, "iceberg", "analytics", "events", true, trinoIncarnationCommentPrefix+"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2")
+		expectTargetLockRelease(mock, "iceberg", "analytics", "events", "app-tok2")
+
+		err = d.WriteParallel(t.Context(), records(), destination.WriteOptions{Table: "analytics.events", CDCExpectedIncarnation: inc})
+		require.ErrorContains(t, err, "physical incarnation changed")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("replacement after the check aborts the guarded insert", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics", newLeaseToken: deterministicTokenGen("app-tok3")}
+
+		expectTargetLockAcquire(mock, "iceberg", "analytics", "events", "app-tok3")
+		expectIncarnationLookup(mock, "iceberg", "analytics", "events", true, trinoIncarnationCommentPrefix+marker)
+		mock.ExpectExec(guardedInsert).WillReturnError(errors.New("Cannot cast '" + trinoCDCIncarnationGuardSentinel + ":x' to BOOLEAN"))
+		expectTargetLockRelease(mock, "iceberg", "analytics", "events", "app-tok3")
+
+		err = d.WriteParallel(t.Context(), records(), destination.WriteOptions{Table: "analytics.events", CDCExpectedIncarnation: inc})
+		require.ErrorContains(t, err, "physical incarnation changed")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }

@@ -228,6 +228,28 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 
 	catalog, schemaName, tableName := d.parseTableName(opts.Table)
 
+	guardPred := ""
+	verifyLocks := func() error { return nil }
+	var guardMarker string
+	if opts.CDCExpectedIncarnation != "" {
+		if err := source.ConnectorLeaseLoss(ctx); err != nil {
+			return err
+		}
+		releaseLocks, verify, err := d.acquireCDCTargetLocks(ctx, opts.Table)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = releaseLocks() }()
+		verifyLocks = verify
+		meta, marker, err := d.ensureCheckedCDCIncarnation(ctx, opts.Table, opts.CDCExpectedIncarnation)
+		if err != nil {
+			return err
+		}
+		catalog, schemaName, tableName = meta.catalog, meta.schemaName, meta.tableName
+		guardPred = trinoIncarnationExistsPredicate(meta.catalog, meta.schemaName, meta.tableName, marker)
+		guardMarker = marker
+	}
+
 	var totalRows int64
 	batchNum := 0
 
@@ -266,10 +288,24 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 			}
 
 			insertSQL := buildInsertSQLWithValues(catalog, schemaName, tableName, columns, record, int(chunkStart), int(chunkEnd), d.jsonType)
+			if guardPred != "" {
+				if err := source.ConnectorLeaseLoss(ctx); err != nil {
+					record.Release()
+					return err
+				}
+				if err := verifyLocks(); err != nil {
+					record.Release()
+					return err
+				}
+				insertSQL = buildGuardedInsertSQLWithValues(catalog, schemaName, tableName, columns, record, int(chunkStart), int(chunkEnd), d.jsonType, guardPred)
+			}
 
 			if _, err := d.db.ExecContext(ctx, insertSQL); err != nil {
 				config.LogFailedQuery(insertSQL, err)
 				record.Release()
+				if guardPred != "" && strings.Contains(err.Error(), trinoCDCIncarnationGuardSentinel) {
+					return fmt.Errorf("trino CDC target %q physical incarnation changed: %w", opts.Table, err)
+				}
 				return fmt.Errorf("failed to insert batch %d chunk %d-%d: %w", batchNum, chunkStart, chunkEnd, err)
 			}
 		}
@@ -279,6 +315,15 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 
 		rate := float64(numRows) / time.Since(startBatch).Seconds()
 		config.Debug("[TRINO] Batch %d: %d rows in %v (%.0f rows/sec)", batchNum, numRows, time.Since(startBatch), rate)
+	}
+
+	if guardPred != "" && totalRows > 0 {
+		if err := d.checkGuardedCDCIncarnation(ctx, opts.Table, opts.CDCExpectedIncarnation, guardMarker); err != nil {
+			return err
+		}
+		if err := verifyLocks(); err != nil {
+			return err
+		}
 	}
 
 	totalRate := float64(totalRows) / time.Since(startTotal).Seconds()
@@ -1687,6 +1732,31 @@ func buildInsertSQLWithValues(catalog, schemaName, table string, columns []strin
 		quoteIdentifier(catalog), quoteIdentifier(schemaName), quoteIdentifier(table),
 		strings.Join(quotedCols, ", "),
 		strings.Join(rows, ", "))
+}
+
+// buildGuardedInsertSQLWithValues appends rows only while guardPred holds; otherwise the statement
+// aborts with the incarnation guard sentinel instead of writing into a replaced table.
+func buildGuardedInsertSQLWithValues(catalog, schemaName, table string, columns []string, record arrow.RecordBatch, startRow, endRow int, jsonType jsonTypeMode, guardPred string) string {
+	quotedCols := quoteColumns(columns)
+	rows := make([]string, 0, endRow-startRow)
+	for rowIdx := startRow; rowIdx < endRow; rowIdx++ {
+		values := make([]string, len(columns))
+		for colIdx := range columns {
+			values[colIdx] = formatValueForSQL(record.Column(colIdx), rowIdx, jsonType)
+		}
+		rows = append(rows, "("+strings.Join(values, ", ")+")")
+	}
+	colList := strings.Join(quotedCols, ", ")
+	return fmt.Sprintf(
+		"INSERT INTO %s (%s)\nSELECT %s FROM (VALUES %s) AS __ingestr_rows (%s)\nWHERE CASE WHEN %s THEN TRUE ELSE %s END",
+		qualifyTrinoTable(catalog, schemaName, table),
+		colList,
+		colList,
+		strings.Join(rows, ", "),
+		colList,
+		guardPred,
+		trinoInlineGuardAbortExpr(),
+	)
 }
 
 func formatValueForSQL(arr arrow.Array, idx int, jsonType jsonTypeMode) string {

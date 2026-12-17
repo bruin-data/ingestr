@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	_ "github.com/bruin-data/ingestr/internal/testutil/quiettc"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
@@ -850,6 +853,36 @@ func TestTrinoCDCIntegration(t *testing.T) {
 		require.Equal(t, 1, raceCount)
 		require.Equal(t, int64(888), raceID)
 		require.Equal(t, "keep-external", raceVal)
+
+		// Fenced CDC appends land on the bound target and refuse a replacement.
+		appendTarget := "cdc_it.fenced_append_target"
+		require.NoError(t, dest.PrepareTable(ctx, destination.PrepareOptions{Table: appendTarget, Schema: &schema.TableSchema{Columns: cols}, DropFirst: true}))
+		appendInc, _, err := dest.EnsureCDCTargetIncarnation(ctx, appendTarget)
+		require.NoError(t, err)
+		appendRecords := func(id int64) <-chan source.RecordBatchResult {
+			b := array.NewRecordBuilder(memory.DefaultAllocator, arrow.NewSchema([]arrow.Field{
+				{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+				{Name: "val", Type: arrow.BinaryTypes.String, Nullable: true},
+				{Name: destination.CDCLSNColumn, Type: arrow.BinaryTypes.String},
+			}, nil))
+			defer b.Release()
+			b.Field(0).(*array.Int64Builder).Append(id)
+			b.Field(1).(*array.StringBuilder).AppendNull()
+			b.Field(2).(*array.StringBuilder).Append("070")
+			ch := make(chan source.RecordBatchResult, 1)
+			ch <- source.RecordBatchResult{Batch: b.NewRecordBatch()}
+			close(ch)
+			return ch
+		}
+		require.NoError(t, dest.WriteParallel(ctx, appendRecords(41), destination.WriteOptions{Table: appendTarget, CDCExpectedIncarnation: appendInc}))
+		var appendCount int
+		require.NoError(t, dest.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "iceberg"."cdc_it"."fenced_append_target" WHERE id = 41`).Scan(&appendCount))
+		require.Equal(t, 1, appendCount)
+		require.NoError(t, dest.Exec(ctx, `CREATE OR REPLACE TABLE "iceberg"."cdc_it"."fenced_append_target" COMMENT 'outside-append-owner' AS SELECT CAST(1 AS BIGINT) AS id, CAST('outside' AS VARCHAR) AS val, CAST('001' AS VARCHAR) AS "_cdc_lsn", false AS "_cdc_deleted", CURRENT_TIMESTAMP AS "_cdc_synced_at"`))
+		err = dest.WriteParallel(ctx, appendRecords(42), destination.WriteOptions{Table: appendTarget, CDCExpectedIncarnation: appendInc})
+		require.ErrorContains(t, err, "physical incarnation changed")
+		require.NoError(t, dest.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "iceberg"."cdc_it"."fenced_append_target"`).Scan(&appendCount))
+		require.Equal(t, 1, appendCount, "a replaced target must not receive fenced appends")
 
 		// 2. Inline SQL incarnation predicate leaves an externally replaced table completely untouched on truncate & merge.
 		guardTarget := "cdc_it.guard_target"
