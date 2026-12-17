@@ -1740,3 +1740,18 @@ func TestSwapTableRunsRenamesInTargetWarehouse(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
+
+func TestManagedCDCTargetsMustBeInConnectedWarehouse(t *testing.T) {
+	dest := &FabricDestination{database: "wh_a"}
+	require.NoError(t, dest.ValidateManagedCDCTarget(t.Context(), ""))
+	require.NoError(t, dest.ValidateManagedCDCTarget(t.Context(), "dbo.orders"))
+	require.NoError(t, dest.ValidateManagedCDCTarget(t.Context(), "WH_A.dbo.orders"))
+	require.ErrorContains(t, dest.ValidateManagedCDCTarget(t.Context(), "wh_b.dbo.orders"), "connected warehouse")
+
+	_, err := dest.claimCDCTarget(t.Context(), "_bruin_staging.cdc_targets", destination.CDCTargetClaim{
+		ConnectorID:      "connector-a",
+		DestinationTable: "wh_b.dbo.orders",
+		SourceTable:      "public.orders",
+	})
+	require.ErrorContains(t, err, "connected warehouse")
+}
