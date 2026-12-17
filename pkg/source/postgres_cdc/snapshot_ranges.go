@@ -16,6 +16,9 @@ const (
 	snapshotRowsPerRange    = 75_000
 	snapshotMinRowsPerRange = 10_000
 	snapshotSamplesPerRange = 64
+	// TABLESAMPLE SYSTEM picks whole pages, so the sample must span enough
+	// pages that an empty draw is negligible (Poisson: e^-32).
+	snapshotMinSamplePages = 32
 )
 
 type snapshotRange struct {
@@ -131,13 +134,13 @@ func planSnapshotRanges(ctx context.Context, tx pgx.Tx, table string, keys, keyT
 		return snapshotRangesFromSamples(nil, after, upper, 1), nil
 	}
 
-	var estimatedRows float64
+	var estimatedRows, pages float64
 	err := tx.QueryRow(ctx, `SELECT GREATEST(CASE WHEN c.reltuples > 0 AND c.relpages > 0
 		THEN c.reltuples::float8 * sizes.pages / c.relpages
-		ELSE sizes.pages * 256 END, 1)
+		ELSE sizes.pages * 256 END, 1), GREATEST(sizes.pages, 1)
 		FROM pg_class c CROSS JOIN LATERAL (
 			SELECT pg_relation_size(c.oid)::float8 / current_setting('block_size')::float8 AS pages
-		) sizes WHERE c.oid = $1::regclass`, quoteTableName(table)).Scan(&estimatedRows)
+		) sizes WHERE c.oid = $1::regclass`, quoteTableName(table)).Scan(&estimatedRows, &pages)
 	if err != nil {
 		return nil, fmt.Errorf("failed to estimate snapshot range sample for %s: %w", table, err)
 	}
@@ -147,8 +150,14 @@ func planSnapshotRanges(ctx context.Context, tx pgx.Tx, table string, keys, keyT
 		rangeCount = snapshotRangeCount(estimatedRows, parallelism)
 	}
 	targetSamples := max(1024, min(rangeCount, maxSnapshotRanges)*snapshotSamplesPerRange)
-	samplePercent := min(100, float64(targetSamples)*100/estimatedRows)
-	query, args := snapshotRangeSampleQuery(table, keys, keyTypes, after, upper, samplePercent, targetSamples*2)
+	// Sized by rows alone, a narrow-row table samples only a handful of pages
+	// and the draw is empty often enough (~2% at 20k rows) to silently plan a
+	// parallel snapshot as one serial range. The limit grows with the sample
+	// so it does not truncate it to the first sampled pages in physical order;
+	// the cap bounds it when statistics report implausibly dense pages.
+	sampleRows := max(float64(targetSamples), min(snapshotMinSamplePages*estimatedRows/pages, float64(8*targetSamples)))
+	samplePercent := min(100, sampleRows*100/estimatedRows)
+	query, args := snapshotRangeSampleQuery(table, keys, keyTypes, after, upper, samplePercent, 2*int(math.Ceil(sampleRows)))
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to sample snapshot ranges for %s: %w", table, err)
