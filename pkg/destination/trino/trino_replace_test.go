@@ -234,3 +234,12 @@ func TestSwapTableWithoutReplaceSupport_FallsBackToDropAndRename(t *testing.T) {
 	require.True(t, isTrinoOperationUnsupported(errors.New("NOT_SUPPORTED: This connector does not support modifying table rows")))
 	require.False(t, isTrinoOperationUnsupported(errors.New("Error reading response: connection reset by peer")))
 }
+
+func TestIsTrinoCommitConflict_RecognizesIcebergValidationConflicts(t *testing.T) {
+	t.Parallel()
+
+	conflict := errors.New(`trino: query failed (200 OK): "EXTERNAL: Failed to commit the transaction during write: Found conflicting files that can contain records matching (ref(name="owner_token") < "committed")"`)
+	require.True(t, isTrinoCommitConflict(conflict))
+	require.True(t, isDefinitelyUnappliedTrinoPublishError(conflict))
+	require.False(t, isTrinoCommitConflict(errors.New("Error reading response: connection reset by peer")))
+}

@@ -1342,10 +1342,17 @@ func TestTrinoCDCIntegration(t *testing.T) {
 		require.NoError(t, dest.PrepareTable(ctx, destination.PrepareOptions{Table: s2, Schema: &schema.TableSchema{Columns: cols}, DropFirst: true}))
 		require.NoError(t, dest.Exec(ctx, `INSERT INTO "iceberg"."_bruin_staging"."atomic_s2" VALUES (13, 'claimed-batch-t2', '046', false, CURRENT_TIMESTAMP)`))
 		dest.beforeAtomicPublishStep = func(step int, _ string) error {
-			if step == 1 {
-				return dest.Exec(ctx, `UPDATE "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal" SET "owner_token" = 'recovery-claimed' WHERE "owner_token" <> 'committed'`)
+			if step != 1 {
+				return nil
 			}
-			return nil
+			var claimErr error
+			for range 10 {
+				if claimErr = dest.Exec(ctx, `UPDATE "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal" SET "owner_token" = 'recovery-claimed' WHERE "owner_token" <> 'committed'`); !isTrinoCommitConflict(claimErr) {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			return claimErr
 		}
 		err = dest.MergeCDCTablesAtomically(ctx, []destination.CDCAtomicTableMerge{
 			{Options: destination.MergeOptions{TargetTable: t1, StagingTable: s1, PrimaryKeys: []string{"id"}, Columns: colNames, CDCExpectedIncarnation: inc1}},

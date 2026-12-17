@@ -1027,6 +1027,7 @@ func isTrinoCommitConflict(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "ref hash is out of date") ||
+		strings.Contains(msg, "found conflicting files") ||
 		strings.Contains(msg, "cannot commit") ||
 		strings.Contains(msg, "commitfailedexception") ||
 		strings.Contains(msg, "iceberg_commit_error")
