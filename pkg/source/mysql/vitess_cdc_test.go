@@ -260,6 +260,21 @@ func TestVitessPendingCopyShards(t *testing.T) {
 	}
 }
 
+// A VStream reopened after a stalled copy only copies shards that have not
+// started or are mid-copy; any other shard would never send COPY_COMPLETED.
+func TestVitessPendingCopyAfterRestart(t *testing.T) {
+	pending := map[string]bool{"-40": true, "40-80": true, "80-": true}
+	got := vitessPendingCopyAfterRestart(pending, &binlogdatapb.VGtid{ShardGtids: []*binlogdatapb.ShardGtid{
+		{Keyspace: "vtdb", Shard: "-40", Gtid: ""},
+		{Keyspace: "vtdb", Shard: "40-80", Gtid: "MySQL56/a:1-5", TablePKs: []*binlogdatapb.TableLastPK{{TableName: "items"}}},
+		{Keyspace: "vtdb", Shard: "80-", Gtid: "MySQL56/a:1-6"},
+		{Keyspace: "vtdb", Shard: "c0-", Gtid: ""},
+	}})
+	if len(got) != 2 || !got["-40"] || !got["40-80"] {
+		t.Errorf("only unstarted and mid-copy shards that were pending should stay pending: %v", got)
+	}
+}
+
 // vitessCaughtUp gates batch-mode termination: every shard must have reached the
 // stop boundary captured at stream start.
 func TestVitessCaughtUp(t *testing.T) {
