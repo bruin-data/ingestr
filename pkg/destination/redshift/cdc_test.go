@@ -81,6 +81,7 @@ type fakeRedshiftDB struct {
 	commitHook       func() error
 	caseSensitiveIDs bool
 	foldRenameNames  bool
+	schemas          map[string]bool
 }
 
 func newFakeRedshiftDB() *fakeRedshiftDB {
@@ -285,6 +286,16 @@ func (f *fakeRedshiftDB) QueryRow(_ context.Context, sql string, args ...any) re
 	case strings.Contains(sql, "FROM pg_catalog.pg_database"):
 		return &fakeRow{vals: []any{f.dbOID}}
 
+	case strings.Contains(sql, "FROM pg_catalog.pg_namespace WHERE nspname = $1"):
+		name := args[0].(string)
+		exists := f.schemas[name]
+		for key := range f.tables {
+			if strings.HasPrefix(key, name+".") {
+				exists = true
+			}
+		}
+		return &fakeRow{vals: []any{exists}}
+
 	case strings.Contains(sql, "current_setting('enable_case_sensitive_identifier')"):
 		if f.caseSensitiveIDs {
 			return &fakeRow{vals: []any{"on"}}
@@ -429,6 +440,10 @@ func (f *fakeRedshiftDB) execInternal(_ context.Context, sql string, args []any,
 		return pgconn.NewCommandTag("LOCK TABLE"), nil
 
 	case strings.HasPrefix(trimmed, "CREATE SCHEMA"):
+		if f.schemas == nil {
+			f.schemas = make(map[string]bool)
+		}
+		f.schemas[strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "CREATE SCHEMA IF NOT EXISTS")), `"`)] = true
 		return pgconn.NewCommandTag("CREATE SCHEMA"), nil
 
 	case strings.HasPrefix(trimmed, "CREATE TABLE"):
@@ -3112,4 +3127,35 @@ func TestRedshiftFencedCDCAppendWithTruncateBoundaries(t *testing.T) {
 		require.NotContains(t, joined, `DELETE FROM "public"."events"`)
 		require.NotContains(t, joined, `INSERT INTO "public"."events"`)
 	})
+}
+
+func TestRedshiftEnsureSchemaSkipsCreateForExistingSchema(t *testing.T) {
+	dest, db := newConnectedFakeRedshift()
+	ctx := t.Context()
+	db.schemas = map[string]bool{"analytics": true}
+	db.execHook = func(sql string, _ []any, _ bool) (pgconn.CommandTag, bool, error) {
+		if strings.HasPrefix(strings.TrimSpace(sql), "CREATE SCHEMA") {
+			return pgconn.CommandTag{}, true, &pgconn.PgError{Code: "42501", Message: "permission denied for database dev"}
+		}
+		return pgconn.CommandTag{}, false, nil
+	}
+
+	tableSchema := &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}}
+	for _, table := range []string{"analytics.orders", "public.orders"} {
+		require.NoError(t, dest.PrepareTable(ctx, destination.PrepareOptions{Table: table, Schema: tableSchema}), table)
+	}
+	for _, sql := range db.execLog {
+		require.NotContains(t, sql, "CREATE SCHEMA")
+	}
+
+	err := dest.PrepareTable(ctx, destination.PrepareOptions{Table: "missing.orders", Schema: tableSchema})
+	require.ErrorContains(t, err, `failed to create schema "missing"`)
+
+	db.execHook = func(sql string, _ []any, _ bool) (pgconn.CommandTag, bool, error) {
+		if strings.HasPrefix(strings.TrimSpace(sql), "CREATE SCHEMA") {
+			return pgconn.CommandTag{}, true, &pgconn.PgError{Code: "42P06", Message: "schema already exists"}
+		}
+		return pgconn.CommandTag{}, false, nil
+	}
+	require.NoError(t, dest.PrepareTable(ctx, destination.PrepareOptions{Table: "racing.orders", Schema: tableSchema}))
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/bruin-data/ingestr/pkg/tablename"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const (
@@ -142,11 +143,24 @@ func (d *RedshiftDestination) identifiersCaseSensitive(ctx context.Context) (boo
 }
 
 func ensureSchemaExists(ctx context.Context, queryer redshiftQueryer, schemaName string) error {
-	if schemaName == "" {
+	if schemaName == "" || schemaName == "public" {
+		return nil
+	}
+	// CREATE SCHEMA IF NOT EXISTS needs CREATE on the database even when the
+	// schema exists, so only attempt it when the schema is actually missing.
+	var exists bool
+	if err := queryer.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)`, schemaName).Scan(&exists); err != nil {
+		return fmt.Errorf("failed to check if schema %q exists: %w", schemaName, err)
+	}
+	if exists {
 		return nil
 	}
 	sql := fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", quoteRedshiftIdent(schemaName))
 	if _, err := queryer.Exec(ctx, sql); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && (pgErr.Code == "23505" || pgErr.Code == "42P06") {
+			return nil
+		}
 		return fmt.Errorf("failed to create schema %q: %w", schemaName, err)
 	}
 	return nil
