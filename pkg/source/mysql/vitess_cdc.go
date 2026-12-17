@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/url"
@@ -479,7 +480,8 @@ func (s *VitessCDCSource) streamVGroup(ctx context.Context, cc *grpc.ClientConn,
 	if err := openStream(startVGtid); err != nil {
 		return err
 	}
-	pendingSeen := vitessPendingCopyClock(copyPending, time.Now())
+	shardSeen := vitessShardClock(shards, time.Now())
+	var lastStallCheck time.Time
 
 	batchSize := mysqlCDCStreamBatchSize(opts)
 	buffers := make(map[string]*mysqlCDCChangeBuffer, len(targets))
@@ -587,8 +589,8 @@ func (s *VitessCDCSource) streamVGroup(ctx context.Context, cc *grpc.ClientConn,
 		}
 
 		for _, ev := range resp.Events {
-			if copyPending[ev.Shard] {
-				pendingSeen[ev.Shard] = time.Now()
+			if ev.Shard != "" {
+				shardSeen[ev.Shard] = time.Now()
 			}
 			switch ev.Type {
 			case binlogdatapb.VEventType_FIELD:
@@ -664,53 +666,71 @@ func (s *VitessCDCSource) streamVGroup(ctx context.Context, cc *grpc.ClientConn,
 		// fallback for streams that never surface a comparable position (e.g. a
 		// fresh copy of an empty table on an idle keyspace emits no VGTID):
 		// vtgate sends it only when nothing was delivered for a full interval,
-		// which after a completed copy means the stream is fully caught up.
-		if stopAtBoundary && len(copyPending) == 0 && len(txnRows) == 0 && (idleHeartbeat || vitessCaughtUp(latestVGtid, stopByShard, s.keyspace)) {
+		// which after a completed copy means the stream is fully caught up —
+		// unless a shard is still short of its boundary, which a healthy shard
+		// never is while idle.
+		now := time.Now()
+		checkStall := now.Sub(lastStallCheck) >= time.Second
+		var behind []string
+		if stopAtBoundary && (idleHeartbeat || checkStall) {
+			behind = vitessShardsBehind(latestVGtid, stopByShard, s.keyspace)
+		}
+		if stopAtBoundary && len(copyPending) == 0 && len(txnRows) == 0 &&
+			((idleHeartbeat && len(behind) == 0) || vitessCaughtUp(latestVGtid, stopByShard, s.keyspace)) {
 			config.Debug("[SOURCE] Vitess CDC: caught up to stop boundary; finishing batch")
 			return flushBuffers(ctx)
 		}
 
-		// A shard owing a copy sends events continuously: copy rows, and during
-		// catchup a GTID/COMMIT for every transaction, related or not. A silent
-		// one has stalled. That happens when its stream fails with a binlog
-		// error such as errno 1236: vtgate then excludes the shard's tablet for
-		// the lifetime of the VStream and, with no other candidate, waits in its
-		// tablet picker forever without surfacing an error. Responses keep
-		// arriving at least every heartbeat interval, so the check runs here.
-		// Reopening the stream from the latest position gets a fresh tablet
-		// picker; the VGTID carries each shard's copy progress, so the copy
-		// resumes where it stopped.
-		if stalled := vitessStalledCopyShards(pendingSeen, copyPending, time.Now(), vitessCopyStallTimeout); len(stalled) > 0 && len(txnRows) == 0 {
+		// A shard owing a copy or short of the stop boundary sends events
+		// continuously: copy rows, and a GTID/COMMIT for every transaction it
+		// replays, related or not. A silent one has stalled. That happens when
+		// its stream fails with a binlog error such as errno 1236: vtgate then
+		// excludes the shard's tablet for the lifetime of the VStream and, with
+		// no other candidate, waits in its tablet picker forever without
+		// surfacing an error. Responses keep arriving at least every heartbeat
+		// interval, so the check runs here. Reopening the stream from the latest
+		// position gets a fresh tablet picker; the VGTID carries each shard's
+		// position and copy progress, so the stream resumes where it stopped.
+		if !checkStall || len(txnRows) > 0 {
+			idleHeartbeat = false
+			continue
+		}
+		lastStallCheck = now
+		waiting := maps.Clone(copyPending)
+		for _, shard := range behind {
+			waiting[shard] = true
+		}
+		if stalled := vitessStalledShards(shardSeen, waiting, now, vitessStallTimeout); len(stalled) > 0 {
 			restartFrom := latestVGtid
 			if restartFrom == nil {
 				restartFrom = startVGtid
 			}
 			copyPending = vitessPendingCopyAfterRestart(copyPending, restartFrom)
-			config.Debug("[SOURCE] Vitess CDC: copy stalled on shards %v; reopening VStream with shards %v pending", stalled, copyPending)
+			config.Debug("[SOURCE] Vitess CDC: stream stalled on shards %v; reopening VStream with copy pending on %v", stalled, copyPending)
 			if err := openStream(restartFrom); err != nil {
 				return err
 			}
-			pendingSeen = vitessPendingCopyClock(copyPending, time.Now())
+			shardSeen = vitessShardClock(shards, time.Now())
 		}
 		idleHeartbeat = false
 	}
 }
 
-// vitessCopyStallTimeout is how long a shard owing a copy may go without
-// delivering any event before the VStream is reopened.
-var vitessCopyStallTimeout = 15 * time.Second
+// vitessStallTimeout is how long a shard the stream is waiting on may go
+// without delivering any event before the VStream is reopened.
+var vitessStallTimeout = 15 * time.Second
 
-func vitessPendingCopyClock(pending map[string]bool, now time.Time) map[string]time.Time {
-	seen := make(map[string]time.Time, len(pending))
-	for shard := range pending {
+func vitessShardClock(shards []string, now time.Time) map[string]time.Time {
+	seen := make(map[string]time.Time, len(shards))
+	for _, shard := range shards {
 		seen[shard] = now
 	}
 	return seen
 }
 
-func vitessStalledCopyShards(seen map[string]time.Time, pending map[string]bool, now time.Time, timeout time.Duration) []string {
+func vitessStalledShards(seen map[string]time.Time, waiting map[string]bool, now time.Time, timeout time.Duration) []string {
 	var stalled []string
-	for shard := range pending {
+	for shard := range waiting {
 		if now.Sub(seen[shard]) >= timeout {
 			stalled = append(stalled, shard)
 		}
@@ -882,6 +902,34 @@ func vitessCaughtUp(latest *binlogdatapb.VGtid, stopByShard map[string]string, k
 		}
 	}
 	return true
+}
+
+// vitessShardsBehind lists shards whose latest position is comparable to the
+// stop boundary but does not yet contain it. Shards without a parseable
+// position are not reported: they are what the idle-heartbeat stop is for.
+func vitessShardsBehind(latest *binlogdatapb.VGtid, stopByShard map[string]string, keyspace string) []string {
+	posByShard := make(map[string]string, len(latest.GetShardGtids()))
+	for _, sg := range latest.GetShardGtids() {
+		if sg.GetKeyspace() == keyspace {
+			posByShard[sg.GetShard()] = sg.GetGtid()
+		}
+	}
+	var behind []string
+	for shard, stop := range stopByShard {
+		pos, err := vreplication.DecodePosition(posByShard[shard])
+		if err != nil || pos.IsZero() {
+			continue
+		}
+		stopPos, err := vreplication.DecodePosition(stop)
+		if err != nil || stopPos.IsZero() {
+			continue
+		}
+		if !pos.AtLeast(stopPos) {
+			behind = append(behind, shard)
+		}
+	}
+	slices.Sort(behind)
+	return behind
 }
 
 // peekVitessPositions opens a short-lived VStream at the special "current"

@@ -277,23 +277,43 @@ func TestVitessPendingCopyAfterRestart(t *testing.T) {
 	}
 }
 
-// Stalls are judged per pending shard so steady traffic from shards that
-// finished copying cannot hide a silent one.
-func TestVitessStalledCopyShards(t *testing.T) {
+// Stalls are judged per shard so steady traffic from shards the stream is not
+// waiting on cannot hide a silent one.
+func TestVitessStalledShards(t *testing.T) {
 	start := time.Unix(1000, 0)
-	pending := map[string]bool{"-80": true, "80-": true}
-	seen := vitessPendingCopyClock(pending, start)
+	seen := vitessShardClock([]string{"-80", "80-"}, start)
 	seen["80-"] = start.Add(14 * time.Second)
+	waiting := map[string]bool{"-80": true, "80-": true}
 
-	if got := vitessStalledCopyShards(seen, pending, start.Add(14*time.Second), 15*time.Second); len(got) != 0 {
+	if got := vitessStalledShards(seen, waiting, start.Add(14*time.Second), 15*time.Second); len(got) != 0 {
 		t.Errorf("no shard has been silent for the timeout yet: %v", got)
 	}
-	if got := vitessStalledCopyShards(seen, pending, start.Add(15*time.Second), 15*time.Second); !slices.Equal(got, []string{"-80"}) {
+	if got := vitessStalledShards(seen, waiting, start.Add(15*time.Second), 15*time.Second); !slices.Equal(got, []string{"-80"}) {
 		t.Errorf("only the silent shard should be stalled: %v", got)
 	}
-	delete(pending, "-80")
-	if got := vitessStalledCopyShards(seen, pending, start.Add(time.Minute), 15*time.Second); !slices.Equal(got, []string{"80-"}) {
-		t.Errorf("shards no longer pending must be ignored: %v", got)
+	delete(waiting, "-80")
+	if got := vitessStalledShards(seen, waiting, start.Add(time.Minute), 15*time.Second); !slices.Equal(got, []string{"80-"}) {
+		t.Errorf("shards the stream is not waiting on must be ignored: %v", got)
+	}
+}
+
+// Only shards with a comparable position short of the boundary count as
+// behind; an unknown position is what the idle-heartbeat stop handles.
+func TestVitessShardsBehind(t *testing.T) {
+	stop := map[string]string{
+		"-40":   "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-42",
+		"40-80": "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-42",
+		"80-c0": "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-42",
+		"c0-":   "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-42",
+	}
+	latest := &binlogdatapb.VGtid{ShardGtids: []*binlogdatapb.ShardGtid{
+		{Keyspace: "vtdb", Shard: "-40", Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-39"},
+		{Keyspace: "vtdb", Shard: "40-80", Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-50"},
+		{Keyspace: "vtdb", Shard: "80-c0", Gtid: ""},
+		{Keyspace: "other", Shard: "c0-", Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-1"},
+	}}
+	if got := vitessShardsBehind(latest, stop, "vtdb"); !slices.Equal(got, []string{"-40"}) {
+		t.Errorf("only the shard with a known position short of the boundary is behind: %v", got)
 	}
 }
 
