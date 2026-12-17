@@ -65,22 +65,30 @@ func (d *fencedAppendDestination) WriteParallel(ctx context.Context, records <-c
 	return nil
 }
 
-// unconditionalTruncateOnly, embedded at the same depth as
-// *cdcStateDestination, makes TruncateCDCTableIfIncarnation ambiguous and so
-// removes it from the method set.
-type unconditionalTruncateOnly struct{}
-
-func (unconditionalTruncateOnly) TruncateCDCTableIfIncarnation(context.Context, string, string) error {
-	panic("not reachable: ambiguous selector")
+// unconditionalTruncateAppendDestination truncates only unconditionally, like
+// destinations without CDCConditionalTruncater.
+type unconditionalTruncateAppendDestination struct {
+	*truncateCapableDestination
+	writeIncarnations []string
 }
 
-type unconditionalTruncateWrapper struct {
-	unconditionalTruncateOnly
+func (d *unconditionalTruncateAppendDestination) WriteParallel(ctx context.Context, records <-chan source.RecordBatchResult, opts destination.WriteOptions) error {
+	d.mu.Lock()
+	d.writeIncarnations = append(d.writeIncarnations, opts.CDCExpectedIncarnation)
+	d.mu.Unlock()
+	return d.truncateCapableDestination.WriteParallel(ctx, records, opts)
 }
 
-type unfencedTruncateAppendDestination struct {
-	*fencedAppendDestination
-	unconditionalTruncateWrapper
+// beforeReadSource runs a hook when the strategy starts reading, after the
+// destination has been prepared and bound.
+type beforeReadSource struct {
+	*fakeSourceTable
+	beforeRead func()
+}
+
+func (s *beforeReadSource) Read(ctx context.Context, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
+	s.beforeRead()
+	return s.fakeSourceTable.Read(ctx, opts)
 }
 
 func managedCDCAppendJob(t *testing.T, dest destination.Destination, state *cdcStateDestination) (*IngestionJob, *fakeSourceTable) {
@@ -128,14 +136,8 @@ func TestAppendStrategyFencesManagedCDCTruncateAndWrite(t *testing.T) {
 func TestAppendStrategyRefusesManagedCDCWriteIntoReplacedTarget(t *testing.T) {
 	dest := &fencedAppendDestination{cdcStateDestination: newCDCStateDestination()}
 	job, src := managedCDCAppendJob(t, dest, dest.cdcStateDestination)
-	batch := intStringRecordBatch(t, "id", []int64{1}, "name", []string{"a"})
-	ch := make(chan source.RecordBatchResult)
-	go func() {
-		defer close(ch)
-		dest.replaceTarget(job.Config.DestTable)
-		ch <- source.RecordBatchResult{Batch: batch}
-	}()
-	src.readCh = ch
+	src.readCh = mustClosedRecords(source.RecordBatchResult{Batch: intStringRecordBatch(t, "id", []int64{1}, "name", []string{"a"})})
+	job.Table = &beforeReadSource{fakeSourceTable: src, beforeRead: func() { dest.replaceTarget(job.Config.DestTable) }}
 
 	err := (&AppendStrategy{}).Execute(t.Context(), job)
 	require.ErrorContains(t, err, "physical incarnation changed")
@@ -143,15 +145,16 @@ func TestAppendStrategyRefusesManagedCDCWriteIntoReplacedTarget(t *testing.T) {
 }
 
 func TestAppendStrategyManagedCDCWithoutConditionalTruncateKeepsOldPath(t *testing.T) {
-	inner := &fencedAppendDestination{cdcStateDestination: newCDCStateDestination()}
-	dest := &unfencedTruncateAppendDestination{fencedAppendDestination: inner}
+	state := newCDCStateDestination()
+	dest := &unconditionalTruncateAppendDestination{truncateCapableDestination: &truncateCapableDestination{fakeDestination: state.fakeDestination}}
 	require.False(t, destination.SupportsCDCConditionalTruncate(dest))
-	job, src := managedCDCAppendJob(t, dest, inner.cdcStateDestination)
+	job, src := managedCDCAppendJob(t, dest, state)
 	src.readCh = truncatingRecords(t)
 
 	require.NoError(t, (&AppendStrategy{}).Execute(t.Context(), job))
-	require.Equal(t, []string{job.Config.DestTable}, inner.truncateCalls)
-	for _, got := range inner.writeIncarnations {
+	require.Equal(t, []string{job.Config.DestTable}, state.truncateCalls)
+	require.Len(t, dest.writeIncarnations, 2)
+	for _, got := range dest.writeIncarnations {
 		require.Empty(t, got)
 	}
 }
