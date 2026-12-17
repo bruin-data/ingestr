@@ -80,6 +80,7 @@ The `write_strategy` value only affects how data is loaded; it is independent of
 
 - **Type mapping (destination)**: Fabric does not support a number of SQL Server types. Strings are written as `VARCHAR` (UTF-8) and timestamps as `DATETIME2(6)`; timezone-aware timestamps are stored as their UTC instant (Fabric has no `DATETIMEOFFSET`).
 - **Primary keys** are created as `NONCLUSTERED ... NOT ENFORCED`, as required by Fabric.
-- **Replace strategy** writes directly to the target table (drop and recreate) rather than performing an atomic staging-table swap, since the warehouse stages data in a separate schema.
+- **Replace strategy** loads a staging table and swaps it into place in a single transaction, so a failed load leaves the existing table intact.
+- **Managed CDC targets** must be in the warehouse named in the destination URI, because target claims and run leases live there. A three-part target in another warehouse, such as `--dest-table other_wh.dbo.orders`, is rejected at startup with `fabric managed CDC target ... must be in the connected warehouse ...`. Connect to the target's warehouse instead.
 - **Schema evolution** can add new (nullable) columns; changing an existing column's type is not performed.
 - The default warehouse collation is case-sensitive (`Latin1_General_100_BIN2_UTF8`), so string-keyed merges and joins are case-sensitive.
