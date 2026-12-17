@@ -123,7 +123,11 @@ func TestWriteBatch_FencesAppendsToExpectedIncarnation(t *testing.T) {
 		close(ch)
 		return ch
 	}
-	guardedInsert := `(?s)INSERT INTO "iceberg"."analytics"."events" \("id", "_cdc_lsn"\)\s+SELECT "id", "_cdc_lsn" FROM \(VALUES .*\) AS __ingestr_rows \("id", "_cdc_lsn"\)\s+WHERE CASE WHEN EXISTS \(SELECT 1 FROM system.metadata.table_comments .*'` + trinoIncarnationCommentPrefix + marker + `'\) THEN TRUE ELSE CAST\(concat\('` + trinoCDCIncarnationGuardSentinel
+	guardedInsert := `(?s)INSERT INTO "iceberg"."analytics"."events" \("id", "_cdc_lsn"\)\s+SELECT "id", "_cdc_lsn" FROM \(VALUES .*\) AS __ingestr_rows \("id", "_cdc_lsn"\)\s+WHERE CASE WHEN EXISTS \(SELECT 1 FROM system.metadata.table_comments .*'` + trinoIncarnationCommentPrefix + marker + `'\) AND \(CASE WHEN .*"events\$refs" WHERE name = 'main' AND snapshot_id = 501.* THEN TRUE ELSE CAST\(concat\('` + trinoCDCIncarnationGuardSentinel
+	expectSnapshot := func(mock sqlmock.Sqlmock) {
+		mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."events\$refs"`).
+			WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(int64(501)))
+	}
 
 	t.Run("bound target receives guarded inserts", func(t *testing.T) {
 		t.Parallel()
@@ -134,6 +138,7 @@ func TestWriteBatch_FencesAppendsToExpectedIncarnation(t *testing.T) {
 
 		expectTargetLockAcquire(mock, "iceberg", "analytics", "events", "app-tok")
 		expectIncarnationLookup(mock, "iceberg", "analytics", "events", true, trinoIncarnationCommentPrefix+marker)
+		expectSnapshot(mock)
 		mock.ExpectExec(guardedInsert).WillReturnResult(sqlmock.NewResult(0, 2))
 		expectIncarnationLookup(mock, "iceberg", "analytics", "events", true, trinoIncarnationCommentPrefix+marker)
 		expectIncarnationLookup(mock, "iceberg", "analytics", "events", true, trinoIncarnationCommentPrefix+marker)
@@ -168,11 +173,32 @@ func TestWriteBatch_FencesAppendsToExpectedIncarnation(t *testing.T) {
 
 		expectTargetLockAcquire(mock, "iceberg", "analytics", "events", "app-tok3")
 		expectIncarnationLookup(mock, "iceberg", "analytics", "events", true, trinoIncarnationCommentPrefix+marker)
+		expectSnapshot(mock)
 		mock.ExpectExec(guardedInsert).WillReturnError(errors.New("Cannot cast '" + trinoCDCIncarnationGuardSentinel + ":x' to BOOLEAN"))
+		expectIncarnationLookup(mock, "iceberg", "analytics", "events", true, trinoIncarnationCommentPrefix+"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3")
 		expectTargetLockRelease(mock, "iceberg", "analytics", "events", "app-tok3")
 
 		err = d.WriteParallel(t.Context(), records(), destination.WriteOptions{Table: "analytics.events", CDCExpectedIncarnation: inc})
 		require.ErrorContains(t, err, "physical incarnation changed")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("successor commit after the snapshot read aborts the stale append", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics", newLeaseToken: deterministicTokenGen("app-tok4")}
+
+		expectTargetLockAcquire(mock, "iceberg", "analytics", "events", "app-tok4")
+		expectIncarnationLookup(mock, "iceberg", "analytics", "events", true, trinoIncarnationCommentPrefix+marker)
+		expectSnapshot(mock)
+		mock.ExpectExec(guardedInsert).WillReturnError(errors.New("Cannot cast '" + trinoCDCIncarnationGuardSentinel + ":x' to BOOLEAN"))
+		expectIncarnationLookup(mock, "iceberg", "analytics", "events", true, trinoIncarnationCommentPrefix+marker)
+		expectTargetLockRelease(mock, "iceberg", "analytics", "events", "app-tok4")
+
+		err = d.WriteParallel(t.Context(), records(), destination.WriteOptions{Table: "analytics.events", CDCExpectedIncarnation: inc})
+		require.ErrorContains(t, err, "snapshot changed concurrently before append")
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }

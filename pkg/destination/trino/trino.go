@@ -30,6 +30,7 @@ type TrinoDestination struct {
 	newIncarnationMarker    func() (string, error)
 	newRecoveryToken        func() (string, error)
 	afterSwapPrecheck       func()
+	beforeGuardedAppend     func()
 	atomicRecoveryEnabled   bool
 	atomicJournalTTL        time.Duration
 	atomicJournalRenewIv    time.Duration
@@ -231,6 +232,7 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 	guardPred := ""
 	verifyLocks := func() error { return nil }
 	var guardMarker string
+	var guardMeta trinoTargetMeta
 	if opts.CDCExpectedIncarnation != "" {
 		if err := source.ConnectorLeaseLoss(ctx); err != nil {
 			return err
@@ -248,6 +250,7 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 		catalog, schemaName, tableName = meta.catalog, meta.schemaName, meta.tableName
 		guardPred = trinoIncarnationExistsPredicate(meta.catalog, meta.schemaName, meta.tableName, marker)
 		guardMarker = marker
+		guardMeta = meta
 	}
 
 	var totalRows int64
@@ -289,6 +292,17 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 
 			insertSQL := buildInsertSQLWithValues(catalog, schemaName, tableName, columns, record, int(chunkStart), int(chunkEnd), d.jsonType)
 			if guardPred != "" {
+				// The snapshot is read before the lease check so a successor that commits after this
+				// writer's last check aborts the insert instead of having stale rows appended to it.
+				chunkPred := guardPred
+				snapGuard, err := d.trinoSnapshotAbortGuard(ctx, guardMeta)
+				if err != nil {
+					record.Release()
+					return err
+				}
+				if snapGuard != "" {
+					chunkPred += " AND " + snapGuard
+				}
 				if err := source.ConnectorLeaseLoss(ctx); err != nil {
 					record.Release()
 					return err
@@ -297,14 +311,20 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 					record.Release()
 					return err
 				}
-				insertSQL = buildGuardedInsertSQLWithValues(catalog, schemaName, tableName, columns, record, int(chunkStart), int(chunkEnd), d.jsonType, guardPred)
+				insertSQL = buildGuardedInsertSQLWithValues(catalog, schemaName, tableName, columns, record, int(chunkStart), int(chunkEnd), d.jsonType, chunkPred)
+				if d.beforeGuardedAppend != nil {
+					d.beforeGuardedAppend()
+				}
 			}
 
 			if _, err := d.db.ExecContext(ctx, insertSQL); err != nil {
 				config.LogFailedQuery(insertSQL, err)
 				record.Release()
 				if guardPred != "" && strings.Contains(err.Error(), trinoCDCIncarnationGuardSentinel) {
-					return fmt.Errorf("trino CDC target %q physical incarnation changed: %w", opts.Table, err)
+					if incErr := d.checkCDCIncarnation(ctx, opts.Table, opts.CDCExpectedIncarnation); incErr != nil {
+						return incErr
+					}
+					return fmt.Errorf("trino CDC target %q snapshot changed concurrently before append: %w", opts.Table, err)
 				}
 				return fmt.Errorf("failed to insert batch %d chunk %d-%d: %w", batchNum, chunkStart, chunkEnd, err)
 			}

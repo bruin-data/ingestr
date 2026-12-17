@@ -912,6 +912,17 @@ func TestTrinoCDCIntegration(t *testing.T) {
 		require.NoError(t, dest.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "iceberg"."cdc_it"."fenced_append_target"`).Scan(&appendCount))
 		require.Equal(t, 1, appendCount, "a replaced target must not receive fenced appends")
 
+		staleInc, _, err := dest.EnsureCDCTargetIncarnation(ctx, appendTarget)
+		require.NoError(t, err)
+		dest.beforeGuardedAppend = func() {
+			_ = dest.Exec(ctx, `DELETE FROM "iceberg"."cdc_it"."fenced_append_target"`)
+		}
+		err = dest.WriteParallel(ctx, appendRecords(43), destination.WriteOptions{Table: appendTarget, CDCExpectedIncarnation: staleInc})
+		dest.beforeGuardedAppend = nil
+		require.ErrorContains(t, err, "snapshot changed concurrently before append")
+		require.NoError(t, dest.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "iceberg"."cdc_it"."fenced_append_target"`).Scan(&appendCount))
+		require.Zero(t, appendCount, "a stale writer must not append on top of a successor's commit")
+
 		// 2. Inline SQL incarnation predicate leaves an externally replaced table completely untouched on truncate & merge.
 		guardTarget := "cdc_it.guard_target"
 		guardStage := "_bruin_staging.guard_stage"
