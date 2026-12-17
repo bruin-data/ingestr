@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -478,7 +479,7 @@ func (s *VitessCDCSource) streamVGroup(ctx context.Context, cc *grpc.ClientConn,
 	if err := openStream(startVGtid); err != nil {
 		return err
 	}
-	lastActivity := time.Now()
+	pendingSeen := vitessPendingCopyClock(copyPending, time.Now())
 
 	batchSize := mysqlCDCStreamBatchSize(opts)
 	buffers := make(map[string]*mysqlCDCChangeBuffer, len(targets))
@@ -586,8 +587,8 @@ func (s *VitessCDCSource) streamVGroup(ctx context.Context, cc *grpc.ClientConn,
 		}
 
 		for _, ev := range resp.Events {
-			if ev.Type != binlogdatapb.VEventType_HEARTBEAT {
-				lastActivity = time.Now()
+			if copyPending[ev.Shard] {
+				pendingSeen[ev.Shard] = time.Now()
 			}
 			switch ev.Type {
 			case binlogdatapb.VEventType_FIELD:
@@ -669,33 +670,54 @@ func (s *VitessCDCSource) streamVGroup(ctx context.Context, cc *grpc.ClientConn,
 			return flushBuffers(ctx)
 		}
 
-		// vtgate sends a heartbeat only when no shard delivered anything for a
-		// full interval, so a pending copy that yields nothing but heartbeats
-		// has stalled. That happens when a shard stream fails with a binlog
+		// A shard owing a copy sends events continuously: copy rows, and during
+		// catchup a GTID/COMMIT for every transaction, related or not. A silent
+		// one has stalled. That happens when its stream fails with a binlog
 		// error such as errno 1236: vtgate then excludes the shard's tablet for
 		// the lifetime of the VStream and, with no other candidate, waits in its
-		// tablet picker forever without surfacing an error. Reopening the stream
-		// from the latest position gets a fresh tablet picker; the VGTID carries
-		// each shard's copy progress, so the copy resumes where it stopped.
-		if idleHeartbeat && len(copyPending) > 0 && len(txnRows) == 0 && time.Since(lastActivity) >= vitessCopyStallTimeout {
+		// tablet picker forever without surfacing an error. Responses keep
+		// arriving at least every heartbeat interval, so the check runs here.
+		// Reopening the stream from the latest position gets a fresh tablet
+		// picker; the VGTID carries each shard's copy progress, so the copy
+		// resumes where it stopped.
+		if stalled := vitessStalledCopyShards(pendingSeen, copyPending, time.Now(), vitessCopyStallTimeout); len(stalled) > 0 && len(txnRows) == 0 {
 			restartFrom := latestVGtid
 			if restartFrom == nil {
 				restartFrom = startVGtid
 			}
 			copyPending = vitessPendingCopyAfterRestart(copyPending, restartFrom)
-			config.Debug("[SOURCE] Vitess CDC: copy stalled for %v with shards %v pending; reopening VStream", time.Since(lastActivity).Round(time.Second), copyPending)
+			config.Debug("[SOURCE] Vitess CDC: copy stalled on shards %v; reopening VStream with shards %v pending", stalled, copyPending)
 			if err := openStream(restartFrom); err != nil {
 				return err
 			}
-			lastActivity = time.Now()
+			pendingSeen = vitessPendingCopyClock(copyPending, time.Now())
 		}
 		idleHeartbeat = false
 	}
 }
 
-// vitessCopyStallTimeout is how long a pending copy may go without any event
-// other than vtgate heartbeats before the VStream is reopened.
+// vitessCopyStallTimeout is how long a shard owing a copy may go without
+// delivering any event before the VStream is reopened.
 var vitessCopyStallTimeout = 15 * time.Second
+
+func vitessPendingCopyClock(pending map[string]bool, now time.Time) map[string]time.Time {
+	seen := make(map[string]time.Time, len(pending))
+	for shard := range pending {
+		seen[shard] = now
+	}
+	return seen
+}
+
+func vitessStalledCopyShards(seen map[string]time.Time, pending map[string]bool, now time.Time, timeout time.Duration) []string {
+	var stalled []string
+	for shard := range pending {
+		if now.Sub(seen[shard]) >= timeout {
+			stalled = append(stalled, shard)
+		}
+	}
+	slices.Sort(stalled)
+	return stalled
+}
 
 // vitessPendingCopyAfterRestart narrows the shards still owing a copy to those
 // whose restart position will make VStream copy again: a shard that has not

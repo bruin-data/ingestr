@@ -1,8 +1,10 @@
 package mysql
 
 import (
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/schema"
@@ -272,6 +274,26 @@ func TestVitessPendingCopyAfterRestart(t *testing.T) {
 	}})
 	if len(got) != 2 || !got["-40"] || !got["40-80"] {
 		t.Errorf("only unstarted and mid-copy shards that were pending should stay pending: %v", got)
+	}
+}
+
+// Stalls are judged per pending shard so steady traffic from shards that
+// finished copying cannot hide a silent one.
+func TestVitessStalledCopyShards(t *testing.T) {
+	start := time.Unix(1000, 0)
+	pending := map[string]bool{"-80": true, "80-": true}
+	seen := vitessPendingCopyClock(pending, start)
+	seen["80-"] = start.Add(14 * time.Second)
+
+	if got := vitessStalledCopyShards(seen, pending, start.Add(14*time.Second), 15*time.Second); len(got) != 0 {
+		t.Errorf("no shard has been silent for the timeout yet: %v", got)
+	}
+	if got := vitessStalledCopyShards(seen, pending, start.Add(15*time.Second), 15*time.Second); !slices.Equal(got, []string{"-80"}) {
+		t.Errorf("only the silent shard should be stalled: %v", got)
+	}
+	delete(pending, "-80")
+	if got := vitessStalledCopyShards(seen, pending, start.Add(time.Minute), 15*time.Second); !slices.Equal(got, []string{"80-"}) {
+		t.Errorf("shards no longer pending must be ignored: %v", got)
 	}
 }
 
