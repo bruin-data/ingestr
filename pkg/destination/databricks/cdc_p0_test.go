@@ -470,3 +470,38 @@ func TestCDCMergeMatchesNullableKeysNullSafely(t *testing.T) {
 		assert.Contains(t, sql, "\nON target.`tenant` <=> source.`tenant` AND target.`id` <=> source.`id`\n")
 	}
 }
+
+func TestManagedCDCAppendTruncateBoundaryIsFenced(t *testing.T) {
+	ctx := context.Background()
+	expected := destination.CDCTargetKey("main", "analytics", "orders", "uuid-orig")
+	truncateOnly := func() <-chan source.RecordBatchResult {
+		ch := make(chan source.RecordBatchResult, 1)
+		ch <- source.RecordBatchResult{Truncate: true}
+		close(ch)
+		return ch
+	}
+	opts := destination.WriteOptions{
+		Table:                  "analytics.orders",
+		Schema:                 &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}},
+		CDCExpectedIncarnation: expected,
+	}
+
+	uc := newMockUCState(map[string]mockUCTable{liveOrdersRef: {id: "uuid-orig", rows: 10}})
+	dest, stmts := newTestDatabricksDestination(t, uc.handle)
+	require.True(t, destination.SupportsCDCConditionalTruncate(dest))
+	truncated, err := destination.WriteWithTruncateBoundaries(ctx, dest, truncateOnly(), opts)
+	require.NoError(t, err)
+	assert.True(t, truncated)
+	tbl, _ := uc.getTable(liveOrdersRef)
+	assert.Equal(t, 0, tbl.rows)
+	for _, stmt := range *stmts {
+		assert.False(t, strings.HasPrefix(stmt, "TRUNCATE TABLE"), "the source TRUNCATE must go through the fenced path: %s", stmt)
+	}
+
+	replaced := newMockUCState(map[string]mockUCTable{liveOrdersRef: {id: "uuid-replacement", rows: 7}})
+	dest2, _ := newTestDatabricksDestination(t, replaced.handle)
+	_, err = destination.WriteWithTruncateBoundaries(ctx, dest2, truncateOnly(), opts)
+	require.Error(t, err)
+	tbl, _ = replaced.getTable(liveOrdersRef)
+	assert.Equal(t, 7, tbl.rows, "a replaced target must not be truncated by a stale append")
+}
