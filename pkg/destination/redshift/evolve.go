@@ -11,10 +11,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schemaevolution"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const cdcEvolutionJournalTableName = "cdc_evolution_journal"
@@ -197,16 +199,23 @@ func (d *RedshiftDestination) recoverInterruptedSchemaEvolutions(ctx context.Con
 	if db == nil {
 		return nil
 	}
-	exists, err := tableExists(ctx, db, defaultManagedStagingSchema, cdcEvolutionJournalTableName)
+	access, err := evolutionJournalAccessFor(ctx, db)
 	if err != nil {
 		return err
 	}
-	if !exists {
+	if !access.canRead || !access.canDelete {
+		if access.exists {
+			config.Debug("[DEST] Skipping Redshift schema evolution recovery: current user cannot read and delete from the shared journal")
+		}
 		return nil
 	}
 
 	journalRef := quoteTable(defaultManagedStagingSchema, cdcEvolutionJournalTableName)
 	if err := ensureEvolutionJournalColumns(ctx, db, journalRef); err != nil {
+		if isInsufficientPrivilege(err) {
+			config.Debug("[DEST] Skipping Redshift schema evolution recovery: %v", err)
+			return nil
+		}
 		return err
 	}
 	rows, err := db.Query(ctx, fmt.Sprintf(
@@ -236,6 +245,10 @@ func (d *RedshiftDestination) recoverInterruptedSchemaEvolutions(ctx context.Con
 			continue
 		}
 		if err := d.recoverJournalEntry(ctx, entry); err != nil {
+			if isInsufficientPrivilege(err) {
+				config.Debug("[DEST] Skipping Redshift schema evolution recovery for %s.%s: %v", entry.targetSchema, entry.targetTable, err)
+				continue
+			}
 			return err
 		}
 	}
@@ -653,12 +666,43 @@ func (d *RedshiftDestination) SupportsColumnTypeChanges() bool {
 // evolution journal entry still maps it to a guard table holding the original
 // data: creating a fresh table under the original name would publish an empty
 // target and make recovery abandon the guarded original.
-func ensureNoPendingEvolution(ctx context.Context, queryer redshiftQueryer, schemaName, tableName string) error {
+// evolutionJournalAccess describes what the current user may do with the
+// journal. The journal is shared by every user writing to the cluster, so
+// loads by users without access to it must not depend on it.
+type evolutionJournalAccess struct {
+	exists    bool
+	canRead   bool
+	canDelete bool
+}
+
+func evolutionJournalAccessFor(ctx context.Context, queryer redshiftQueryer) (evolutionJournalAccess, error) {
+	var access evolutionJournalAccess
 	exists, err := tableExists(ctx, queryer, defaultManagedStagingSchema, cdcEvolutionJournalTableName)
+	if err != nil || !exists {
+		return access, err
+	}
+	access.exists = true
+	journalRef := quoteTable(defaultManagedStagingSchema, cdcEvolutionJournalTableName)
+	if err := queryer.QueryRow(ctx,
+		`SELECT has_table_privilege($1, 'SELECT'), has_table_privilege($1, 'DELETE')`,
+		journalRef,
+	).Scan(&access.canRead, &access.canDelete); err != nil {
+		return access, fmt.Errorf("failed to check privileges on Redshift schema evolution journal %s: %w", journalRef, err)
+	}
+	return access, nil
+}
+
+func isInsufficientPrivilege(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42501"
+}
+
+func ensureNoPendingEvolution(ctx context.Context, queryer redshiftQueryer, schemaName, tableName string) error {
+	access, err := evolutionJournalAccessFor(ctx, queryer)
 	if err != nil {
 		return err
 	}
-	if !exists {
+	if !access.canRead {
 		return nil
 	}
 	journalRef := quoteTable(defaultManagedStagingSchema, cdcEvolutionJournalTableName)

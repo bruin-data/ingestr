@@ -82,6 +82,8 @@ type fakeRedshiftDB struct {
 	caseSensitiveIDs bool
 	foldRenameNames  bool
 	schemas          map[string]bool
+	journalNoSelect  bool
+	journalNoDelete  bool
 }
 
 func newFakeRedshiftDB() *fakeRedshiftDB {
@@ -285,6 +287,9 @@ func (f *fakeRedshiftDB) QueryRow(_ context.Context, sql string, args ...any) re
 	switch {
 	case strings.Contains(sql, "FROM pg_catalog.pg_database"):
 		return &fakeRow{vals: []any{f.dbOID}}
+
+	case strings.Contains(sql, "has_table_privilege($1, 'SELECT'), has_table_privilege($1, 'DELETE')"):
+		return &fakeRow{vals: []any{!f.journalNoSelect, !f.journalNoDelete}}
 
 	case strings.Contains(sql, "FROM pg_catalog.pg_namespace WHERE nspname = $1"):
 		name := args[0].(string)
@@ -3158,4 +3163,65 @@ func TestRedshiftEnsureSchemaSkipsCreateForExistingSchema(t *testing.T) {
 		return pgconn.CommandTag{}, false, nil
 	}
 	require.NoError(t, dest.PrepareTable(ctx, destination.PrepareOptions{Table: "racing.orders", Schema: tableSchema}))
+}
+
+func TestRedshiftJournalWithoutAccessDoesNotBlockUnrelatedLoads(t *testing.T) {
+	ctx := t.Context()
+	tableSchema := &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}}
+	foreignEntry := func(db *fakeRedshiftDB) {
+		db.addTable("_bruin_staging", "cdc_evolution_journal", []schema.Column{{Name: "target_schema", DataType: schema.TypeString}}, nil)
+		guardOID := db.addTable("other", "__ingestr_evolve_foreign", []schema.Column{{Name: "id", DataType: schema.TypeInt64}}, nil)
+		db.evolutionJournal = []fakeEvolutionJournalRow{{
+			targetSchema:        "other",
+			targetTable:         "orders",
+			guardTable:          "__ingestr_evolve_foreign",
+			expectedIncarnation: fmt.Sprintf("42:%d", guardOID),
+			ownerToken:          "dead",
+			expiresAt:           db.now.Add(-time.Second),
+			createdAt:           db.now,
+		}}
+	}
+	readsJournal := func(db *fakeRedshiftDB) bool {
+		for _, sql := range db.execLog {
+			if strings.Contains(sql, `"cdc_evolution_journal" WHERE`) || strings.Contains(sql, `ALTER TABLE "_bruin_staging"."cdc_evolution_journal"`) {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("unreadable journal", func(t *testing.T) {
+		d, db := newConnectedFakeRedshift()
+		foreignEntry(db)
+		db.journalNoSelect = true
+		db.journalNoDelete = true
+		require.NoError(t, d.PrepareTable(ctx, destination.PrepareOptions{Table: "mine.orders", Schema: tableSchema}))
+		require.False(t, readsJournal(db), "a user without journal access must not query or migrate it")
+		require.Len(t, db.evolutionJournal, 1)
+	})
+
+	t.Run("read-only journal", func(t *testing.T) {
+		d, db := newConnectedFakeRedshift()
+		foreignEntry(db)
+		db.journalNoDelete = true
+		require.NoError(t, d.PrepareTable(ctx, destination.PrepareOptions{Table: "mine.orders", Schema: tableSchema}))
+		require.Len(t, db.evolutionJournal, 1)
+		err := d.PrepareTable(ctx, destination.PrepareOptions{Table: "other.orders", Schema: tableSchema})
+		require.ErrorContains(t, err, "mid schema evolution", "readable journals still guard their own targets")
+	})
+
+	t.Run("guard owned by another user", func(t *testing.T) {
+		d, db := newConnectedFakeRedshift()
+		foreignEntry(db)
+		db.execHook = func(sql string, _ []any, _ bool) (pgconn.CommandTag, bool, error) {
+			if strings.TrimSpace(sql) == `LOCK "other"."__ingestr_evolve_foreign"` {
+				return pgconn.CommandTag{}, true, &pgconn.PgError{Code: "42501", Message: "permission denied for relation __ingestr_evolve_foreign"}
+			}
+			return pgconn.CommandTag{}, false, nil
+		}
+		require.NoError(t, d.PrepareTable(ctx, destination.PrepareOptions{Table: "mine.orders", Schema: tableSchema}))
+		require.Len(t, db.evolutionJournal, 1, "an entry the user cannot recover stays for its owner")
+		_, guardStill := db.tables["other.__ingestr_evolve_foreign"]
+		require.True(t, guardStill)
+	})
 }
