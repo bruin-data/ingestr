@@ -399,14 +399,24 @@ func (d *DatabricksDestination) SwapTable(ctx context.Context, opts destination.
 		defer d.fenceMu.Unlock()
 	}
 
+	targetCat, targetSchema, targetName := d.parseTableParts(opts.TargetTable)
+
 	physicalStaging := opts.StagingTable
 	if copied, ok := d.takePreparedSwap(opts.StagingTable); ok {
+		physicalStaging = copied
+		defer d.dropQuietly(ctx, copied)
+	} else if origCat, _, _ := d.parseTableParts(opts.StagingTable); !fenced && !strings.EqualFold(origCat, targetCat) {
+		// Unity Catalog cannot rename a table across catalogs, so a staging
+		// table placed in another catalog is copied next to the target first.
+		copied, err := d.copySwapStaging(ctx, opts.StagingTable, targetCat, targetSchema, targetName)
+		if err != nil {
+			return err
+		}
 		physicalStaging = copied
 		defer d.dropQuietly(ctx, copied)
 	}
 
 	stageCat, stageSchema, stageName := d.parseTableParts(physicalStaging)
-	targetCat, targetSchema, targetName := d.parseTableParts(opts.TargetTable)
 
 	stagingFull := quoteTableParts(stageCat, stageSchema, stageName)
 	targetFull := quoteTableParts(targetCat, targetSchema, targetName)
