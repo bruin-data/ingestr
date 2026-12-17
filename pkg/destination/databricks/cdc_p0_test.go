@@ -505,3 +505,25 @@ func TestManagedCDCAppendTruncateBoundaryIsFenced(t *testing.T) {
 	tbl, _ = replaced.getTable(liveOrdersRef)
 	assert.Equal(t, 7, tbl.rows, "a replaced target must not be truncated by a stale append")
 }
+
+func TestSwapTableCopiesCrossCatalogStagingForOrdinaryReplace(t *testing.T) {
+	ctx := context.Background()
+	otherStagingRef := "`other_cat`.`scratch`.`stg_orders`"
+	uc := newMockUCState(map[string]mockUCTable{
+		liveOrdersRef:   {id: "uuid-orig", rows: 10},
+		otherStagingRef: {id: "uuid-stg", rows: 50},
+	})
+	dest, stmts := newTestDatabricksDestination(t, uc.handle)
+
+	require.NoError(t, dest.SwapTable(ctx, destination.SwapOptions{
+		TargetTable:  "analytics.orders",
+		StagingTable: "other_cat.scratch.stg_orders",
+	}))
+	for _, stmt := range *stmts {
+		assert.False(t, strings.HasPrefix(stmt, "ALTER TABLE "+otherStagingRef+" RENAME TO "), "cross-catalog rename is unsupported: %s", stmt)
+	}
+	tbl, ok := uc.getTable(liveOrdersRef)
+	require.True(t, ok)
+	assert.NotEqual(t, "uuid-orig", tbl.id, "the target must be replaced by the copied staging table")
+	assert.Contains(t, strings.Join(*stmts, "\n"), "CREATE TABLE `main`.`analytics`.`orders_swap_")
+}
