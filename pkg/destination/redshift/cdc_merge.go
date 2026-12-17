@@ -246,14 +246,19 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 		}
 	}
 
+	internal := internalAliasPrefix(allColumns)
+	qRN := destination.QuoteIdentifier(internal + "_rn")
+
 	orderOverall := destination.CDCLatestOverallOrderBy(destination.QuoteIdentifier)
 	latestAllCTE := fmt.Sprintf(
-		`latest_all AS (SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s) AS "__ingestr_rn" FROM %s) AS "_ingestr_ranked_all" WHERE "__ingestr_rn" = 1)`,
+		`latest_all AS (SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s) AS %s FROM %s) AS "_ingestr_ranked_all" WHERE %s = 1)`,
 		strings.Join(allQuoted, ", "),
 		strings.Join(allQuoted, ", "),
 		pkList,
 		orderOverall,
+		qRN,
 		stagingRef,
+		qRN,
 	)
 	if opts.StagingPrimaryKeysUnique && !hasUnchanged {
 		latestAllCTE = fmt.Sprintf(
@@ -264,13 +269,15 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 	}
 
 	latestActiveCTE := fmt.Sprintf(
-		`latest_active AS (SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s DESC) AS "__ingestr_rn" FROM %s WHERE %s = false) AS "_ingestr_ranked_active" WHERE "__ingestr_rn" = 1)`,
+		`latest_active AS (SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s DESC) AS %s FROM %s WHERE %s = false) AS "_ingestr_ranked_active" WHERE %s = 1)`,
 		strings.Join(allQuoted, ", "),
 		strings.Join(allQuoted, ", "),
 		pkList,
 		qLSN,
+		qRN,
 		stagingRef,
 		qDeleted,
+		qRN,
 	)
 
 	var valueCTEs []string
@@ -289,14 +296,14 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 			bracketPat := sqlStringLiteral("[" + member)
 			commaPat := sqlStringLiteral("," + member)
 			cte := fmt.Sprintf(
-				`%s AS (SELECT %s, %s FROM (SELECT %s, %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s DESC) AS "__ingestr_rn" FROM %s WHERE %s = false AND CHARINDEX(%s, COALESCE(%s, '')) = 0 AND CHARINDEX(%s, COALESCE(%s, '')) = 0) AS "_ingestr_col_%d" WHERE "__ingestr_rn" = 1)`,
+				`%s AS (SELECT %s, %s FROM (SELECT %s, %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s DESC) AS %s FROM %s WHERE %s = false AND CHARINDEX(%s, COALESCE(%s, '')) = 0 AND CHARINDEX(%s, COALESCE(%s, '')) = 0) AS "_ingestr_col_%d" WHERE %s = 1)`,
 				destination.QuoteIdentifier(alias),
 				pkList, qCol,
-				pkList, qCol, pkList, qLSN,
+				pkList, qCol, pkList, qLSN, qRN,
 				stagingRef, qDeleted,
 				bracketPat, qUnchanged,
 				commaPat, qUnchanged,
-				i,
+				i, qRN,
 			)
 			valueCTEs = append(valueCTEs, cte)
 			qAlias := destination.QuoteIdentifier(alias)
@@ -326,8 +333,8 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 				sets = append(sets, fmt.Sprintf(
 					"%s = CASE WHEN %s.%s THEN %s.%s ELSE %s.%s END",
 					qCol,
-					srcAlias, destination.QuoteIdentifier(fmt.Sprintf("__ingestr_has_%d", idx)),
-					srcAlias, destination.QuoteIdentifier(fmt.Sprintf("__ingestr_val_%d", idx)),
+					srcAlias, destination.QuoteIdentifier(fmt.Sprintf("%s_has_%d", internal, idx)),
+					srcAlias, destination.QuoteIdentifier(fmt.Sprintf("%s_val_%d", internal, idx)),
 					targetRef, qCol,
 				))
 			} else {
@@ -373,8 +380,8 @@ func buildCDCMergeStatements(stagingRef, targetRef string, opts destination.Merg
 		for i, col := range payloadCols {
 			qAlias := destination.QuoteIdentifier(valueAliasByCol[col])
 			extras = append(extras,
-				fmt.Sprintf("(%s.%s IS NOT NULL) AS %s", qAlias, firstPKQuoted, destination.QuoteIdentifier(fmt.Sprintf("__ingestr_has_%d", i))),
-				fmt.Sprintf("%s.%s AS %s", qAlias, destination.QuoteIdentifier(col), destination.QuoteIdentifier(fmt.Sprintf("__ingestr_val_%d", i))),
+				fmt.Sprintf("(%s.%s IS NOT NULL) AS %s", qAlias, firstPKQuoted, destination.QuoteIdentifier(fmt.Sprintf("%s_has_%d", internal, i))),
+				fmt.Sprintf("%s.%s AS %s", qAlias, destination.QuoteIdentifier(col), destination.QuoteIdentifier(fmt.Sprintf("%s_val_%d", internal, i))),
 			)
 		}
 		selectList := prefixCols("la", allColumns)
@@ -525,4 +532,24 @@ func prefixCols(alias string, cols []string) string {
 		out[i] = alias + "." + destination.QuoteIdentifier(col)
 	}
 	return strings.Join(out, ", ")
+}
+
+// internalAliasPrefix returns a prefix for generated column aliases
+// (row numbers, per-column value flags) that no source column can collide
+// with, compared case-insensitively.
+func internalAliasPrefix(cols []string) string {
+	prefix := "__ingestr"
+	for {
+		clash := false
+		for _, col := range cols {
+			if strings.HasPrefix(foldRedshiftIdent(col), prefix) {
+				clash = true
+				break
+			}
+		}
+		if !clash {
+			return prefix
+		}
+		prefix += "_"
+	}
 }

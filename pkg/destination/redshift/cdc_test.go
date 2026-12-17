@@ -3057,3 +3057,15 @@ func TestRedshiftWriteReturnsInsertErrorWithoutDrainingSource(t *testing.T) {
 		t.Fatal("Write blocked draining an open source after an insert error")
 	}
 }
+
+func TestRedshiftCDCMergeInternalAliasesAvoidSourceColumns(t *testing.T) {
+	cols := []string{"id", "__ingestr_rn", "__ingestr_has_0", destination.CDCLSNColumn, destination.CDCDeletedColumn, destination.CDCSyncedAtColumn, destination.CDCUnchangedColsColumn}
+	for _, hard := range []bool{false, true} {
+		stmts := buildCDCMergeStatements(`"public"."stg"`, `"public"."dst"`, destination.MergeOptions{PrimaryKeys: []string{"id"}, Columns: cols, CDCHardDelete: hard})
+		joined := strings.Join(stmts, "\n")
+		require.NotContains(t, joined, `AS "__ingestr_rn"`)
+		require.NotContains(t, joined, `AS "__ingestr_has_0"`)
+		require.Contains(t, joined, `AS "__ingestr___rn"`)
+	}
+	require.Equal(t, "__ingestr", internalAliasPrefix([]string{"id", "name"}))
+}
