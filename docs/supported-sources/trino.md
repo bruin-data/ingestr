@@ -127,9 +127,10 @@ Managed CDC is built for the Iceberg connector. Other connectors that support `M
 - **Use one Trino identity per connector.** To recover an interrupted multi-table batch, ingestr waits until that batch's in-flight statements have left `system.runtime.queries`. Trino only shows a user the queries it is allowed to view. Run every ingestr writer for the same CDC targets as the same Trino user, or let those users view each other's queries.
 - **No outside writers.** Concurrent writes from other tools into a managed CDC target are not supported. On Iceberg, ingestr checks the table's snapshot refs (`$refs`) and aborts its own write if someone else committed in between. Catalogs without snapshot refs have no such check, so an outside write that lands during a batch or its recovery can be lost.
 - **When recovery refuses to roll back.** After an interrupted batch, the next run restores the batch's targets from their backups. It only does this when it can prove the current table is the batch's own publish. Otherwise it fails with `refusing to roll back Trino CDC target ...`, naming the target, the batch, the backup table and the journal table. To resolve it:
-  1. Compare the target with the backup named in the error (`_bruin_staging.__ingestr_cdc_bak_*`). Decide which rows are correct, and restore from the backup if the target should go back to its pre-batch state.
-  2. Delete the batch's rows from the journal named in the error: `DELETE FROM <catalog>._bruin_staging.__ingestr_cdc_batch_journal WHERE batch_id = '<batch id>'`. The backup is kept until you do this. Afterwards a later run drops it.
-  3. Rerun. Changes that were not committed are applied again.
+  1. List every target in the batch, not just the one named in the error. A multi-table batch stops at the first target it can't restore: `SELECT target_table, backup_name FROM <catalog>._bruin_staging.__ingestr_cdc_batch_journal WHERE batch_id = '<batch id>'`.
+  2. For each target, compare it with its backup (`_bruin_staging.<backup_name>`). Decide which rows are correct, and restore from the backup wherever the target should go back to its pre-batch state.
+  3. Only after every target is reconciled, delete the batch's journal rows: `DELETE FROM <catalog>._bruin_staging.__ingestr_cdc_batch_journal WHERE batch_id = '<batch id>'`. The backups are kept until you do this. Afterwards a later run drops them.
+  4. Rerun. Changes that were not committed are applied again.
 
 ## Data type handling
 Trino automatically handles most SQL data type conversions. When used as a destination:
