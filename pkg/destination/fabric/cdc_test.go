@@ -1755,3 +1755,59 @@ func TestManagedCDCTargetsMustBeInConnectedWarehouse(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "connected warehouse")
 }
+
+func TestManagedCDCAppendTruncateUsesFencedPath(t *testing.T) {
+	expected := destination.CDCTargetKey("", "55", "2026-01-01T00:00:00")
+
+	t.Run("source truncate on append is conditional", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		dest := &FabricDestination{db: db}
+		require.True(t, destination.SupportsCDCConditionalTruncate(dest))
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("dbo", "orders").
+			WillReturnRows(sqlmock.NewRows([]string{"object_id", "create_date"}).AddRow(int64(55), "2026-01-01T00:00:00"))
+		mock.ExpectExec(`TRUNCATE TABLE \[dbo\]\.\[orders\]`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("dbo", "orders").
+			WillReturnRows(sqlmock.NewRows([]string{"object_id", "create_date"}).AddRow(int64(55), "2026-01-01T00:00:00"))
+		mock.ExpectCommit()
+
+		require.NoError(t, destination.ApplyCDCTruncateIfIncarnation(t.Context(), dest, "dbo.orders", expected))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("replaced target is not truncated", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("dbo", "orders").
+			WillReturnRows(sqlmock.NewRows([]string{"object_id", "create_date"}).AddRow(int64(77), "2026-01-02T00:00:00"))
+		mock.ExpectRollback()
+
+		err = destination.ApplyCDCTruncateIfIncarnation(t.Context(), &FabricDestination{db: db}, "dbo.orders", expected)
+		require.ErrorContains(t, err, "physical incarnation changed")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("stale lease holder cannot truncate on append", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		dest := &FabricDestination{db: db}
+		newTestLease(dest)
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT TOP 1 \[token\] FROM \[_bruin_staging\]\.\[cdc_lease_test\]`).
+			WillReturnRows(sqlmock.NewRows([]string{"token"}).AddRow("token-b"))
+		mock.ExpectRollback()
+
+		err = destination.ApplyCDCTruncateIfIncarnation(t.Context(), dest, "dbo.orders", expected)
+		require.ErrorIs(t, err, source.ErrConnectorLeaseLost)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
