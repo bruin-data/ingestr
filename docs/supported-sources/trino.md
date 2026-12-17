@@ -117,7 +117,7 @@ The Hive connector supports multi-statement writes by default when `hive.single-
 
 The Iceberg connector does **not** support multi-statement writes in current Trino versions. Iceberg snapshot atomicity applies to each individual statement, not to a `DELETE` and `INSERT` spanning one Trino transaction. Iceberg and other unsupported connectors reject the operation with an error such as `Catalog only supports writes using autocommit`.
 
-`replace` uses `CREATE OR REPLACE TABLE`. On catalogs that don't support it, ingestr first tries a `DELETE` and `INSERT` in one transaction, which keeps the existing table and its schema. If the existing table's columns or types differ from the replacement, or the catalog doesn't support transactions or `DELETE`, ingestr instead drops the existing table and renames the staging table into place. That fallback is not atomic: readers can briefly see no table, and if the rename fails, the target stays missing until you rerun (the loaded data is still in the staging table).
+`replace` uses `CREATE OR REPLACE TABLE`. On catalogs that don't support it, ingestr first tries a `DELETE` and `INSERT` in one transaction, which keeps the existing table and its schema. If the existing table's columns or types differ from the replacement, or the catalog doesn't support transactions or `DELETE`, ingestr instead drops the existing table and renames the staging table into place. That fallback is not atomic: readers can briefly see no table. If the rename fails, the target stays missing and ingestr drops the staging table, so rerun the load from the source.
 
 ## CDC destination notes
 
