@@ -1,11 +1,13 @@
 package clickhouse
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/schemaevolution"
@@ -456,5 +458,554 @@ func TestFencedSwapTableUsesSingleAtomicStatement(t *testing.T) {
 		live, ok := cat.getTable("warehouse", "users")
 		require.True(t, ok)
 		require.Equal(t, "stage-new", live.tag)
+	})
+}
+
+func exchangeInPlace(c *mockCatalogConn, norm string) {
+	rest := strings.TrimPrefix(norm, "EXCHANGE TABLES ")
+	if idx := strings.Index(rest, " ON CLUSTER "); idx >= 0 {
+		rest = rest[:idx]
+	}
+	leftPart, rightPart, _ := strings.Cut(rest, " AND ")
+	lDB, lName := parseSimRef(leftPart)
+	rDB, rName := parseSimRef(rightPart)
+	lk, rk := simKey(lDB, lName), simKey(rDB, rName)
+	c.tables[lk], c.tables[rk] = c.tables[rk], c.tables[lk]
+}
+
+func TestMergeCDCTablesAtomicallyFailedExchangeThatTookEffect(t *testing.T) {
+	t.Parallel()
+
+	racing := &simTable{uuid: "cccc3333-3333-3333-3333-333333333333", modTime: "2026-01-01 00:02:00", tag: "racing-table"}
+
+	t.Run("lost response after a racing replacement keeps the racing table live", func(t *testing.T) {
+		t.Parallel()
+		cat, merges := twoTableCatalog()
+		var fired atomic.Bool
+		cat.beforeExec = func(norm string, c *mockCatalogConn) error {
+			if strings.HasPrefix(norm, "EXCHANGE TABLES ") && strings.Contains(norm, "`warehouse`.`users`") && fired.CompareAndSwap(false, true) {
+				c.mu.Lock()
+				cp := *racing
+				c.tables["warehouse.users"] = &cp
+				exchangeInPlace(c, norm)
+				c.mu.Unlock()
+				return errors.New("simulated lost response")
+			}
+			return nil
+		}
+		dest := &ClickHouseDestination{conn: cat, database: "warehouse"}
+		err := dest.MergeCDCTablesAtomically(t.Context(), merges)
+		require.ErrorContains(t, err, "simulated lost response")
+
+		live, ok := cat.getTable("warehouse", "users")
+		require.True(t, ok)
+		require.Equal(t, "racing-table", live.tag, "the table a concurrent writer published must end up live, not dropped")
+		requireOriginal(t, cat, "orders", "22222222-2222-2222-2222-222222222222", "orders-orig")
+		require.Empty(t, shadowTables(cat))
+	})
+
+	t.Run("lost response without a race restores the original", func(t *testing.T) {
+		t.Parallel()
+		cat, merges := twoTableCatalog()
+		var fired atomic.Bool
+		cat.beforeExec = func(norm string, c *mockCatalogConn) error {
+			if strings.HasPrefix(norm, "EXCHANGE TABLES ") && strings.Contains(norm, "`warehouse`.`users`") && fired.CompareAndSwap(false, true) {
+				c.mu.Lock()
+				exchangeInPlace(c, norm)
+				c.mu.Unlock()
+				return errors.New("simulated lost response")
+			}
+			return nil
+		}
+		dest := &ClickHouseDestination{conn: cat, database: "warehouse"}
+		err := dest.MergeCDCTablesAtomically(t.Context(), merges)
+		require.ErrorContains(t, err, "simulated lost response")
+		requireOriginal(t, cat, "users", "11111111-1111-1111-1111-111111111111", "users-orig")
+		requireOriginal(t, cat, "orders", "22222222-2222-2222-2222-222222222222", "orders-orig")
+		require.Empty(t, shadowTables(cat))
+	})
+
+	t.Run("a foreign table at the shadow name after a failed exchange is kept", func(t *testing.T) {
+		t.Parallel()
+		cat, merges := twoTableCatalog()
+		var fired atomic.Bool
+		cat.beforeExec = func(norm string, c *mockCatalogConn) error {
+			if strings.HasPrefix(norm, "EXCHANGE TABLES ") && strings.Contains(norm, "`warehouse`.`users`") && fired.CompareAndSwap(false, true) {
+				c.mu.Lock()
+				exchangeInPlace(c, norm)
+				cp := *racing
+				c.tables["warehouse.users"] = &cp
+				c.mu.Unlock()
+				return errors.New("simulated lost response")
+			}
+			return nil
+		}
+		dest := &ClickHouseDestination{conn: cat, database: "warehouse"}
+		err := dest.MergeCDCTablesAtomically(t.Context(), merges)
+		require.ErrorContains(t, err, "is not this run's shadow and is kept")
+		var kept bool
+		for _, tbl := range shadowTables(cat) {
+			if tbl.tag == "users-orig" {
+				kept = true
+			}
+		}
+		require.True(t, kept, "a table this run cannot identify must not be dropped")
+	})
+}
+
+type queryRowHookConn struct {
+	*mockCatalogConn
+	hook func(c *mockCatalogConn, query string, args []any)
+}
+
+func (c *queryRowHookConn) QueryRow(ctx context.Context, query string, args ...any) driver.Row {
+	c.hook(c.mockCatalogConn, query, args)
+	return c.mockCatalogConn.QueryRow(ctx, query, args...)
+}
+
+func TestFencedSwapRevertNeverDisplacesARacingReplacement(t *testing.T) {
+	t.Parallel()
+
+	targetUUID := "aaaa1111-1111-1111-1111-111111111111"
+	stagingUUID := "bbbb2222-2222-2222-2222-222222222222"
+	stageInc := destination.CDCTargetKey("_bruin_staging", "users_stage", stagingUUID)
+	resultInc := destination.CDCTargetKey("warehouse", "users", stagingUUID)
+
+	replaceTargetAfter := func(prefix string) func(c *mockCatalogConn, query string, args []any) {
+		var swapped, fired atomic.Bool
+		return func(c *mockCatalogConn, query string, args []any) {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if !swapped.Load() {
+				for _, q := range c.execs {
+					if strings.HasPrefix(q, prefix) {
+						swapped.Store(true)
+					}
+				}
+			}
+			if swapped.Load() && strings.Contains(query, "FROM system.tables") && len(args) == 2 &&
+				args[0] == "warehouse" && args[1] == "users" && fired.CompareAndSwap(false, true) {
+				c.tables["warehouse.users"] = &simTable{uuid: "cccc3333-3333-3333-3333-333333333333", modTime: "2026-01-01 00:02:00", tag: "racing-table"}
+			}
+		}
+	}
+
+	t.Run("exchange", func(t *testing.T) {
+		t.Parallel()
+		cat := newMockCatalogConn()
+		cat.putTable("warehouse", "users", &simTable{uuid: targetUUID, modTime: "2026-01-01 00:00:00", tag: "users-orig"})
+		cat.putTable("_bruin_staging", "users_stage", &simTable{uuid: stagingUUID, modTime: "2026-01-01 00:00:00", tag: "stage-new"})
+		dest := &ClickHouseDestination{conn: &queryRowHookConn{mockCatalogConn: cat, hook: replaceTargetAfter("EXCHANGE TABLES ")}, database: "warehouse"}
+		err := dest.SwapTable(t.Context(), destination.SwapOptions{
+			TargetTable:                   "warehouse.users",
+			StagingTable:                  "_bruin_staging.users_stage",
+			CDCExpectedIncarnation:        destination.CDCTargetKey("warehouse", "users", targetUUID),
+			CDCExpectedStagingIncarnation: stageInc,
+			CDCExpectedResultIncarnation:  resultInc,
+		})
+		require.ErrorContains(t, err, "replaced outside this run")
+		live, ok := cat.getTable("warehouse", "users")
+		require.True(t, ok)
+		require.Equal(t, "racing-table", live.tag)
+		exchanges := 0
+		for _, q := range cat.execs {
+			if strings.HasPrefix(q, "EXCHANGE TABLES ") {
+				exchanges++
+			}
+		}
+		require.Equal(t, 1, exchanges, "the racing table must not be exchanged into the staging name")
+	})
+
+	t.Run("rename", func(t *testing.T) {
+		t.Parallel()
+		cat := newMockCatalogConn()
+		cat.putTable("_bruin_staging", "users_stage", &simTable{uuid: stagingUUID, modTime: "2026-01-01 00:00:00", tag: "stage-new"})
+		dest := &ClickHouseDestination{conn: &queryRowHookConn{mockCatalogConn: cat, hook: replaceTargetAfter("RENAME TABLE ")}, database: "warehouse"}
+		err := dest.SwapTable(t.Context(), destination.SwapOptions{
+			TargetTable:                   "warehouse.users",
+			StagingTable:                  "_bruin_staging.users_stage",
+			CDCExpectedStagingIncarnation: stageInc,
+			CDCExpectedResultIncarnation:  resultInc,
+		})
+		require.ErrorContains(t, err, "replaced outside this run")
+		live, ok := cat.getTable("warehouse", "users")
+		require.True(t, ok)
+		require.Equal(t, "racing-table", live.tag)
+		renames := 0
+		for _, q := range cat.execs {
+			if strings.HasPrefix(q, "RENAME TABLE ") {
+				renames++
+			}
+		}
+		require.Equal(t, 1, renames, "the racing table must not be renamed into the staging name")
+	})
+}
+
+func TestQuoteIdentifierEscapesBackslashes(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "`plain`", quoteIdentifier("plain"))
+	require.Equal(t, "`events\\\\narchive`", quoteIdentifier(`events\narchive`))
+	require.Equal(t, "`trailing\\\\`", quoteIdentifier(`trailing\`))
+	require.Equal(t, "`a\\\\```", quoteIdentifier("a\\`"))
+	require.Equal(t, quoteIdentifier(`x\y`), (&Dialect{}).QuoteIdentifier(`x\y`))
+}
+
+func TestFencedSwapResolvesALostExchangeResponse(t *testing.T) {
+	t.Parallel()
+
+	targetUUID := "aaaa1111-1111-1111-1111-111111111111"
+	stagingUUID := "bbbb2222-2222-2222-2222-222222222222"
+	opts := destination.SwapOptions{
+		TargetTable:                   "warehouse.users",
+		StagingTable:                  "_bruin_staging.users_stage",
+		CDCExpectedIncarnation:        destination.CDCTargetKey("warehouse", "users", targetUUID),
+		CDCExpectedStagingIncarnation: destination.CDCTargetKey("_bruin_staging", "users_stage", stagingUUID),
+		CDCExpectedResultIncarnation:  destination.CDCTargetKey("warehouse", "users", stagingUUID),
+	}
+	newCatalog := func(race bool) *mockCatalogConn {
+		cat := newMockCatalogConn()
+		cat.putTable("warehouse", "users", &simTable{uuid: targetUUID, modTime: "2026-01-01 00:00:00", tag: "users-orig"})
+		cat.putTable("_bruin_staging", "users_stage", &simTable{uuid: stagingUUID, modTime: "2026-01-01 00:00:00", tag: "stage-new"})
+		var fired atomic.Bool
+		cat.beforeExec = func(norm string, c *mockCatalogConn) error {
+			if strings.HasPrefix(norm, "EXCHANGE TABLES ") && fired.CompareAndSwap(false, true) {
+				c.mu.Lock()
+				if race {
+					c.tables["warehouse.users"] = &simTable{uuid: "cccc3333-3333-3333-3333-333333333333", modTime: "2026-01-01 00:02:00", tag: "racing-table"}
+				}
+				exchangeInPlace(c, norm)
+				c.mu.Unlock()
+				return errors.New("simulated lost response")
+			}
+			return nil
+		}
+		return cat
+	}
+
+	t.Run("an exchange that took effect over a racing replacement is reverted", func(t *testing.T) {
+		t.Parallel()
+		cat := newCatalog(true)
+		dest := &ClickHouseDestination{conn: cat, database: "warehouse"}
+		require.ErrorContains(t, dest.SwapTable(t.Context(), opts), "physical incarnation changed")
+		live, ok := cat.getTable("warehouse", "users")
+		require.True(t, ok)
+		require.Equal(t, "racing-table", live.tag, "the racing table must be back at the target, not left at the staging name to be dropped")
+		stage, ok := cat.getTable("_bruin_staging", "users_stage")
+		require.True(t, ok)
+		require.Equal(t, "stage-new", stage.tag)
+	})
+
+	t.Run("on a cluster a verified lost exchange is still reported as failed", func(t *testing.T) {
+		t.Parallel()
+		cat := newCatalog(false)
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 1}, database: "warehouse", cluster: "c1"}
+		require.ErrorContains(t, dest.SwapTable(t.Context(), opts), "simulated lost response")
+		live, ok := cat.getTable("warehouse", "users")
+		require.True(t, ok)
+		require.Equal(t, "stage-new", live.tag)
+	})
+
+	t.Run("an exchange that took effect and verifies is a success", func(t *testing.T) {
+		t.Parallel()
+		cat := newCatalog(false)
+		dest := &ClickHouseDestination{conn: cat, database: "warehouse"}
+		require.NoError(t, dest.SwapTable(t.Context(), opts))
+		live, ok := cat.getTable("warehouse", "users")
+		require.True(t, ok)
+		require.Equal(t, "stage-new", live.tag)
+	})
+}
+
+func TestShadowRollbackKeepsAForeignDisplacedTableWhenThePublishedTableWasWritten(t *testing.T) {
+	t.Parallel()
+	cat, merges := twoTableCatalog()
+	var fired atomic.Bool
+	cat.beforeExec = func(norm string, c *mockCatalogConn) error {
+		if strings.HasPrefix(norm, "EXCHANGE TABLES ") && strings.Contains(norm, "`warehouse`.`users`") && fired.CompareAndSwap(false, true) {
+			c.mu.Lock()
+			c.tables["warehouse.users"] = &simTable{uuid: "cccc3333-3333-3333-3333-333333333333", modTime: "2026-01-01 00:02:00", tag: "racing-table"}
+			exchangeInPlace(c, norm)
+			c.tables["warehouse.users"].version++
+			c.mu.Unlock()
+			return errors.New("simulated lost response")
+		}
+		return nil
+	}
+	dest := &ClickHouseDestination{conn: cat, database: "warehouse"}
+	err := dest.MergeCDCTablesAtomically(t.Context(), merges)
+	require.ErrorContains(t, err, "left published so that write is kept")
+	require.ErrorContains(t, err, "is not the one this run replaced and is kept")
+	var kept bool
+	for _, tbl := range shadowTables(cat) {
+		if tbl.tag == "racing-table" {
+			kept = true
+		}
+	}
+	require.True(t, kept, "the displaced concurrent replacement must not be dropped")
+}
+
+type shardCountConn struct {
+	*mockCatalogConn
+	shards uint64
+}
+
+func (c *shardCountConn) QueryRow(ctx context.Context, query string, args ...any) driver.Row {
+	if strings.Contains(query, "FROM system.clusters") {
+		return &mockRow{vals: []any{c.shards}}
+	}
+	return c.mockCatalogConn.QueryRow(ctx, query, args...)
+}
+
+func TestShadowPublicationRefusesShardedClusters(t *testing.T) {
+	t.Parallel()
+
+	t.Run("multi-shard cluster", func(t *testing.T) {
+		t.Parallel()
+		cat, merges := twoTableCatalog()
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 2}, database: "warehouse", cluster: "c1"}
+		require.ErrorContains(t, dest.MergeCDCTablesAtomically(t.Context(), merges), `not supported on cluster "c1": it has 2 shards`)
+		for _, q := range cat.execs {
+			require.False(t, strings.HasPrefix(q, "CREATE TABLE ") || strings.HasPrefix(q, "EXCHANGE TABLES "), "nothing may be built or published: %s", q)
+		}
+		requireOriginal(t, cat, "users", "11111111-1111-1111-1111-111111111111", "users-orig")
+	})
+
+	t.Run("single-shard cluster", func(t *testing.T) {
+		t.Parallel()
+		cat, merges := twoTableCatalog()
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 1}, database: "warehouse", cluster: "c1"}
+		require.NoError(t, dest.MergeCDCTablesAtomically(t.Context(), merges))
+	})
+}
+
+func TestBuildInsertSQLKeepsBatchColumnsMatchableByTheDriver(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "`odd\\col`", quoteBatchColumn(`odd\col`), "an unknown escape is read literally by the server")
+	require.Equal(t, "`x\\Yz`", quoteBatchColumn(`x\Yz`))
+	require.Equal(t, quoteIdentifier(`a\nb`), quoteBatchColumn(`a\nb`), "a known escape must stay escaped")
+	require.Equal(t, quoteIdentifier(`trailing\`), quoteBatchColumn(`trailing\`))
+	require.Equal(t, quoteIdentifier(`a\\b`), quoteBatchColumn(`a\\b`))
+	require.Equal(t, quoteIdentifier("tick`\\c"), quoteBatchColumn("tick`\\c"))
+	require.Equal(t, "`plain`", quoteBatchColumn("plain"))
+	require.Equal(t, "INSERT INTO `db`.`t\\\\x` (`id`, `odd\\col`)", buildInsertSQL("db", `t\x`, []string{"id", `odd\col`}))
+}
+
+func TestFailedExchangeOnAClusterIsNeitherRevertedNorDropped(t *testing.T) {
+	t.Parallel()
+
+	t.Run("shadow publication", func(t *testing.T) {
+		t.Parallel()
+		cat, merges := twoTableCatalog()
+		var fired atomic.Bool
+		cat.beforeExec = func(norm string, c *mockCatalogConn) error {
+			if strings.HasPrefix(norm, "EXCHANGE TABLES ") && strings.Contains(norm, "`warehouse`.`users`") && fired.CompareAndSwap(false, true) {
+				c.mu.Lock()
+				exchangeInPlace(c, norm)
+				c.mu.Unlock()
+				return errors.New("simulated partial ON CLUSTER failure")
+			}
+			return nil
+		}
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 1}, database: "warehouse", cluster: "c1"}
+		err := dest.MergeCDCTablesAtomically(t.Context(), merges)
+		require.ErrorContains(t, err, "kept on every replica for manual recovery")
+		exchanges := 0
+		for _, q := range cat.execs {
+			if strings.HasPrefix(q, "EXCHANGE TABLES ") {
+				exchanges++
+			}
+		}
+		require.Zero(t, exchanges, "a cluster-wide revert would swap replicas the failed exchange never touched")
+		var kept bool
+		for _, tbl := range shadowTables(cat) {
+			if tbl.tag == "users-orig" {
+				kept = true
+			}
+		}
+		require.True(t, kept, "the table at the shadow name must not be dropped")
+	})
+
+	t.Run("fenced swap", func(t *testing.T) {
+		t.Parallel()
+		targetUUID := "aaaa1111-1111-1111-1111-111111111111"
+		stagingUUID := "bbbb2222-2222-2222-2222-222222222222"
+		cat := newMockCatalogConn()
+		cat.putTable("warehouse", "users", &simTable{uuid: targetUUID, modTime: "2026-01-01 00:00:00", tag: "users-orig"})
+		cat.putTable("_bruin_staging", "users_stage", &simTable{uuid: stagingUUID, modTime: "2026-01-01 00:00:00", tag: "stage-new"})
+		var fired atomic.Bool
+		cat.beforeExec = func(norm string, c *mockCatalogConn) error {
+			if strings.HasPrefix(norm, "EXCHANGE TABLES ") && fired.CompareAndSwap(false, true) {
+				c.mu.Lock()
+				c.tables["warehouse.users"] = &simTable{uuid: "cccc3333-3333-3333-3333-333333333333", modTime: "2026-01-01 00:02:00", tag: "racing-table"}
+				exchangeInPlace(c, norm)
+				c.mu.Unlock()
+				return errors.New("simulated partial ON CLUSTER failure")
+			}
+			return nil
+		}
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 1}, database: "warehouse", cluster: "c1"}
+		err := dest.SwapTable(t.Context(), destination.SwapOptions{
+			TargetTable:                   "warehouse.users",
+			StagingTable:                  "_bruin_staging.users_stage",
+			CDCExpectedIncarnation:        destination.CDCTargetKey("warehouse", "users", targetUUID),
+			CDCExpectedStagingIncarnation: destination.CDCTargetKey("_bruin_staging", "users_stage", stagingUUID),
+			CDCExpectedResultIncarnation:  destination.CDCTargetKey("warehouse", "users", stagingUUID),
+		})
+		require.ErrorContains(t, err, "simulated partial ON CLUSTER failure")
+		exchanges := 0
+		for _, q := range cat.execs {
+			if strings.HasPrefix(q, "EXCHANGE TABLES ") {
+				exchanges++
+			}
+		}
+		require.Zero(t, exchanges, "no cluster-wide revert after an exchange error")
+	})
+}
+
+func TestShadowCloneSyncsAReplicatedTargetFirst(t *testing.T) {
+	t.Parallel()
+
+	replicatedCatalog := func() (*mockCatalogConn, []destination.CDCAtomicTableMerge) {
+		cat, merges := twoTableCatalog()
+		for _, name := range []string{"users", "orders"} {
+			tbl, _ := cat.getTable("warehouse", name)
+			tbl.engine = "ReplicatedReplacingMergeTree"
+			cat.putTable("warehouse", name, tbl)
+		}
+		return cat, merges
+	}
+
+	t.Run("sync precedes the partition clone", func(t *testing.T) {
+		t.Parallel()
+		cat, merges := replicatedCatalog()
+		dest := &ClickHouseDestination{conn: cat, database: "warehouse"}
+		require.NoError(t, dest.MergeCDCTablesAtomically(t.Context(), merges))
+		syncAt, cloneAt := -1, -1
+		for i, q := range cat.execs {
+			if q == "SYSTEM SYNC REPLICA `warehouse`.`orders`" && syncAt < 0 {
+				syncAt = i
+			}
+			if strings.Contains(q, " REPLACE PARTITION ID ") && strings.HasSuffix(q, "FROM `warehouse`.`orders`") && cloneAt < 0 {
+				cloneAt = i
+			}
+			require.NotEqual(t, "SYSTEM SYNC REPLICA `warehouse`.`users`", q, "a truncated target copies nothing and needs no sync")
+		}
+		require.GreaterOrEqual(t, syncAt, 0)
+		require.Greater(t, cloneAt, syncAt)
+	})
+
+	t.Run("a failed sync aborts before any shadow is built", func(t *testing.T) {
+		t.Parallel()
+		cat, merges := replicatedCatalog()
+		cat.beforeExec = func(norm string, _ *mockCatalogConn) error {
+			if strings.HasPrefix(norm, "SYSTEM SYNC REPLICA ") {
+				return errors.New("ACCESS_DENIED")
+			}
+			return nil
+		}
+		dest := &ClickHouseDestination{conn: cat, database: "warehouse"}
+		require.ErrorContains(t, dest.MergeCDCTablesAtomically(t.Context(), merges), "ACCESS_DENIED")
+		for _, q := range cat.execs {
+			require.False(t, strings.HasPrefix(q, "EXCHANGE TABLES "), q)
+		}
+		requireOriginal(t, cat, "orders", "22222222-2222-2222-2222-222222222222", "orders-orig")
+		require.Empty(t, shadowTables(cat))
+	})
+}
+
+func TestCDCMergeSyncsAReplicatedStagingFirst(t *testing.T) {
+	t.Parallel()
+	for _, engine := range []string{"ReplicatedMergeTree", "SharedMergeTree", "MergeTree"} {
+		t.Run(engine, func(t *testing.T) {
+			t.Parallel()
+			cat := newMockCatalogConn()
+			cat.putTable("_bruin_staging", "users_norm", &simTable{uuid: "aaaa1111-1111-1111-1111-111111111111", modTime: "2026-01-01 00:00:00", engine: "ReplacingMergeTree", sortingKey: "id", tag: "norm"})
+			cat.putTable("_bruin_staging", "users_raw", &simTable{uuid: "bbbb2222-2222-2222-2222-222222222222", modTime: "2026-01-01 00:00:00", engine: engine, sortingKey: "tuple()", tag: "raw"})
+			dest := &ClickHouseDestination{conn: cat, database: "warehouse"}
+			require.NoError(t, dest.MergeTable(t.Context(), destination.MergeOptions{
+				StagingTable: "_bruin_staging.users_raw", TargetTable: "_bruin_staging.users_norm", PrimaryKeys: []string{"id"},
+				Columns: []string{"id", destination.CDCLSNColumn, destination.CDCDeletedColumn}, CDCHardDelete: true,
+			}))
+			syncAt, insertAt := -1, -1
+			for i, q := range cat.execs {
+				if q == "SYSTEM SYNC REPLICA `_bruin_staging`.`users_raw`" {
+					syncAt = i
+				}
+				if strings.HasPrefix(q, "INSERT INTO `_bruin_staging`.`users_norm`") && insertAt < 0 {
+					insertAt = i
+				}
+			}
+			require.GreaterOrEqual(t, insertAt, 0)
+			if engine == "MergeTree" {
+				require.Equal(t, -1, syncAt, "a non-replicated staging needs no sync")
+				return
+			}
+			require.GreaterOrEqual(t, syncAt, 0)
+			require.Less(t, syncAt, insertAt)
+		})
+	}
+}
+
+func TestReplicaSyncCoversEveryReplicaOnACluster(t *testing.T) {
+	t.Parallel()
+	cat := newMockCatalogConn()
+	cat.putTable("_bruin_staging", "users_raw", &simTable{uuid: "bbbb2222-2222-2222-2222-222222222222", engine: "ReplicatedMergeTree", sortingKey: "tuple()"})
+	dest := &ClickHouseDestination{conn: cat, database: "warehouse", cluster: "c1"}
+	require.NoError(t, dest.syncReplicaBeforeRead(t.Context(), "_bruin_staging", "users_raw"))
+	require.Equal(t, []string{"SYSTEM SYNC REPLICA ON CLUSTER `c1` `_bruin_staging`.`users_raw`"}, cat.execs)
+}
+
+func TestFencedSwapRefusesShardedClusters(t *testing.T) {
+	t.Parallel()
+	targetUUID := "aaaa1111-1111-1111-1111-111111111111"
+	stagingUUID := "bbbb2222-2222-2222-2222-222222222222"
+	cat := newMockCatalogConn()
+	cat.putTable("warehouse", "users", &simTable{uuid: targetUUID, modTime: "2026-01-01 00:00:00", tag: "users-orig"})
+	cat.putTable("_bruin_staging", "users_stage", &simTable{uuid: stagingUUID, modTime: "2026-01-01 00:00:00", tag: "stage-new"})
+	dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 2}, database: "warehouse", cluster: "c1"}
+	err := dest.SwapTable(t.Context(), destination.SwapOptions{
+		TargetTable:                   "warehouse.users",
+		StagingTable:                  "_bruin_staging.users_stage",
+		CDCExpectedIncarnation:        destination.CDCTargetKey("warehouse", "users", targetUUID),
+		CDCExpectedStagingIncarnation: destination.CDCTargetKey("_bruin_staging", "users_stage", stagingUUID),
+		CDCExpectedResultIncarnation:  destination.CDCTargetKey("warehouse", "users", stagingUUID),
+	})
+	require.ErrorContains(t, err, `not supported on cluster "c1": it has 2 shards`)
+	require.Empty(t, cat.execs)
+	requireOriginal(t, cat, "users", targetUUID, "users-orig")
+}
+
+func TestFirstLoadCDCSwapRefusesShardedClusters(t *testing.T) {
+	t.Parallel()
+	cdcSchema := &schema.TableSchema{Columns: []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64},
+		{Name: destination.CDCDeletedColumn, DataType: schema.TypeBoolean},
+	}}
+
+	t.Run("multi-shard cluster", func(t *testing.T) {
+		t.Parallel()
+		cat := newMockCatalogConn()
+		cat.putTable("_bruin_staging", "users_stage", &simTable{uuid: "bbbb2222-2222-2222-2222-222222222222", modTime: "2026-01-01 00:00:00", tag: "stage-new"})
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 2}, database: "warehouse", cluster: "c1"}
+		err := dest.SwapTable(t.Context(), destination.SwapOptions{TargetTable: "warehouse.users", StagingTable: "_bruin_staging.users_stage", Schema: cdcSchema})
+		require.ErrorContains(t, err, `not supported on cluster "c1": it has 2 shards`)
+		require.Empty(t, cat.execs)
+	})
+
+	t.Run("non-CDC replace keeps its behavior", func(t *testing.T) {
+		t.Parallel()
+		cat := newMockCatalogConn()
+		cat.putTable("_bruin_staging", "users_stage", &simTable{uuid: "bbbb2222-2222-2222-2222-222222222222", modTime: "2026-01-01 00:00:00", tag: "stage-new"})
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 2}, database: "warehouse", cluster: "c1"}
+		plain := &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}}
+		require.NoError(t, dest.SwapTable(t.Context(), destination.SwapOptions{TargetTable: "warehouse.users", StagingTable: "_bruin_staging.users_stage", Schema: plain}))
+	})
+
+	t.Run("single-shard cluster", func(t *testing.T) {
+		t.Parallel()
+		cat := newMockCatalogConn()
+		cat.putTable("_bruin_staging", "users_stage", &simTable{uuid: "bbbb2222-2222-2222-2222-222222222222", modTime: "2026-01-01 00:00:00", tag: "stage-new"})
+		dest := &ClickHouseDestination{conn: &shardCountConn{mockCatalogConn: cat, shards: 1}, database: "warehouse", cluster: "c1"}
+		require.NoError(t, dest.SwapTable(t.Context(), destination.SwapOptions{TargetTable: "warehouse.users", StagingTable: "_bruin_staging.users_stage", Schema: cdcSchema}))
 	})
 }

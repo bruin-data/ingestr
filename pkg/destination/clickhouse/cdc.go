@@ -275,6 +275,48 @@ func (d *ClickHouseDestination) tableDataVersion(ctx context.Context, db, name s
 	return version, nil
 }
 
+// syncReplicaBeforeRead makes replicas fetch every part of a replicated table
+// before it is copied from: a pooled connection may reach a lagging replica,
+// which would otherwise copy and publish a table missing rows. The sync only
+// covers the replica it runs on, and the read may use another connection, so
+// with a cluster configured every replica is synced.
+func (d *ClickHouseDestination) syncReplicaBeforeRead(ctx context.Context, db, name string) error {
+	var engine, sortingKey string
+	err := d.conn.QueryRow(ctx, "SELECT engine, sorting_key FROM system.tables WHERE database = ? AND name = ?", db, name).Scan(&engine, &sortingKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read engine of ClickHouse table %s.%s: %w", db, name, err)
+	}
+	if !strings.Contains(engine, "Replicated") && !strings.HasPrefix(engine, "Shared") {
+		return nil
+	}
+	syncSQL := fmt.Sprintf("SYSTEM SYNC REPLICA%s %s.%s", onClusterClause(d.cluster), quoteIdentifier(db), quoteIdentifier(name))
+	if err := d.conn.Exec(ctx, syncSQL); err != nil {
+		config.LogFailedQuery(syncSQL, err)
+		return fmt.Errorf("sync replica of ClickHouse table %s.%s before copying it (requires the SYSTEM SYNC REPLICA privilege): %w", db, name, err)
+	}
+	return nil
+}
+
+// requireSingleShardCluster refuses shadow publication on a sharded cluster:
+// the shadow is cloned from the partitions this node sees, but its ON CLUSTER
+// EXCHANGE would replace the target on every shard.
+func (d *ClickHouseDestination) requireSingleShardCluster(ctx context.Context) error {
+	if d.cluster == "" {
+		return nil
+	}
+	var shards uint64
+	if err := d.conn.QueryRow(ctx, "SELECT uniqExact(shard_num) FROM system.clusters WHERE cluster = ?", d.cluster).Scan(&shards); err != nil {
+		return fmt.Errorf("read shard count of ClickHouse cluster %q: %w", d.cluster, err)
+	}
+	if shards > 1 {
+		return fmt.Errorf("managed ClickHouse CDC writes are not supported on cluster %q: it has %d shards, and a table built on one node would replace the target on every shard", d.cluster, shards)
+	}
+	return nil
+}
+
 func (d *ClickHouseDestination) prepareCDCShadowPlan(ctx context.Context, table, expectedIncarnation string, copyData bool) (*cdcShadowPlan, error) {
 	if err := source.ConnectorLeaseLoss(ctx); err != nil {
 		return nil, err
@@ -296,12 +338,20 @@ func (d *ClickHouseDestination) prepareCDCShadowPlan(ctx context.Context, table,
 			return nil, fmt.Errorf("ClickHouse CDC target %q physical incarnation changed", table)
 		}
 	}
+	if err := d.requireSingleShardCluster(ctx); err != nil {
+		return nil, err
+	}
 	if err := d.ensureDatabaseExists(ctx, clickHouseShadowStagingDB); err != nil {
 		return nil, fmt.Errorf("ensure ClickHouse CDC shadow staging database: %w", err)
 	}
 	shadowName, err := newCDCShadowName(targetDB, targetName)
 	if err != nil {
 		return nil, err
+	}
+	if copyData {
+		if err := d.syncReplicaBeforeRead(ctx, targetDB, targetName); err != nil {
+			return nil, err
+		}
 	}
 	if err := d.waitForMutations(ctx, targetDB, targetName); err != nil {
 		return nil, err
@@ -476,9 +526,7 @@ func (d *ClickHouseDestination) publishCDCShadowPlans(ctx context.Context, plans
 		}
 		if err := d.exchangeShadow(ctx, p); err != nil {
 			publishErr := fmt.Errorf("publish ClickHouse CDC shadow table for %s (EXCHANGE TABLES requires an Atomic, Replicated, or Shared database): %w", p.table, err)
-			if checkErr := d.verifyPlanSource(context.WithoutCancel(ctx), p, p.targetDB, p.targetName); checkErr != nil {
-				publishErr = checkErr
-			}
+			published, publishErr = d.resolveFailedExchange(context.WithoutCancel(ctx), p, published, publishErr)
 			return errors.Join(publishErr, d.rollbackPublishedShadows(ctx, published))
 		}
 		published = append(published, p)
@@ -496,6 +544,41 @@ func (d *ClickHouseDestination) publishCDCShadowPlans(ctx context.Context, plans
 		}
 	}
 	return nil
+}
+
+// resolveFailedExchange decides what a failed EXCHANGE actually did. If the
+// shadow is live the exchange took effect (its response was lost), so the plan
+// joins the published set and is rolled back with the usual checks. Otherwise
+// the shadow name is dropped later only if it still holds this run's shadow;
+// anything else there may be a table another writer put at the target.
+func (d *ClickHouseDestination) resolveFailedExchange(ctx context.Context, p *cdcShadowPlan, published []*cdcShadowPlan, publishErr error) ([]*cdcShadowPlan, error) {
+	if d.cluster != "" {
+		// A partial ON CLUSTER failure leaves replicas in different states
+		// that this node cannot see; neither revert nor drop anything here.
+		p.keepShadow = true
+		return published, errors.Join(publishErr, fmt.Errorf("the exchange may have applied on only some replicas of cluster %q; %s is kept on every replica for manual recovery", d.cluster, p.shadowTable()))
+	}
+	live, liveExists, err := d.readTableMeta(ctx, p.targetDB, p.targetName)
+	if err != nil {
+		p.keepShadow = true
+		return published, errors.Join(publishErr, err)
+	}
+	if liveExists && live.physicalID() == p.shadowID {
+		return append(published, p), publishErr
+	}
+	if checkErr := d.verifyPlanSource(ctx, p, p.targetDB, p.targetName); checkErr != nil {
+		publishErr = checkErr
+	}
+	shadow, shadowExists, err := d.readTableMeta(ctx, p.shadowDB, p.shadowName)
+	if err != nil {
+		p.keepShadow = true
+		return published, errors.Join(publishErr, err)
+	}
+	if shadowExists && shadow.physicalID() != p.shadowID {
+		p.keepShadow = true
+		return published, errors.Join(publishErr, fmt.Errorf("the table now at %s is not this run's shadow and is kept", p.shadowTable()))
+	}
+	return published, publishErr
 }
 
 // rollbackPublishedShadows exchanges published tables back in reverse order,
@@ -527,6 +610,10 @@ func (d *ClickHouseDestination) rollbackPublishedShadows(ctx context.Context, pu
 		}
 		if liveVersion != p.shadowVersion {
 			errs = append(errs, fmt.Errorf("published ClickHouse CDC target %s was written outside this run after it was published; it is left published so that write is kept, and the next run replays the batch", p.table))
+			if displaced, ok, err := d.readTableMeta(rollbackCtx, p.shadowDB, p.shadowName); err != nil || (ok && displaced.physicalID() != p.expectedMeta.physicalID()) {
+				p.keepShadow = true
+				errs = append(errs, errors.Join(fmt.Errorf("the table it displaced is not the one this run replaced and is kept at %s", p.shadowTable()), err))
+			}
 			continue
 		}
 		displaced, displacedExists, displacedErr := d.readTableMeta(rollbackCtx, p.shadowDB, p.shadowName)
@@ -705,6 +792,9 @@ func (d *ClickHouseDestination) mergeCDC(ctx context.Context, opts destination.M
 }
 
 func (d *ClickHouseDestination) mergeCDCInto(ctx context.Context, targetDB, targetName, stagingDB, stagingName string, opts destination.MergeOptions) error {
+	if err := d.syncReplicaBeforeRead(ctx, stagingDB, stagingName); err != nil {
+		return err
+	}
 	insertSQL := buildCDCMergeInsert(targetDB, targetName, stagingDB, stagingName, opts)
 	config.Debug("[CLICKHOUSE CDC MERGE] Executing INSERT: %s", insertSQL)
 

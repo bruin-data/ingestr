@@ -270,6 +270,11 @@ func (d *ClickHouseDestination) SwapTable(ctx context.Context, opts destination.
 		config.Debug("[CLICKHOUSE] Fenced table swap completed in %v", time.Since(startSwap))
 		return nil
 	}
+	if opts.Schema != nil && destination.HasCDCDeletedColumn(opts.Schema.ColumnNames()) {
+		if err := d.requireSingleShardCluster(ctx); err != nil {
+			return err
+		}
+	}
 
 	// Replace only PrepareTables the staging side, so the target database may
 	// not exist yet. Both EXCHANGE TABLES and RENAME TABLE require it.
@@ -338,6 +343,9 @@ func (d *ClickHouseDestination) swapTableFenced(ctx context.Context, opts destin
 	if err := source.ConnectorLeaseLoss(ctx); err != nil {
 		return err
 	}
+	if err := d.requireSingleShardCluster(ctx); err != nil {
+		return err
+	}
 	targetMeta, targetExists, err := d.readTableMeta(ctx, targetDB, targetName)
 	if err != nil {
 		return err
@@ -380,6 +388,9 @@ func (d *ClickHouseDestination) swapTableFenced(ctx context.Context, opts destin
 		}
 		if opts.CDCExpectedResultIncarnation != "" {
 			if err := d.checkCDCIncarnation(verifyCtx, opts.TargetTable, opts.CDCExpectedResultIncarnation); err != nil {
+				if liveErr := d.requireLiveIs(verifyCtx, targetDB, targetName, stagingMeta); liveErr != nil {
+					return errors.Join(err, liveErr)
+				}
 				revertSQL := fmt.Sprintf("RENAME TABLE %s TO %s%s", targetRef, stagingRef, onClusterClause(d.cluster))
 				return errors.Join(err, d.conn.Exec(verifyCtx, revertSQL))
 			}
@@ -390,7 +401,22 @@ func (d *ClickHouseDestination) swapTableFenced(ctx context.Context, opts destin
 	exchangeSQL := fmt.Sprintf("EXCHANGE TABLES %s AND %s%s", stagingRef, targetRef, onClusterClause(d.cluster))
 	if err := d.conn.Exec(ctx, exchangeSQL); err != nil {
 		config.LogFailedQuery(exchangeSQL, err)
-		return fmt.Errorf("fenced ClickHouse CDC swap of %s requires EXCHANGE TABLES (Atomic, Replicated, or Shared database): %w", opts.TargetTable, err)
+		exchangeErr := fmt.Errorf("fenced ClickHouse CDC swap of %s requires EXCHANGE TABLES (Atomic, Replicated, or Shared database): %w", opts.TargetTable, err)
+		// A lost response can hide an exchange that took effect; the staging
+		// name then holds the displaced table, which the caller drops. On a
+		// cluster the error may instead be a partial ON CLUSTER failure that
+		// this node cannot see, and a cluster-wide revert would swap the
+		// untouched replicas, so it is only resolved without one.
+		if d.cluster != "" || stagingMeta.uuid == "" || stagingMeta.uuid == clickHouseZeroUUID {
+			return exchangeErr
+		}
+		live, liveExists, liveErr := d.readTableMeta(verifyCtx, targetDB, targetName)
+		if liveErr != nil {
+			return errors.Join(exchangeErr, liveErr)
+		}
+		if !liveExists || live.physicalID() != stagingMeta.physicalID() {
+			return exchangeErr
+		}
 	}
 	displaced, displacedExists, verifyErr := d.readTableMeta(verifyCtx, stagingDB, stagingName)
 	if verifyErr == nil && (!displacedExists ||
@@ -402,11 +428,31 @@ func (d *ClickHouseDestination) swapTableFenced(ctx context.Context, opts destin
 		verifyErr = d.checkCDCIncarnation(verifyCtx, opts.TargetTable, opts.CDCExpectedResultIncarnation)
 	}
 	if verifyErr != nil {
+		if liveErr := d.requireLiveIs(verifyCtx, targetDB, targetName, stagingMeta); liveErr != nil {
+			return errors.Join(verifyErr, liveErr)
+		}
 		if err := d.conn.Exec(verifyCtx, exchangeSQL); err != nil {
 			config.LogFailedQuery(exchangeSQL, err)
 			return errors.Join(verifyErr, fmt.Errorf("restore ClickHouse CDC target %s after a failed fenced swap; the displaced table is at %s: %w", opts.TargetTable, opts.StagingTable, err))
 		}
 		return verifyErr
+	}
+	return nil
+}
+
+// requireLiveIs guards a swap revert: reverting moves whatever holds the
+// target name to the staging name, which the caller then drops, so it is only
+// safe while the target is still the staging table this swap published.
+func (d *ClickHouseDestination) requireLiveIs(ctx context.Context, db, name string, want clickHouseTableMeta) error {
+	if want.uuid == "" || want.uuid == clickHouseZeroUUID {
+		return nil
+	}
+	live, exists, err := d.readTableMeta(ctx, db, name)
+	if err != nil {
+		return fmt.Errorf("inspect ClickHouse target %s.%s before reverting a failed swap: %w", db, name, err)
+	}
+	if !exists || live.physicalID() != want.physicalID() {
+		return fmt.Errorf("ClickHouse target %s.%s was replaced outside this run after the swap; it is left in place", db, name)
 	}
 	return nil
 }
@@ -995,8 +1041,12 @@ func buildCreateTableSQLWithOptions(database, table string, columns []schema.Col
 	}
 
 	engine, isMergeTree := validateEngineType(engineType, len(primaryKeys) > 0)
-	if keyedCDCTarget && len(primaryKeys) > 0 {
+	switch {
+	case keyedCDCTarget && len(primaryKeys) > 0:
 		engine = replacingEngine(engine)
+	case cdcMode && engine == "ReplacingMergeTree()" && !strings.EqualFold(engineType, "replacing_merge_tree"):
+		// CDC append keeps every change event; only an explicit choice may collapse them.
+		engine = "MergeTree()"
 	}
 
 	createKeyword := "CREATE TABLE IF NOT EXISTS"
@@ -1151,7 +1201,40 @@ func mapDataTypeForColumn(col schema.Column, isPrimaryKey bool) string {
 }
 
 func buildInsertSQL(database, table string, columns []string) string {
-	return fmt.Sprintf("INSERT INTO %s.%s (%s)", quoteIdentifier(database), quoteIdentifier(table), strings.Join(quoteColumns(columns), ", "))
+	quoted := make([]string, len(columns))
+	for i, col := range columns {
+		quoted[i] = quoteBatchColumn(col)
+	}
+	return fmt.Sprintf("INSERT INTO %s.%s (%s)", quoteIdentifier(database), quoteIdentifier(table), strings.Join(quoted, ", "))
+}
+
+// quoteBatchColumn quotes a column for a native batch INSERT. clickhouse-go
+// matches the server's columns against the column list with backticks
+// stripped but escapes left in, so a backslash that the server would read
+// literally (an unknown escape such as \c) is written unescaped to keep both
+// sides equal. Any other backslash is escaped: the server then names the
+// right column and the driver fails loudly instead of writing elsewhere.
+func quoteBatchColumn(name string) string {
+	if !strings.Contains(name, `\`) || strings.Contains(name, "`") {
+		return quoteIdentifier(name)
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] != '\\' {
+			continue
+		}
+		if i+1 >= len(name) || !isLiteralEscapeFollower(name[i+1]) {
+			return quoteIdentifier(name)
+		}
+		i++
+	}
+	return "`" + name + "`"
+}
+
+func isLiteralEscapeFollower(c byte) bool {
+	if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+		return false
+	}
+	return !strings.ContainsRune("abefnrtvxN", rune(c))
 }
 
 func (d *ClickHouseDestination) buildDeleteInsertStatements(opts destination.DeleteInsertOptions) (string, string, string, string) {
@@ -1238,8 +1321,12 @@ func quoteColumns(columns []string) []string {
 	return quoted
 }
 
+// ClickHouse reads backslash escapes inside backquoted identifiers, so a bare
+// backslash would rewrite the name or escape the closing quote.
+var identifierEscaper = strings.NewReplacer(`\`, `\\`, "`", "``")
+
 func quoteIdentifier(s string) string {
-	return fmt.Sprintf("`%s`", strings.ReplaceAll(s, "`", "``"))
+	return "`" + identifierEscaper.Replace(s) + "`"
 }
 
 func filterColumns(columns []string, exclude []string) []string {

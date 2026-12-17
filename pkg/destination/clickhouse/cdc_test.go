@@ -283,6 +283,9 @@ func TestPrepareTableUsesReplacingEngineForKeyedCDCTargets(t *testing.T) {
 		{"default engine unchanged", "", destination.PrepareOptions{PrimaryKeys: []string{"id"}, CDCMode: true}, false, "ReplacingMergeTree()"},
 		{"unkeyed CDC staging keeps engine", "replicated_merge_tree", destination.PrepareOptions{CDCMode: true}, false, "ReplicatedMergeTree()"},
 		{"CDC append keeps every change row", "replicated_merge_tree", destination.PrepareOptions{PrimaryKeys: []string{"id"}, CDCMode: true, Strategy: "append"}, false, "ReplicatedMergeTree()"},
+		{"CDC append with the default engine keeps every change row", "", destination.PrepareOptions{PrimaryKeys: []string{"id"}, CDCMode: true, Strategy: "append"}, false, "MergeTree()"},
+		{"CDC append with an explicit replacing engine is respected", "replacing_merge_tree", destination.PrepareOptions{PrimaryKeys: []string{"id"}, CDCMode: true, Strategy: "append"}, false, "ReplacingMergeTree()"},
+		{"non-CDC keyed append keeps the default replacing engine", "", destination.PrepareOptions{PrimaryKeys: []string{"id"}, Strategy: "append"}, true, "ReplacingMergeTree()"},
 		{"non-CDC keyed table keeps engine", "replicated_merge_tree", destination.PrepareOptions{PrimaryKeys: []string{"id"}}, true, "ReplicatedMergeTree()"},
 	}
 	for _, tt := range tests {

@@ -21,11 +21,12 @@ import (
 
 // replaceShouldDedup reports whether deduplicated replace applies for the
 // destination: it can merge and isn't ClickHouse (which deduplicates natively
-// via its table engine).
-func replaceShouldDedup(dest destination.Destination, primaryKeys []string) bool {
+// via its table engine). ClickHouse still normalises CDC hard-delete
+// replaces, since its engine keeps a delete's tombstone as the live row.
+func replaceShouldDedup(dest destination.Destination, primaryKeys []string, hardDelete bool) bool {
 	return len(primaryKeys) > 0 &&
 		dest.SupportsMergeStrategy() &&
-		dest.GetScheme() != "clickhouse"
+		(dest.GetScheme() != "clickhouse" || hardDelete)
 }
 
 func supportsDirectReplaceDeduplication(dest destination.Destination) bool {
@@ -398,7 +399,7 @@ func (s *ReplaceStrategy) Execute(ctx context.Context, job *IngestionJob) error 
 
 	hardDelete := job.Config.HardDeletesCDC() && hasCDCColumns(job.Schema) && len(job.Config.PrimaryKeys) > 0
 	shouldDedup := (hardDelete || !effectivePrimaryKeysGuaranteedUnique(job)) &&
-		replaceShouldDedup(job.Destination, job.Config.PrimaryKeys)
+		replaceShouldDedup(job.Destination, job.Config.PrimaryKeys, hardDelete)
 	stagedDedup := useStaging && shouldDedup
 	directDedup := !useStaging && shouldDedup && supportsDirectReplaceDeduplication(job.Destination)
 	deferStagingPrimaryKey := useStaging && !hardDelete && replaceShouldDeferStagingPrimaryKey(job)
@@ -502,7 +503,20 @@ func (s *ReplaceStrategy) Execute(ctx context.Context, job *IngestionJob) error 
 		records = wrapWithRowCount(records, &countedRows)
 	}
 
-	if err := job.Destination.WriteParallel(ctx, records, writeOpts); err != nil {
+	// A CDC full refresh can carry source TRUNCATE controls from its catch-up.
+	// With staging they clear the staging table between ordered segments; a
+	// direct write would have to truncate the live target, so it fails instead.
+	var writeErr error
+	switch {
+	case !hasCDCColumns(job.Schema) || writeOpts.PreStaged != nil:
+		writeErr = job.Destination.WriteParallel(ctx, records, writeOpts)
+	case useStaging:
+		_, writeErr = destination.WriteWithTruncateBoundariesAfterCancel(ctx, job.Destination, records, writeOpts, cancelRead)
+	default:
+		records = rejectSourceTruncates(records, writeTable)
+		writeErr = job.Destination.WriteParallel(ctx, records, writeOpts)
+	}
+	if err := writeErr; err != nil {
 		cancelRead()
 		source.DrainResults(records, streamAbortDrainTimeout)
 		if useStaging {
@@ -596,10 +610,42 @@ func wrapWithRowCount(records <-chan source.RecordBatchResult, totalRows *atomic
 	go func() {
 		defer close(out)
 		for result := range records {
-			if result.Err == nil && result.Batch != nil {
+			switch {
+			case result.Err != nil:
+			case result.Truncate:
+				totalRows.Store(0)
+			case result.Batch != nil:
 				totalRows.Add(result.Batch.NumRows())
 			}
 			out <- result
+		}
+	}()
+	return out
+}
+
+func releaseRecordBatch(result source.RecordBatchResult) {
+	if result.Batch != nil {
+		result.Batch.Release()
+	}
+}
+
+// rejectSourceTruncates turns a source TRUNCATE control into a write error
+// and drains the rest of the stream, for writes that land on the live target.
+func rejectSourceTruncates(records <-chan source.RecordBatchResult, table string) <-chan source.RecordBatchResult {
+	out := make(chan source.RecordBatchResult, cap(records))
+	go func() {
+		defer close(out)
+		for result := range records {
+			if !result.Truncate {
+				out <- result
+				continue
+			}
+			releaseRecordBatch(result)
+			out <- source.RecordBatchResult{Err: fmt.Errorf("source TRUNCATE during a direct (non-staged) replace of %s cannot be applied without truncating the live target; rerun the full refresh", table)}
+			for rest := range records {
+				releaseRecordBatch(rest)
+			}
+			return
 		}
 	}()
 	return out
@@ -634,13 +680,19 @@ func (s *ReplaceStrategy) ExecuteMultiTable(ctx context.Context, job *MultiTable
 				writeTable = replaceStagingTableName(job.Destination, destTable, job.Config.StagingDataset, job.Config.RunID)
 			}
 
-			dedup := directDedup && replaceShouldDedup(job.Destination, ti.PrimaryKeys)
+			hardDelete := job.Config.HardDeletesCDC() && hasCDCColumns(ti.Schema) && len(ti.PrimaryKeys) > 0
+			dedup := directDedup && replaceShouldDedup(job.Destination, ti.PrimaryKeys, hardDelete)
 			prepareOpts := destination.PrepareOptions{Table: writeTable, TargetTable: destTable, Schema: ti.Schema, DropFirst: true}
-			if job.Config.HardDeletesCDC() && hasCDCColumns(ti.Schema) && len(ti.PrimaryKeys) > 0 {
+			if hardDelete {
 				prepareOpts.CDCMode = true
 				prepareOpts.CDCKeys = ti.PrimaryKeys
 			}
 			if dedup {
+				prepareOpts.PrimaryKeys = ti.PrimaryKeys
+			}
+			// As in single-table replace, ClickHouse staging without staged dedup
+			// carries the keys so its engine collapses versions by them.
+			if useStaging && job.Destination.GetScheme() == "clickhouse" && !replaceShouldDedup(job.Destination, ti.PrimaryKeys, hardDelete) {
 				prepareOpts.PrimaryKeys = ti.PrimaryKeys
 			}
 			if useStaging {
@@ -743,7 +795,8 @@ func (s *ReplaceStrategy) ExecuteMultiTable(ctx context.Context, job *MultiTable
 			stagingTable := stagingTables[tableInfo.Name]
 			swapTable := stagingTable
 			swapPrimaryKeys := tableInfo.PrimaryKeys
-			if replaceShouldDedup(job.Destination, tableInfo.PrimaryKeys) {
+			hardDelete := job.Config.HardDeletesCDC() && hasCDCColumns(tableInfo.Schema) && len(tableInfo.PrimaryKeys) > 0
+			if replaceShouldDedup(job.Destination, tableInfo.PrimaryKeys, hardDelete) {
 				normalised, err := deduplicateStaging(ctx, job.Destination, stagingTable, destTable,
 					job.Config.StagingDataset, tableInfo.Schema.IncrementalKey, tableInfo.Schema, tableInfo.PrimaryKeys, "", nil, job.Config.RunID, job.Config.HardDeletesCDC())
 				if err != nil {
@@ -760,7 +813,7 @@ func (s *ReplaceStrategy) ExecuteMultiTable(ctx context.Context, job *MultiTable
 			}
 			swapOpts.PrimaryKeys = swapPrimaryKeys
 			swapOpts.Schema = tableInfo.Schema
-			if job.Config.HardDeletesCDC() && hasCDCColumns(tableInfo.Schema) && len(tableInfo.PrimaryKeys) > 0 {
+			if hardDelete {
 				swapOpts.Schema = destination.DestinationTableSchema(tableInfo.Schema)
 			}
 			if err := job.Destination.SwapTable(ctx, swapOpts); err != nil {

@@ -164,3 +164,117 @@ func TestInPlaceReplaceHardDeleteFailurePreservesTargetAndCleansStaging(t *testi
 		})
 	}
 }
+
+type clickHouseSchemeDestination struct {
+	*fakeDestination
+}
+
+func (d *clickHouseSchemeDestination) GetScheme() string { return "clickhouse" }
+
+func TestReplaceStrategyClickHouseHardDeleteNormalizesBeforeSwap(t *testing.T) {
+	t.Run("single table", func(t *testing.T) {
+		job, _, base := cdcReplaceJob()
+		job.Destination = &clickHouseSchemeDestination{fakeDestination: base}
+		require.NoError(t, (&ReplaceStrategy{}).Execute(t.Context(), job))
+
+		require.Len(t, base.prepareCalls, 2)
+		require.Empty(t, base.prepareCalls[0].PrimaryKeys, "raw staging keeps every change row")
+		require.Len(t, base.mergeCalls, 1)
+		require.True(t, base.mergeCalls[0].CDCHardDelete)
+		require.Len(t, base.swapOptions, 1)
+		require.Equal(t, base.mergeCalls[0].TargetTable, base.swapOptions[0].StagingTable)
+	})
+
+	t.Run("multi table", func(t *testing.T) {
+		job, _, base := cdcReplaceJob()
+		dest := &clickHouseSchemeDestination{fakeDestination: base}
+		table := source.SourceTableInfo{Name: "public.items", Schema: job.Schema, PrimaryKeys: job.Config.PrimaryKeys}
+		src := &announcingMultiTableSource{tables: []source.SourceTableInfo{table}, records: mustClosedRecords()}
+		multiJob := &MultiTableIngestionJob{
+			Config:         job.Config,
+			Source:         src,
+			Destination:    dest,
+			Tables:         src.tables,
+			TableDestNames: map[string]string{table.Name: "landing.items"},
+		}
+		require.NoError(t, (&ReplaceStrategy{}).ExecuteMultiTable(t.Context(), multiJob))
+		require.Len(t, base.mergeCalls, 1)
+		require.True(t, base.mergeCalls[0].CDCHardDelete)
+		require.Equal(t, base.mergeCalls[0].TargetTable, base.swapOptions[0].StagingTable)
+	})
+}
+
+func TestReplaceStrategyClickHouseKeepsNativeDedupWithoutHardDeletes(t *testing.T) {
+	for _, softCDC := range []bool{false, true} {
+		name := "non CDC"
+		if softCDC {
+			name = "soft CDC"
+		}
+		t.Run(name, func(t *testing.T) {
+			job, src, base := minimalJob()
+			if softCDC {
+				job, src, base = cdcReplaceJob()
+				job.Config.CDCDeleteBehavior = config.CDCDeleteSoft
+			}
+			src.readCh = mustClosedRecords()
+			job.Destination = &clickHouseSchemeDestination{fakeDestination: base}
+			require.NoError(t, (&ReplaceStrategy{}).Execute(t.Context(), job))
+			require.Len(t, base.prepareCalls, 1)
+			require.Equal(t, job.Config.PrimaryKeys, base.prepareCalls[0].PrimaryKeys)
+			require.Empty(t, base.mergeCalls)
+		})
+	}
+}
+
+func TestReplaceStrategyClickHouseMultiTableKeysStaging(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		behavior config.CDCDeleteBehavior
+		cdc      bool
+	}{{"non CDC", config.CDCDeleteSoft, false}, {"soft CDC", config.CDCDeleteSoft, true}, {"hard CDC", config.CDCDeleteHard, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			job, _, base := minimalJob()
+			if tc.cdc {
+				job, _, base = cdcReplaceJob()
+			}
+			job.Config.CDCDeleteBehavior = tc.behavior
+			dest := &clickHouseSchemeDestination{fakeDestination: base}
+			table := source.SourceTableInfo{Name: "public.items", Schema: job.Schema, PrimaryKeys: job.Config.PrimaryKeys}
+			src := &announcingMultiTableSource{tables: []source.SourceTableInfo{table}, records: mustClosedRecords()}
+			multiJob := &MultiTableIngestionJob{
+				Config:         job.Config,
+				Source:         src,
+				Destination:    dest,
+				Tables:         src.tables,
+				TableDestNames: map[string]string{table.Name: "landing.items"},
+			}
+			require.NoError(t, (&ReplaceStrategy{}).ExecuteMultiTable(t.Context(), multiJob))
+
+			staging := base.prepareCalls[0]
+			if tc.behavior == config.CDCDeleteHard {
+				require.Empty(t, staging.PrimaryKeys, "hard deletes keep every change row in raw staging and normalise it")
+				require.Len(t, base.mergeCalls, 1)
+				return
+			}
+			require.Equal(t, table.PrimaryKeys, staging.PrimaryKeys, "ClickHouse collapses versions by the staging sorting key")
+			require.Empty(t, base.mergeCalls)
+			require.Equal(t, table.PrimaryKeys, base.swapOptions[0].PrimaryKeys)
+		})
+	}
+}
+
+func TestReplaceStrategyMultiTableOtherSchemesKeepUnkeyedStaging(t *testing.T) {
+	job, _, base := minimalJob()
+	table := source.SourceTableInfo{Name: "public.items", Schema: job.Schema, PrimaryKeys: job.Config.PrimaryKeys}
+	src := &announcingMultiTableSource{tables: []source.SourceTableInfo{table}, records: mustClosedRecords()}
+	multiJob := &MultiTableIngestionJob{
+		Config:         job.Config,
+		Source:         src,
+		Destination:    base,
+		Tables:         src.tables,
+		TableDestNames: map[string]string{table.Name: "landing.items"},
+	}
+	require.NoError(t, (&ReplaceStrategy{}).ExecuteMultiTable(t.Context(), multiJob))
+	require.Empty(t, base.prepareCalls[0].PrimaryKeys)
+	require.Len(t, base.mergeCalls, 1)
+}

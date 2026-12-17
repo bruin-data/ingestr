@@ -2310,3 +2310,418 @@ func TestClickHouseDestination_MySQLCDC_EndToEnd(t *testing.T) {
 		require.Equal(t, "a2", name1)
 	})
 }
+
+func TestClickHouseDestination_BackslashIdentifiersAndCDCAppendEngine(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	ctx := context.Background()
+	container, uri, err := startClickHouseContainer(ctx)
+	if err != nil {
+		t.Skipf("failed to start ClickHouse container: %v", err)
+	}
+	t.Cleanup(func() { _ = container.Terminate(ctx) })
+
+	dest := chdest.NewClickHouseDestination()
+	require.NoError(t, dest.Connect(ctx, uri))
+	t.Cleanup(func() { _ = dest.Close(ctx) })
+
+	opts, err := clickhouse.ParseDSN(uri)
+	require.NoError(t, err)
+	conn := clickhouse.OpenDB(opts)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	t.Run("backslashes in table and column names are kept literally", func(t *testing.T) {
+		name := fmt.Sprintf(`bs_%d_a\nb\`, time.Now().UnixNano())
+		require.NoError(t, dest.PrepareTable(ctx, destpkg.PrepareOptions{
+			Table: clickhouseDB + "." + name,
+			Schema: &schema.TableSchema{Columns: []schema.Column{
+				{Name: "id", DataType: schema.TypeInt64},
+				{Name: `odd\col`, DataType: schema.TypeString, Nullable: true},
+			}},
+			PrimaryKeys: []string{"id"},
+		}))
+		var count uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT count() FROM system.columns WHERE database = ? AND table = ? AND name = ?", clickhouseDB, name, `odd\col`).Scan(&count))
+		require.Equal(t, uint64(1), count, "table and column must exist under their literal names")
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT count() FROM system.tables WHERE database = ? AND name LIKE 'bs_%' AND position(name, '\n') > 0", clickhouseDB).Scan(&count))
+		require.Equal(t, uint64(0), count, "no table name may contain a decoded newline")
+
+		ts := &schema.TableSchema{Columns: []schema.Column{
+			{Name: "id", DataType: schema.TypeInt64},
+			{Name: `odd\col`, DataType: schema.TypeString, Nullable: true},
+		}}
+		arrowSchema := arrow.NewSchema([]arrow.Field{
+			{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+			{Name: `odd\col`, Type: arrow.BinaryTypes.String, Nullable: true},
+		}, nil)
+		b := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+		defer b.Release()
+		b.Field(0).(*array.Int64Builder).Append(1)
+		b.Field(1).(*array.StringBuilder).Append("kept")
+		records := make(chan source.RecordBatchResult, 1)
+		records <- source.RecordBatchResult{Batch: b.NewRecordBatch()}
+		close(records)
+		require.NoError(t, dest.Write(ctx, records, destpkg.WriteOptions{Table: clickhouseDB + "." + name, Schema: ts}))
+		var got string
+		require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("SELECT `odd\\col` FROM %s.`%s`", clickhouseDB, strings.ReplaceAll(name, `\`, `\\`))).Scan(&got))
+		require.Equal(t, "kept", got)
+		require.NoError(t, dest.DropTable(ctx, clickhouseDB+"."+name))
+	})
+
+	t.Run("CDC append with keys keeps every change row", func(t *testing.T) {
+		table := fmt.Sprintf("cdc_append_engine_%d", time.Now().UnixNano())
+		defer cleanupClickHouseTable(ctx, uri, clickhouseDB+"."+table)
+		require.NoError(t, dest.PrepareTable(ctx, destpkg.PrepareOptions{
+			Table: clickhouseDB + "." + table,
+			Schema: &schema.TableSchema{Columns: []schema.Column{
+				{Name: "id", DataType: schema.TypeInt64},
+				{Name: "name", DataType: schema.TypeString},
+				{Name: destpkg.CDCLSNColumn, DataType: schema.TypeString},
+				{Name: destpkg.CDCDeletedColumn, DataType: schema.TypeBoolean},
+			}},
+			PrimaryKeys: []string{"id"},
+			CDCMode:     true,
+			CDCKeys:     []string{"id"},
+			Strategy:    string(config.StrategyAppend),
+		}))
+		var engine string
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT engine FROM system.tables WHERE database = ? AND name = ?", clickhouseDB, table).Scan(&engine))
+		require.Equal(t, "MergeTree", engine)
+		for _, lsn := range []string{"1", "2"} {
+			execCH(t, conn, ctx, fmt.Sprintf("INSERT INTO %s.%s VALUES (7, 'v%s', '%s', false)", clickhouseDB, table, lsn, lsn))
+		}
+		execCH(t, conn, ctx, fmt.Sprintf("OPTIMIZE TABLE %s.%s FINAL", clickhouseDB, table))
+		var rows uint64
+		require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("SELECT count() FROM %s.%s", clickhouseDB, table)).Scan(&rows))
+		require.Equal(t, uint64(2), rows, "both change events for id=7 must survive a merge")
+	})
+}
+
+func execCH(t *testing.T, conn *sql.DB, ctx context.Context, query string) {
+	t.Helper()
+	_, err := conn.ExecContext(ctx, query)
+	require.NoError(t, err)
+}
+
+func TestClickHouseDestination_CDCShadowPublicationRefusesShardedCluster(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	ctx := context.Background()
+	cfgPath := t.TempDir() + "/two_shards.xml"
+	require.NoError(t, os.WriteFile(cfgPath, []byte(`<clickhouse><remote_servers><two_shards>
+<shard><replica><host>127.0.0.1</host><port>9000</port></replica></shard>
+<shard><replica><host>127.0.0.2</host><port>9000</port></replica></shard>
+</two_shards></remote_servers></clickhouse>`), 0o600))
+	container, err := chmodule.Run(
+		ctx,
+		"clickhouse/clickhouse-server:24.3",
+		chmodule.WithDatabase(clickhouseDB),
+		chmodule.WithUsername(clickhouseUser),
+		chmodule.WithPassword(clickhousePassword),
+		chmodule.WithConfigFile(cfgPath),
+		testcontainers.WithWaitStrategyAndDeadline(120*time.Second,
+			wait.ForListeningPort("9000/tcp").WithStartupTimeout(120*time.Second),
+			wait.ForHTTP("/ping").WithPort("8123/tcp").WithStartupTimeout(120*time.Second),
+		),
+	)
+	if err != nil {
+		t.Skipf("failed to start ClickHouse container: %v", err)
+	}
+	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	host, err := container.Host(ctx)
+	require.NoError(t, err)
+	port, err := container.MappedPort(ctx, "9000")
+	require.NoError(t, err)
+	uri := fmt.Sprintf("clickhouse://%s:%s@%s:%s/%s", clickhouseUser, clickhousePassword, host, port.Port(), clickhouseDB)
+
+	local := chdest.NewClickHouseDestination()
+	require.NoError(t, local.Connect(ctx, uri))
+	t.Cleanup(func() { _ = local.Close(ctx) })
+	table := fmt.Sprintf("%s.cdc_sharded_%d", clickhouseDB, time.Now().UnixNano())
+	require.NoError(t, local.PrepareTable(ctx, destpkg.PrepareOptions{
+		Table:       table,
+		Schema:      &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}},
+		PrimaryKeys: []string{"id"},
+	}))
+	inc, exists, err := local.CDCTargetIncarnation(ctx, table)
+	require.NoError(t, err)
+	require.True(t, exists)
+
+	sharded := chdest.NewClickHouseDestination()
+	require.NoError(t, sharded.Connect(ctx, uri+"?cluster=two_shards"))
+	t.Cleanup(func() { _ = sharded.Close(ctx) })
+	err = sharded.MergeCDCTablesAtomically(ctx, []destpkg.CDCAtomicTableMerge{{Truncate: true, Options: destpkg.MergeOptions{
+		TargetTable: table, StagingTable: "_bruin_staging.unused", PrimaryKeys: []string{"id"},
+		Columns: []string{"id", destpkg.CDCLSNColumn, destpkg.CDCDeletedColumn}, CDCExpectedIncarnation: inc,
+	}}})
+	require.ErrorContains(t, err, `not supported on cluster "two_shards": it has 2 shards`)
+
+	firstLoad := fmt.Sprintf("%s.cdc_sharded_first_%d", clickhouseDB, time.Now().UnixNano())
+	err = sharded.SwapTable(ctx, destpkg.SwapOptions{
+		StagingTable: table, TargetTable: firstLoad,
+		Schema: &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}, {Name: destpkg.CDCDeletedColumn, DataType: schema.TypeBoolean}}},
+	})
+	require.ErrorContains(t, err, `not supported on cluster "two_shards": it has 2 shards`)
+	_, exists, err = local.CDCTargetIncarnation(ctx, firstLoad)
+	require.NoError(t, err)
+	require.False(t, exists, "a refused first load must not publish the target")
+}
+
+func TestClickHouseDestination_HardDeleteFullRefreshPurgesCatchUpDeletes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	ctx := context.Background()
+	container, uri, err := startClickHouseContainer(ctx)
+	if err != nil {
+		t.Skipf("failed to start ClickHouse container: %v", err)
+	}
+	t.Cleanup(func() { _ = container.Terminate(ctx) })
+
+	dest := chdest.NewClickHouseDestination()
+	require.NoError(t, dest.Connect(ctx, uri))
+	t.Cleanup(func() { _ = dest.Close(ctx) })
+	opts, err := clickhouse.ParseDSN(uri)
+	require.NoError(t, err)
+	conn := clickhouse.OpenDB(opts)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	ts := &schema.TableSchema{Columns: []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64},
+		{Name: "name", DataType: schema.TypeString, Nullable: true},
+		{Name: destpkg.CDCLSNColumn, DataType: schema.TypeString},
+		{Name: destpkg.CDCDeletedColumn, DataType: schema.TypeBoolean},
+	}, PrimaryKeys: []string{"id"}}
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: destpkg.CDCLSNColumn, Type: arrow.BinaryTypes.String},
+		{Name: destpkg.CDCDeletedColumn, Type: arrow.FixedWidthTypes.Boolean},
+	}, nil)
+	writeSnapshotAndCatchUp := func(table string) {
+		b := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+		defer b.Release()
+		for _, row := range []struct {
+			id      int64
+			name    string
+			lsn     string
+			deleted bool
+		}{{7, "snapshot", "0/10", false}, {8, "kept", "0/10", false}, {7, "snapshot", "0/20", true}} {
+			b.Field(0).(*array.Int64Builder).Append(row.id)
+			b.Field(1).(*array.StringBuilder).Append(row.name)
+			b.Field(2).(*array.StringBuilder).Append(row.lsn)
+			b.Field(3).(*array.BooleanBuilder).Append(row.deleted)
+		}
+		records := make(chan source.RecordBatchResult, 1)
+		records <- source.RecordBatchResult{Batch: b.NewRecordBatch()}
+		close(records)
+		require.NoError(t, dest.WriteParallel(ctx, records, destpkg.WriteOptions{Table: table, Schema: ts, StagingTable: true}))
+	}
+	liveIDs := func(table string) []int64 {
+		rows, err := conn.QueryContext(ctx, fmt.Sprintf("SELECT id FROM %s FINAL ORDER BY id", table))
+		require.NoError(t, err)
+		defer func() { _ = rows.Close() }()
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			require.NoError(t, rows.Scan(&id))
+			ids = append(ids, id)
+		}
+		require.NoError(t, rows.Err())
+		return ids
+	}
+	suffix := time.Now().UnixNano()
+
+	t.Run("a keyed staging swapped as-is keeps the deleted row", func(t *testing.T) {
+		target := fmt.Sprintf("%s.hd_unnormalised_%d", clickhouseDB, suffix)
+		staging := fmt.Sprintf("_bruin_staging.hd_unnormalised_stage_%d", suffix)
+		defer cleanupClickHouseTable(ctx, uri, target)
+		require.NoError(t, dest.PrepareTable(ctx, destpkg.PrepareOptions{
+			Table: staging, TargetTable: target, Schema: ts, DropFirst: true,
+			PrimaryKeys: []string{"id"}, CDCMode: true, CDCKeys: []string{"id"},
+		}))
+		writeSnapshotAndCatchUp(staging)
+		require.NoError(t, dest.SwapTable(ctx, destpkg.SwapOptions{StagingTable: staging, TargetTable: target}))
+		require.Equal(t, []int64{7, 8}, liveIDs(target), "the tombstone is a live row, so the hard delete is not applied")
+	})
+
+	t.Run("normalising the raw staging before the swap purges the deleted row", func(t *testing.T) {
+		target := fmt.Sprintf("%s.hd_normalised_%d", clickhouseDB, suffix)
+		raw := fmt.Sprintf("_bruin_staging.hd_raw_%d", suffix)
+		normalised := fmt.Sprintf("_bruin_staging.hd_norm_%d", suffix)
+		defer cleanupClickHouseTable(ctx, uri, target)
+		require.NoError(t, dest.PrepareTable(ctx, destpkg.PrepareOptions{
+			Table: raw, TargetTable: target, Schema: ts, DropFirst: true, CDCMode: true, CDCKeys: []string{"id"},
+		}))
+		writeSnapshotAndCatchUp(raw)
+		require.NoError(t, dest.PrepareTable(ctx, destpkg.PrepareOptions{
+			Table: normalised, TargetTable: target, Schema: ts, DropFirst: true,
+			PrimaryKeys: []string{"id"}, CDCMode: true, CDCKeys: []string{"id"},
+		}))
+		require.NoError(t, dest.MergeTable(ctx, destpkg.MergeOptions{
+			StagingTable: raw, TargetTable: normalised, PrimaryKeys: []string{"id"},
+			Columns: ts.ColumnNames(), IncrementalKey: destpkg.CDCLSNColumn, Schema: ts, CDCHardDelete: true,
+		}))
+		require.NoError(t, dest.DropTable(ctx, raw))
+		require.NoError(t, dest.SwapTable(ctx, destpkg.SwapOptions{StagingTable: normalised, TargetTable: target}))
+		require.Equal(t, []int64{8}, liveIDs(target))
+	})
+}
+
+func TestClickHouseDestination_ReplaceStagingKeysCollapseVersions(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	ctx := context.Background()
+	container, uri, err := startClickHouseContainer(ctx)
+	if err != nil {
+		t.Skipf("failed to start ClickHouse container: %v", err)
+	}
+	t.Cleanup(func() { _ = container.Terminate(ctx) })
+
+	dest := chdest.NewClickHouseDestination()
+	require.NoError(t, dest.Connect(ctx, uri))
+	t.Cleanup(func() { _ = dest.Close(ctx) })
+	opts, err := clickhouse.ParseDSN(uri)
+	require.NoError(t, err)
+	conn := clickhouse.OpenDB(opts)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	ts := &schema.TableSchema{Columns: []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64},
+		{Name: "name", DataType: schema.TypeString, Nullable: true},
+		{Name: destpkg.CDCLSNColumn, DataType: schema.TypeString},
+		{Name: destpkg.CDCDeletedColumn, DataType: schema.TypeBoolean},
+	}, PrimaryKeys: []string{"id"}}
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: destpkg.CDCLSNColumn, Type: arrow.BinaryTypes.String},
+		{Name: destpkg.CDCDeletedColumn, Type: arrow.FixedWidthTypes.Boolean},
+	}, nil)
+
+	publish := func(t *testing.T, label string, stagingKeys []string) (string, string, uint64) {
+		suffix := time.Now().UnixNano()
+		target := fmt.Sprintf("%s.versions_%s_%d", clickhouseDB, label, suffix)
+		staging := fmt.Sprintf("_bruin_staging.versions_%s_stage_%d", label, suffix)
+		t.Cleanup(func() { cleanupClickHouseTable(ctx, uri, target) })
+		require.NoError(t, dest.PrepareTable(ctx, destpkg.PrepareOptions{
+			Table: staging, TargetTable: target, Schema: ts, DropFirst: true, PrimaryKeys: stagingKeys,
+		}))
+		b := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+		defer b.Release()
+		for _, row := range []struct {
+			name, lsn string
+		}{{"snapshot", "0/10"}, {"updated", "0/20"}} {
+			b.Field(0).(*array.Int64Builder).Append(7)
+			b.Field(1).(*array.StringBuilder).Append(row.name)
+			b.Field(2).(*array.StringBuilder).Append(row.lsn)
+			b.Field(3).(*array.BooleanBuilder).Append(false)
+		}
+		records := make(chan source.RecordBatchResult, 1)
+		records <- source.RecordBatchResult{Batch: b.NewRecordBatch()}
+		close(records)
+		require.NoError(t, dest.WriteParallel(ctx, records, destpkg.WriteOptions{Table: staging, Schema: ts, StagingTable: true}))
+		require.NoError(t, dest.SwapTable(ctx, destpkg.SwapOptions{StagingTable: staging, TargetTable: target, PrimaryKeys: ts.PrimaryKeys}))
+
+		db, name, _ := strings.Cut(target, ".")
+		var engine, sortingKey string
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT engine, sorting_key FROM system.tables WHERE database = ? AND name = ?", db, name).Scan(&engine, &sortingKey))
+		final := ""
+		if strings.Contains(engine, "Replacing") {
+			final = " FINAL"
+		}
+		var rows uint64
+		require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("SELECT count() FROM %s%s WHERE id = 7", target, final)).Scan(&rows))
+		return engine, sortingKey, rows
+	}
+
+	t.Run("unkeyed staging publishes both versions", func(t *testing.T) {
+		engine, sortingKey, rows := publish(t, "unkeyed", nil)
+		require.Equal(t, "MergeTree", engine)
+		require.Empty(t, sortingKey)
+		require.Equal(t, uint64(2), rows)
+	})
+
+	t.Run("keyed staging collapses versions by the primary key", func(t *testing.T) {
+		engine, sortingKey, rows := publish(t, "keyed", []string{"id"})
+		require.Equal(t, "ReplacingMergeTree", engine)
+		require.Equal(t, "id", sortingKey)
+		require.Equal(t, uint64(1), rows)
+	})
+}
+
+func TestClickHouseDestination_PostgresCDC_ManagedAppendFenced(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	ctx := context.Background()
+	chContainer, chURI, err := startClickHouseContainer(ctx)
+	if err != nil {
+		t.Skipf("failed to start ClickHouse container: %v", err)
+	}
+	t.Cleanup(func() { _ = chContainer.Terminate(ctx) })
+	pgContainer, pgURI := startPostgresCDCContainerForClickHouse(t, ctx)
+	t.Cleanup(func() { _ = pgContainer.Terminate(ctx) })
+	pool, err := pgxpool.New(ctx, pgURI)
+	require.NoError(t, err)
+	defer pool.Close()
+	pgExec := func(q string) {
+		t.Helper()
+		_, execErr := pool.Exec(ctx, q)
+		require.NoError(t, execErr)
+	}
+
+	schemaName := fmt.Sprintf("ch_pg_append_%d", time.Now().UnixNano())
+	pgExec(fmt.Sprintf(`
+		CREATE SCHEMA %[1]s;
+		CREATE TABLE %[1]s.items (id BIGINT PRIMARY KEY, value TEXT);
+		INSERT INTO %[1]s.items VALUES (1, 'a'), (2, 'b'), (3, 'c');
+		CREATE PUBLICATION %[1]s FOR TABLE %[1]s.items;
+	`, schemaName))
+	destTable := clickhouseDB + "." + schemaName + "_items"
+
+	cfg := config.DefaultConfig()
+	cfg.SourceURI = strings.Replace(pgURI, "postgres://", "postgres+cdc://", 1) + "&publication=" + schemaName + "&slot=" + schemaName
+	cfg.SourceTable = schemaName + ".items"
+	cfg.DestURI = chURI
+	cfg.DestTable = destTable
+	cfg.IncrementalStrategy = config.StrategyAppend
+
+	dest := chdest.NewClickHouseDestination()
+	require.NoError(t, dest.Connect(ctx, chURI))
+	t.Cleanup(func() { _ = dest.Close(ctx) })
+
+	require.NoError(t, pipeline.New(cfg).Run(ctx))
+	require.Equal(t, 3, countClickHouseRows(t, ctx, chURI, destTable))
+	inc, exists, err := dest.CDCTargetIncarnation(ctx, destTable)
+	require.NoError(t, err)
+	require.True(t, exists)
+
+	pgExec(fmt.Sprintf("INSERT INTO %[1]s.items VALUES (4, 'd'); UPDATE %[1]s.items SET value = 'a2' WHERE id = 1", schemaName))
+	require.NoError(t, pipeline.New(cfg).Run(ctx))
+	require.Equal(t, 5, countClickHouseRows(t, ctx, chURI, destTable), "append keeps every change event")
+	opts, err := clickhouse.ParseDSN(chURI)
+	require.NoError(t, err)
+	chDB := clickhouse.OpenDB(opts)
+	t.Cleanup(func() { _ = chDB.Close() })
+	_, err = chDB.ExecContext(ctx, "SYSTEM FLUSH LOGS")
+	require.NoError(t, err)
+	var fencedPublishes int
+	require.NoError(t, chDB.QueryRowContext(ctx,
+		"SELECT count() FROM system.query_log WHERE type = 'QueryFinish' AND query LIKE 'EXCHANGE TABLES%__ingestr_cdc_shw%' AND position(query, ?) > 0",
+		schemaName+"_items",
+	).Scan(&fencedPublishes))
+	require.Positive(t, fencedPublishes, "the managed CDC append must publish through the incarnation-fenced shadow")
+
+	pgExec(fmt.Sprintf("TRUNCATE %[1]s.items; INSERT INTO %[1]s.items VALUES (9, 'z')", schemaName))
+	require.NoError(t, pipeline.New(cfg).Run(ctx))
+	require.Equal(t, 1, countClickHouseRows(t, ctx, chURI, destTable), "a source TRUNCATE resets the fenced target")
+
+	after, exists, err := dest.CDCTargetIncarnation(ctx, destTable)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, inc, after, "fenced writes keep the bound logical incarnation")
+}
