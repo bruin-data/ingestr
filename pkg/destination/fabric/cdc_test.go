@@ -1811,3 +1811,56 @@ func TestManagedCDCAppendTruncateUsesFencedPath(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
+
+func TestWriteWithTruncateBoundariesFencesFabricAppend(t *testing.T) {
+	expected := destination.CDCTargetKey("", "55", "2026-01-01T00:00:00")
+	incarnationRows := func(id int64) *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"object_id", "create_date"}).AddRow(id, "2026-01-01T00:00:00")
+	}
+	truncateOnly := func() <-chan source.RecordBatchResult {
+		ch := make(chan source.RecordBatchResult, 1)
+		ch <- source.RecordBatchResult{Truncate: true, CDCWALTruncate: true}
+		close(ch)
+		return ch
+	}
+
+	t.Run("source truncate runs conditionally against the bound incarnation", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("dbo", "orders").WillReturnRows(incarnationRows(55))
+		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("dbo", "orders").WillReturnRows(incarnationRows(55))
+		mock.ExpectBegin()
+		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("dbo", "orders").WillReturnRows(incarnationRows(55))
+		mock.ExpectExec(`TRUNCATE TABLE \[dbo\]\.\[orders\]`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("dbo", "orders").WillReturnRows(incarnationRows(55))
+		mock.ExpectCommit()
+
+		dest := &FabricDestination{db: db, writeMode: writeModeInsert}
+		truncated, err := destination.WriteWithTruncateBoundaries(t.Context(), dest, truncateOnly(), destination.WriteOptions{
+			Table:                  "dbo.orders",
+			CDCExpectedIncarnation: expected,
+		})
+		require.NoError(t, err)
+		require.True(t, truncated)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("replaced target is neither written nor truncated", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("dbo", "orders").WillReturnRows(incarnationRows(77))
+
+		dest := &FabricDestination{db: db, writeMode: writeModeInsert}
+		truncated, err := destination.WriteWithTruncateBoundaries(t.Context(), dest, truncateOnly(), destination.WriteOptions{
+			Table:                  "dbo.orders",
+			CDCExpectedIncarnation: expected,
+		})
+		require.ErrorContains(t, err, "physical incarnation changed")
+		require.False(t, truncated)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
