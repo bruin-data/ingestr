@@ -124,11 +124,11 @@ func (d *PostgresDestination) PrepareTable(ctx context.Context, opts destination
 	startCreate := time.Now()
 	createSQL := buildCreateTableSQL(resolvedTable, opts.Schema.Columns, opts.PrimaryKeys)
 	_, err = d.pool.Exec(ctx, createSQL)
-	if isConcurrentCreateConflict(err) {
-		// CREATE TABLE IF NOT EXISTS is not race-safe: when another session
-		// creates the same table (e.g. the shared CDC registry) concurrently, the
-		// loser fails on the catalog's unique indexes once the winner commits.
-		// The table now exists, so a retry is the intended no-op.
+	// CREATE TABLE IF NOT EXISTS is not race-safe: when another session
+	// creates the same table (e.g. the shared CDC registry) concurrently, the
+	// loser fails on a catalog conflict once the winner commits. The table then
+	// exists, so a retry is the intended no-op.
+	for attempt := 0; attempt < 3 && isConcurrentCreateConflict(err); attempt++ {
 		_, err = d.pool.Exec(ctx, createSQL)
 	}
 	if err != nil {
@@ -154,10 +154,18 @@ func (d *PostgresDestination) PrepareTable(ctx context.Context, opts destination
 
 // isConcurrentCreateConflict reports the errors PostgreSQL raises when two
 // sessions run CREATE TABLE IF NOT EXISTS for the same name at once:
-// unique_violation on pg_type/pg_class or duplicate_table.
+// unique_violation on pg_type/pg_class, duplicate_object for the row type, or
+// duplicate_table.
 func isConcurrentCreateConflict(err error) bool {
 	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && (pgErr.Code == "23505" || pgErr.Code == "42P07")
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	switch pgErr.Code {
+	case "23505", "42710", "42P07":
+		return true
+	}
+	return false
 }
 
 func (d *PostgresDestination) ensurePrimaryKey(ctx context.Context, schemaName, tableName string, primaryKeys []string, requireMatch bool) error {
