@@ -53,6 +53,7 @@ var (
 	_ destination.CDCConditionalMergeCapable   = (*FabricDestination)(nil)
 	_ destination.CDCMultiTableAtomicMerger    = (*FabricDestination)(nil)
 	_ destination.ManagedCDCRunLeaser          = (*FabricDestination)(nil)
+	_ destination.ManagedCDCTargetValidator    = (*FabricDestination)(nil)
 	_ destination.CDCConditionalSwapCapable    = (*FabricDestination)(nil)
 	_ destination.CDCConditionalSwapPlanner    = (*FabricDestination)(nil)
 	_ destination.ReplaceStagingPolicyProvider = (*FabricDestination)(nil)
@@ -746,7 +747,28 @@ func (d *FabricDestination) ClaimCDCTarget(ctx context.Context, claimTable strin
 	return err
 }
 
+// ValidateManagedCDCTarget rejects targets in another warehouse: target claims
+// and run leases live in the connected warehouse, so a connector connected
+// directly to the target's warehouse would not see them.
+func (d *FabricDestination) ValidateManagedCDCTarget(_ context.Context, table string) error {
+	if strings.TrimSpace(table) == "" {
+		return nil
+	}
+	return d.requireConnectedWarehouse(table)
+}
+
+func (d *FabricDestination) requireConnectedWarehouse(table string) error {
+	parts := tablename.Split(table)
+	if len(parts) == 3 && !strings.EqualFold(parts[0], d.database) {
+		return fmt.Errorf("fabric managed CDC target %q must be in the connected warehouse %q", table, d.database)
+	}
+	return nil
+}
+
 func (d *FabricDestination) claimCDCTarget(ctx context.Context, claimTable string, claim destination.CDCTargetClaim) (bool, error) {
+	if err := d.requireConnectedWarehouse(claim.DestinationTable); err != nil {
+		return false, err
+	}
 	ownerID, err := claim.OwnerID()
 	if err != nil {
 		return false, err
