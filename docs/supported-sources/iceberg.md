@@ -282,7 +282,7 @@ Iceberg supports `append`, `replace`, `merge`, `delete+insert`, and `scd2`.
 
 `replace` writes a new Iceberg overwrite snapshot for the destination table. The incremental strategies are implemented natively: each run stages the incoming rows in a temporary Iceberg table and then commits a single atomic snapshot with the changes.
 
-- `merge` upserts by primary key: rows with duplicate primary keys are deduplicated (the highest `--incremental-key` value wins when one is set), existing rows are updated in place, and net-new rows are inserted. CDC streams are merged with delete awareness.
+- `merge` upserts by primary key: rows with duplicate primary keys are deduplicated (the highest `--incremental-key` value wins when one is set), existing rows are updated in place, and net-new rows are inserted. CDC streams are merged with delete awareness. CDC runs resume from the highest `_cdc_lsn` stored in the destination table, so only changes since the last run are read. Use `--full-refresh` to take a new snapshot. Sources that need destination-managed CDC state (`postgres+cdc`, `mysql+cdc`, `mariadb+cdc`) are not supported with Iceberg yet.
 - `delete+insert` deletes the rows whose incremental key falls inside the loaded interval and inserts the staged rows (deduplicated by primary key when one is set).
 - `scd2` maintains slowly-changing-dimension history with `_scd_valid_from`, `_scd_valid_to`, and `_scd_is_current` columns.
 
