@@ -123,7 +123,13 @@ func (d *PostgresDestination) PrepareTable(ctx context.Context, opts destination
 
 	startCreate := time.Now()
 	createSQL := buildCreateTableSQL(resolvedTable, opts.Schema.Columns, opts.PrimaryKeys)
-	if _, err := d.pool.Exec(ctx, createSQL); err != nil {
+	_, err = d.pool.Exec(ctx, createSQL)
+	// CREATE TABLE IF NOT EXISTS is not race-safe; once the concurrent creator
+	// commits, the retry is a no-op.
+	for attempt := 0; attempt < 3 && isConcurrentCreateConflict(err); attempt++ {
+		_, err = d.pool.Exec(ctx, createSQL)
+	}
+	if err != nil {
 		config.LogFailedQuery(createSQL, err)
 		return fmt.Errorf("failed to create table: %w", err)
 	}
@@ -142,6 +148,20 @@ func (d *PostgresDestination) PrepareTable(ctx context.Context, opts destination
 	}
 
 	return nil
+}
+
+// isConcurrentCreateConflict matches the errors raised by racing CREATE TABLE
+// IF NOT EXISTS statements.
+func isConcurrentCreateConflict(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	switch pgErr.Code {
+	case "23505", "42710", "42P07":
+		return true
+	}
+	return false
 }
 
 func (d *PostgresDestination) ensurePrimaryKey(ctx context.Context, schemaName, tableName string, primaryKeys []string, requireMatch bool) error {

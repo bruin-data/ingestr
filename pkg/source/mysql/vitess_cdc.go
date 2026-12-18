@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -456,18 +458,30 @@ func (s *VitessCDCSource) streamVGroup(ctx context.Context, cc *grpc.ClientConn,
 		return nil
 	}
 
-	streamCtx, cancelStream := context.WithCancel(ctx)
-	defer cancelStream()
-
-	reader, err := vtgateservicepb.NewVitessClient(cc).VStream(streamCtx, &vtgatepb.VStreamRequest{
-		TabletType: topodatapb.TabletType_PRIMARY,
-		Vgtid:      startVGtid,
-		Filter:     &binlogdatapb.Filter{Rules: rules},
-		Flags:      &vtgatepb.VStreamFlags{HeartbeatInterval: 1, StopOnReshard: false},
-	})
-	if err != nil {
-		return fmt.Errorf("failed to start Vitess VStream: %w", err)
+	cancelStream := func() {}
+	defer func() { cancelStream() }()
+	var recvCh <-chan vitessVStreamReceiveResult
+	openStream := func(from *binlogdatapb.VGtid) error {
+		cancelStream()
+		var streamCtx context.Context
+		streamCtx, cancelStream = context.WithCancel(ctx)
+		reader, err := vtgateservicepb.NewVitessClient(cc).VStream(streamCtx, &vtgatepb.VStreamRequest{
+			TabletType: topodatapb.TabletType_PRIMARY,
+			Vgtid:      from,
+			Filter:     &binlogdatapb.Filter{Rules: rules},
+			Flags:      &vtgatepb.VStreamFlags{HeartbeatInterval: 1, StopOnReshard: false},
+		})
+		if err != nil {
+			return fmt.Errorf("failed to start Vitess VStream: %w", err)
+		}
+		recvCh = receiveVitessVStream(streamCtx, reader)
+		return nil
 	}
+	if err := openStream(startVGtid); err != nil {
+		return err
+	}
+	shardSeen := vitessShardClock(shards, time.Now())
+	var lastStallCheck time.Time
 
 	batchSize := mysqlCDCStreamBatchSize(opts)
 	buffers := make(map[string]*mysqlCDCChangeBuffer, len(targets))
@@ -532,7 +546,6 @@ func (s *VitessCDCSource) streamVGroup(ctx context.Context, cc *grpc.ClientConn,
 		defer flushTicker.Stop()
 		flushTicks = flushTicker.C
 	}
-	recvCh := receiveVitessVStream(streamCtx, reader)
 
 	for {
 		var resp *vtgatepb.VStreamResponse
@@ -576,6 +589,9 @@ func (s *VitessCDCSource) streamVGroup(ctx context.Context, cc *grpc.ClientConn,
 		}
 
 		for _, ev := range resp.Events {
+			if ev.Shard != "" {
+				shardSeen[ev.Shard] = time.Now()
+			}
 			switch ev.Type {
 			case binlogdatapb.VEventType_FIELD:
 				fe := ev.FieldEvent
@@ -650,13 +666,83 @@ func (s *VitessCDCSource) streamVGroup(ctx context.Context, cc *grpc.ClientConn,
 		// fallback for streams that never surface a comparable position (e.g. a
 		// fresh copy of an empty table on an idle keyspace emits no VGTID):
 		// vtgate sends it only when nothing was delivered for a full interval,
-		// which after a completed copy means the stream is fully caught up.
-		if stopAtBoundary && len(copyPending) == 0 && len(txnRows) == 0 && (idleHeartbeat || vitessCaughtUp(latestVGtid, stopByShard, s.keyspace)) {
+		// which after a completed copy means the stream is fully caught up,
+		// unless a shard is still short of its boundary (see the stall check).
+		now := time.Now()
+		checkStall := now.Sub(lastStallCheck) >= time.Second
+		var behind []string
+		if stopAtBoundary && (idleHeartbeat || checkStall) {
+			behind = vitessShardsBehind(latestVGtid, stopByShard, s.keyspace)
+		}
+		if stopAtBoundary && len(copyPending) == 0 && len(txnRows) == 0 &&
+			((idleHeartbeat && len(behind) == 0) || vitessCaughtUp(latestVGtid, stopByShard, s.keyspace)) {
 			config.Debug("[SOURCE] Vitess CDC: caught up to stop boundary; finishing batch")
 			return flushBuffers(ctx)
 		}
+
+		// A healthy shard that owes a copy or is short of the boundary always
+		// sends events (a GTID/COMMIT per replayed transaction), so a silent one
+		// has stalled: after a binlog error such as errno 1236 vtgate excludes
+		// its only tablet and waits forever without an error. A new VStream gets
+		// a fresh tablet picker and resumes from the VGTID.
+		if !checkStall || len(txnRows) > 0 {
+			idleHeartbeat = false
+			continue
+		}
+		lastStallCheck = now
+		waiting := maps.Clone(copyPending)
+		for _, shard := range behind {
+			waiting[shard] = true
+		}
+		if stalled := vitessStalledShards(shardSeen, waiting, now, vitessStallTimeout); len(stalled) > 0 {
+			restartFrom := latestVGtid
+			if restartFrom == nil {
+				restartFrom = startVGtid
+			}
+			copyPending = vitessPendingCopyAfterRestart(copyPending, restartFrom)
+			config.Debug("[SOURCE] Vitess CDC: stream stalled on shards %v; reopening VStream with copy pending on %v", stalled, copyPending)
+			if err := openStream(restartFrom); err != nil {
+				return err
+			}
+			shardSeen = vitessShardClock(shards, time.Now())
+		}
 		idleHeartbeat = false
 	}
+}
+
+// vitessStallTimeout is how long a shard the stream is waiting on may go
+// without delivering any event before the VStream is reopened.
+var vitessStallTimeout = 15 * time.Second
+
+func vitessShardClock(shards []string, now time.Time) map[string]time.Time {
+	seen := make(map[string]time.Time, len(shards))
+	for _, shard := range shards {
+		seen[shard] = now
+	}
+	return seen
+}
+
+func vitessStalledShards(seen map[string]time.Time, waiting map[string]bool, now time.Time, timeout time.Duration) []string {
+	var stalled []string
+	for shard := range waiting {
+		if now.Sub(seen[shard]) >= timeout {
+			stalled = append(stalled, shard)
+		}
+	}
+	slices.Sort(stalled)
+	return stalled
+}
+
+// vitessPendingCopyAfterRestart keeps only shards the restarted stream will
+// copy again (empty GTID or TablePKs); others never send COPY_COMPLETED.
+func vitessPendingCopyAfterRestart(pending map[string]bool, from *binlogdatapb.VGtid) map[string]bool {
+	out := make(map[string]bool, len(pending))
+	for _, sg := range from.GetShardGtids() {
+		if pending[sg.GetShard()] && (sg.GetGtid() == "" || len(sg.GetTablePKs()) > 0) {
+			out[sg.GetShard()] = true
+		}
+	}
+	return out
 }
 
 type vitessVStreamReceiver interface {
@@ -807,6 +893,33 @@ func vitessCaughtUp(latest *binlogdatapb.VGtid, stopByShard map[string]string, k
 		}
 	}
 	return true
+}
+
+// vitessShardsBehind lists shards with a parseable position that does not yet
+// contain the stop boundary.
+func vitessShardsBehind(latest *binlogdatapb.VGtid, stopByShard map[string]string, keyspace string) []string {
+	posByShard := make(map[string]string, len(latest.GetShardGtids()))
+	for _, sg := range latest.GetShardGtids() {
+		if sg.GetKeyspace() == keyspace {
+			posByShard[sg.GetShard()] = sg.GetGtid()
+		}
+	}
+	var behind []string
+	for shard, stop := range stopByShard {
+		pos, err := vreplication.DecodePosition(posByShard[shard])
+		if err != nil || pos.IsZero() {
+			continue
+		}
+		stopPos, err := vreplication.DecodePosition(stop)
+		if err != nil || stopPos.IsZero() {
+			continue
+		}
+		if !pos.AtLeast(stopPos) {
+			behind = append(behind, shard)
+		}
+	}
+	slices.Sort(behind)
+	return behind
 }
 
 // peekVitessPositions opens a short-lived VStream at the special "current"

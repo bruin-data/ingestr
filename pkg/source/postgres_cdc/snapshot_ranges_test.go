@@ -190,7 +190,7 @@ func TestPlanSnapshotRangesUsesBoundedSample(t *testing.T) {
 			require.Contains(t, sql, "pg_relation_size(c.oid)")
 			require.Equal(t, []any{`"public"."items"`}, args)
 			return snapshotRangeTestRow(func(dest ...any) error {
-				*dest[0].(*float64) = 2_000_000
+				*dest[0].(*float64), *dest[1].(*float64) = 2_000_000, 20_000
 				return nil
 			})
 		},
@@ -206,6 +206,34 @@ func TestPlanSnapshotRangesUsesBoundedSample(t *testing.T) {
 	require.Len(t, ranges, 4)
 	require.Equal(t, []string{"9"}, ranges[1].Upper)
 	require.True(t, rows.closed)
+}
+
+// A narrow-row table holds ~256 rows per page, so a sample sized by rows alone
+// spans ~4 pages and comes back empty ~2% of the time, collapsing the plan to a
+// single serial range. The sample must span a minimum number of pages.
+func TestPlanSnapshotRangesSamplesMinimumPagesOfNarrowTables(t *testing.T) {
+	values := make([][]string, 8192)
+	for i := range values {
+		values[i] = []string{strconv.Itoa(i + 1)}
+	}
+	rows := &snapshotRangeTestRows{values: values}
+	tx := snapshotRangeTestTx{
+		queryRow: func(context.Context, string, ...any) pgx.Row {
+			return snapshotRangeTestRow(func(dest ...any) error {
+				*dest[0].(*float64), *dest[1].(*float64) = 25_600, 100
+				return nil
+			})
+		},
+		query: func(_ context.Context, _ string, args ...any) (pgx.Rows, error) {
+			percent := args[0].(float64)
+			require.InDelta(t, 32, percent, 0.000001, "32 of 100 pages")
+			require.Equal(t, 2*8192, args[1], "the limit must not truncate the larger sample")
+			return rows, nil
+		},
+	}
+	ranges, err := planSnapshotRanges(t.Context(), tx, "public.items", []string{"id"}, []string{"bigint"}, nil, nil, 4)
+	require.NoError(t, err)
+	require.Len(t, ranges, 4)
 }
 
 func TestSnapshotRangeCountBalancesWorkAndBoundsPlans(t *testing.T) {
@@ -241,7 +269,7 @@ func TestPlanSnapshotRangesOversplitsOnlyWholeTables(t *testing.T) {
 			tx := snapshotRangeTestTx{
 				queryRow: func(context.Context, string, ...any) pgx.Row {
 					return snapshotRangeTestRow(func(dest ...any) error {
-						*dest[0].(*float64) = 1_000_000_000
+						*dest[0].(*float64), *dest[1].(*float64) = 1_000_000_000, 50_000_000
 						return nil
 					})
 				},
@@ -303,7 +331,7 @@ func TestPlanSnapshotRangesClosesRowsOnFailure(t *testing.T) {
 			tx := snapshotRangeTestTx{
 				queryRow: func(context.Context, string, ...any) pgx.Row {
 					return snapshotRangeTestRow(func(dest ...any) error {
-						*dest[0].(*float64) = 100
+						*dest[0].(*float64), *dest[1].(*float64) = 100, 1
 						return nil
 					})
 				},
