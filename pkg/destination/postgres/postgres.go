@@ -124,10 +124,8 @@ func (d *PostgresDestination) PrepareTable(ctx context.Context, opts destination
 	startCreate := time.Now()
 	createSQL := buildCreateTableSQL(resolvedTable, opts.Schema.Columns, opts.PrimaryKeys)
 	_, err = d.pool.Exec(ctx, createSQL)
-	// CREATE TABLE IF NOT EXISTS is not race-safe: when another session
-	// creates the same table (e.g. the shared CDC registry) concurrently, the
-	// loser fails on a catalog conflict once the winner commits. The table then
-	// exists, so a retry is the intended no-op.
+	// CREATE TABLE IF NOT EXISTS is not race-safe; once the concurrent creator
+	// commits, the retry is a no-op.
 	for attempt := 0; attempt < 3 && isConcurrentCreateConflict(err); attempt++ {
 		_, err = d.pool.Exec(ctx, createSQL)
 	}
@@ -152,10 +150,8 @@ func (d *PostgresDestination) PrepareTable(ctx context.Context, opts destination
 	return nil
 }
 
-// isConcurrentCreateConflict reports the errors PostgreSQL raises when two
-// sessions run CREATE TABLE IF NOT EXISTS for the same name at once:
-// unique_violation on pg_type/pg_class, duplicate_object for the row type, or
-// duplicate_table.
+// isConcurrentCreateConflict matches the errors raised by racing CREATE TABLE
+// IF NOT EXISTS statements.
 func isConcurrentCreateConflict(err error) bool {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {

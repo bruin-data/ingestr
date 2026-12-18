@@ -150,11 +150,8 @@ func planSnapshotRanges(ctx context.Context, tx pgx.Tx, table string, keys, keyT
 		rangeCount = snapshotRangeCount(estimatedRows, parallelism)
 	}
 	targetSamples := max(1024, min(rangeCount, maxSnapshotRanges)*snapshotSamplesPerRange)
-	// Sized by rows alone, a narrow-row table samples only a handful of pages
-	// and the draw is empty often enough (~2% at 20k rows) to silently plan a
-	// parallel snapshot as one serial range. The limit grows with the sample
-	// so it does not truncate it to the first sampled pages in physical order;
-	// the cap bounds it when statistics report implausibly dense pages.
+	// Sized by rows alone, a small narrow-row table samples a handful of pages
+	// and an empty draw plans a parallel snapshot as one serial range.
 	sampleRows := max(float64(targetSamples), min(snapshotMinSamplePages*estimatedRows/pages, float64(8*targetSamples)))
 	samplePercent := min(100, sampleRows*100/estimatedRows)
 	query, args := snapshotRangeSampleQuery(table, keys, keyTypes, after, upper, samplePercent, 2*int(math.Ceil(sampleRows)))

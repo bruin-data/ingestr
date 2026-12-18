@@ -666,9 +666,8 @@ func (s *VitessCDCSource) streamVGroup(ctx context.Context, cc *grpc.ClientConn,
 		// fallback for streams that never surface a comparable position (e.g. a
 		// fresh copy of an empty table on an idle keyspace emits no VGTID):
 		// vtgate sends it only when nothing was delivered for a full interval,
-		// which after a completed copy means the stream is fully caught up —
-		// unless a shard is still short of its boundary, which a healthy shard
-		// never is while idle.
+		// which after a completed copy means the stream is fully caught up,
+		// unless a shard is still short of its boundary (see the stall check).
 		now := time.Now()
 		checkStall := now.Sub(lastStallCheck) >= time.Second
 		var behind []string
@@ -681,16 +680,11 @@ func (s *VitessCDCSource) streamVGroup(ctx context.Context, cc *grpc.ClientConn,
 			return flushBuffers(ctx)
 		}
 
-		// A shard owing a copy or short of the stop boundary sends events
-		// continuously: copy rows, and a GTID/COMMIT for every transaction it
-		// replays, related or not. A silent one has stalled. That happens when
-		// its stream fails with a binlog error such as errno 1236: vtgate then
-		// excludes the shard's tablet for the lifetime of the VStream and, with
-		// no other candidate, waits in its tablet picker forever without
-		// surfacing an error. Responses keep arriving at least every heartbeat
-		// interval, so the check runs here. Reopening the stream from the latest
-		// position gets a fresh tablet picker; the VGTID carries each shard's
-		// position and copy progress, so the stream resumes where it stopped.
+		// A healthy shard that owes a copy or is short of the boundary always
+		// sends events (a GTID/COMMIT per replayed transaction), so a silent one
+		// has stalled: after a binlog error such as errno 1236 vtgate excludes
+		// its only tablet and waits forever without an error. A new VStream gets
+		// a fresh tablet picker and resumes from the VGTID.
 		if !checkStall || len(txnRows) > 0 {
 			idleHeartbeat = false
 			continue
@@ -739,11 +733,8 @@ func vitessStalledShards(seen map[string]time.Time, waiting map[string]bool, now
 	return stalled
 }
 
-// vitessPendingCopyAfterRestart narrows the shards still owing a copy to those
-// whose restart position will make VStream copy again: a shard that has not
-// started (empty GTID) or is mid-copy (TablePKs). A shard whose copy finished
-// just before the restart would otherwise wait for a COPY_COMPLETED that the
-// new stream never sends.
+// vitessPendingCopyAfterRestart keeps only shards the restarted stream will
+// copy again (empty GTID or TablePKs); others never send COPY_COMPLETED.
 func vitessPendingCopyAfterRestart(pending map[string]bool, from *binlogdatapb.VGtid) map[string]bool {
 	out := make(map[string]bool, len(pending))
 	for _, sg := range from.GetShardGtids() {
@@ -904,9 +895,8 @@ func vitessCaughtUp(latest *binlogdatapb.VGtid, stopByShard map[string]string, k
 	return true
 }
 
-// vitessShardsBehind lists shards whose latest position is comparable to the
-// stop boundary but does not yet contain it. Shards without a parseable
-// position are not reported: they are what the idle-heartbeat stop is for.
+// vitessShardsBehind lists shards with a parseable position that does not yet
+// contain the stop boundary.
 func vitessShardsBehind(latest *binlogdatapb.VGtid, stopByShard map[string]string, keyspace string) []string {
 	posByShard := make(map[string]string, len(latest.GetShardGtids()))
 	for _, sg := range latest.GetShardGtids() {
