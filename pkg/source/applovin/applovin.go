@@ -72,19 +72,6 @@ var skaColumns = []string{
 	"platform", "redownloads", "sales", "size", "target_event", "traffic_source",
 }
 
-// Dimensions (non-metric columns) for merge key
-var dimensions = map[string]bool{
-	"ad_type": true, "application": true, "application_is_hidden": true,
-	"bidding_integration": true, "country": true, "day": true, "device_type": true,
-	"hour": true, "package_name": true, "placement_type": true, "platform": true,
-	"size": true, "store_id": true, "zone": true, "zone_id": true,
-	"ad": true, "ad_creative_type": true, "ad_id": true, "campaign": true,
-	"campaign_ad_type": true, "campaign_id_external": true, "campaign_package_name": true,
-	"campaign_store_id": true, "campaign_type": true, "creative_set": true,
-	"creative_set_id": true, "custom_page_id": true, "external_placement_id": true,
-	"optimization_day_target": true, "target_event": true, "traffic_source": true,
-}
-
 // typeHints defines the expected data types for columns
 // AppLovin API returns all values as strings, so we need to convert them
 var typeHints = map[string]schema.DataType{
@@ -118,10 +105,16 @@ type dateFetchResult struct {
 	err  error
 }
 
+type reportRequest struct {
+	endpoint   string
+	columns    []string
+	reportType ReportType
+	filters    url.Values
+}
+
 type AppLovinSource struct {
 	apiKey string
 	client *httpclient.Client
-	tables map[string]source.SourceTable
 }
 
 func NewAppLovinSource() *AppLovinSource {
@@ -146,7 +139,6 @@ func (s *AppLovinSource) Connect(ctx context.Context, uri string) error {
 		httpclient.WithDebug(config.DebugMode),
 	)
 
-	s.tables = s.getTables()
 	config.Debug("[APPLOVIN] Connected successfully")
 	return nil
 }
@@ -187,77 +179,83 @@ func (s *AppLovinSource) HandlesIncrementality() bool {
 	return true
 }
 
-func (s *AppLovinSource) getTables() map[string]source.SourceTable {
-	schemaFn := func(ctx context.Context) (*schema.TableSchema, error) {
-		return nil, fmt.Errorf("applovin source does not have a predefined schema; schema inference is required")
+// Every AppLovin report response is the complete set of rows for the requested
+// days, and dimension columns may come back null, so tables are keyless and each
+// run replaces the requested days wholesale via delete+insert on "day".
+func (s *AppLovinSource) dayReplaceTable(name string, req reportRequest) source.SourceTable {
+	return &source.DynamicSourceTable{
+		TableName:           name,
+		TableIncrementalKey: "day",
+		TableStrategy:       config.StrategyDeleteInsert,
+		KnownSchema:         false,
+		SchemaFn: func(ctx context.Context) (*schema.TableSchema, error) {
+			return nil, fmt.Errorf("applovin source does not have a predefined schema; schema inference is required")
+		},
+		ReadFn: func(ctx context.Context, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
+			return s.readTable(ctx, req, opts)
+		},
 	}
+}
 
+func (s *AppLovinSource) getTables(filters url.Values) map[string]source.SourceTable {
+	table := func(name, endpoint string, columns []string, reportType ReportType) source.SourceTable {
+		return s.dayReplaceTable(name, reportRequest{endpoint: endpoint, columns: columns, reportType: reportType, filters: filters})
+	}
 	return map[string]source.SourceTable{
-		"publisher-report": &source.DynamicSourceTable{
-			TableName:           "publisher-report",
-			TablePrimaryKeys:    getDimensionColumns(publisherColumns),
-			TableIncrementalKey: "",
-			TableStrategy:       config.StrategyMerge,
-			KnownSchema:         false,
-			SchemaFn:            schemaFn,
-			ReadFn: func(ctx context.Context, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
-				return s.readTable(ctx, "report", publisherColumns, ReportTypePublisher, opts)
-			},
-		},
-		"advertiser-report": &source.DynamicSourceTable{
-			TableName:           "advertiser-report",
-			TablePrimaryKeys:    getDimensionColumns(advertiserColumns),
-			TableIncrementalKey: "",
-			TableStrategy:       config.StrategyMerge,
-			KnownSchema:         false,
-			SchemaFn:            schemaFn,
-			ReadFn: func(ctx context.Context, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
-				return s.readTable(ctx, "report", advertiserColumns, ReportTypeAdvertiser, opts)
-			},
-		},
-		"advertiser-probabilistic-report": &source.DynamicSourceTable{
-			TableName:           "advertiser-probabilistic-report",
-			TablePrimaryKeys:    []string{"day"},
-			TableIncrementalKey: "day",
-			TableStrategy:       config.StrategyDeleteInsert,
-			KnownSchema:         false,
-			SchemaFn:            schemaFn,
-			ReadFn: func(ctx context.Context, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
-				return s.readTable(ctx, "probabilisticReport", probabilisticColumns, ReportTypeAdvertiser, opts)
-			},
-		},
-		"advertiser-ska-report": &source.DynamicSourceTable{
-			TableName:           "advertiser-ska-report",
-			TablePrimaryKeys:    []string{"day"},
-			TableIncrementalKey: "day",
-			TableStrategy:       config.StrategyDeleteInsert,
-			KnownSchema:         false,
-			SchemaFn:            schemaFn,
-			ReadFn: func(ctx context.Context, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
-				return s.readTable(ctx, "skaReport", skaColumns, ReportTypeAdvertiser, opts)
-			},
-		},
+		"publisher-report":                table("publisher-report", "report", publisherColumns, ReportTypePublisher),
+		"advertiser-report":               table("advertiser-report", "report", advertiserColumns, ReportTypeAdvertiser),
+		"advertiser-probabilistic-report": table("advertiser-probabilistic-report", "probabilisticReport", probabilisticColumns, ReportTypeAdvertiser),
+		"advertiser-ska-report":           table("advertiser-ska-report", "skaReport", skaColumns, ReportTypeAdvertiser),
 	}
 }
 
 func (s *AppLovinSource) GetTable(ctx context.Context, req source.TableRequest) (source.SourceTable, error) {
-	// Handle custom reports: custom:{endpoint}:{report_type}:{dimensions}
-	if strings.HasPrefix(req.Name, "custom:") {
-		return s.createCustomReportTable(req.Name)
+	name, filters, err := parseTableFilters(req.Name)
+	if err != nil {
+		return nil, err
 	}
 
-	table, ok := s.tables[req.Name]
+	// Handle custom reports: custom:{endpoint}:{report_type}:{dimensions}
+	if strings.HasPrefix(name, "custom:") {
+		return s.createCustomReportTable(name, filters)
+	}
+
+	tables := s.getTables(filters)
+	table, ok := tables[name]
 	if !ok {
-		tables := make([]string, 0, len(s.tables))
-		for t := range s.tables {
-			tables = append(tables, t)
+		names := make([]string, 0, len(tables))
+		for t := range tables {
+			names = append(names, t)
 		}
-		return nil, fmt.Errorf("unsupported table: %s (supported: %v, or custom:{endpoint}:{report_type}:{dimensions})", req.Name, tables)
+		slices.Sort(names)
+		return nil, fmt.Errorf("unsupported table: %s (supported: %v, or custom:{endpoint}:{report_type}:{dimensions})", name, names)
 	}
 	return table, nil
 }
 
-func (s *AppLovinSource) createCustomReportTable(spec string) (source.SourceTable, error) {
+// parseTableFilters splits an optional "?filter_<column>=<v1,v2>&..." suffix off
+// a table name. The filters are forwarded verbatim to the AppLovin API.
+func parseTableFilters(name string) (string, url.Values, error) {
+	base, query, found := strings.Cut(name, "?")
+	if !found {
+		return name, nil, nil
+	}
+	filters, err := url.ParseQuery(query)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to parse applovin table filters %q: %w", query, err)
+	}
+	for key, values := range filters {
+		if !strings.HasPrefix(key, "filter_") || key == "filter_" {
+			return "", nil, fmt.Errorf("unsupported applovin table parameter %q: only filter_<column> parameters are allowed (e.g. %s?filter_campaign_package_name=com.example.app)", key, base)
+		}
+		if len(values) != 1 {
+			return "", nil, fmt.Errorf("applovin filter %q is given %d times; pass multiple values comma-separated instead", key, len(values))
+		}
+	}
+	return base, filters, nil
+}
+
+func (s *AppLovinSource) createCustomReportTable(spec string, filters url.Values) (source.SourceTable, error) {
 	parts := strings.Split(spec, ":")
 	if len(parts) != 4 {
 		return nil, fmt.Errorf("custom report should be in format 'custom:{endpoint}:{report_type}:{dimensions}'")
@@ -287,38 +285,31 @@ func (s *AppLovinSource) createCustomReportTable(spec string) (source.SourceTabl
 		columns = append(columns, "day")
 	}
 
-	return &source.DynamicSourceTable{
-		TableName:           "custom_report",
-		TablePrimaryKeys:    getDimensionColumns(columns),
-		TableIncrementalKey: "",
-		TableStrategy:       config.StrategyMerge,
-		KnownSchema:         false,
-		SchemaFn: func(ctx context.Context) (*schema.TableSchema, error) {
-			return nil, fmt.Errorf("applovin source does not have a predefined schema; schema inference is required")
-		},
-		ReadFn: func(ctx context.Context, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
-			return s.readTable(ctx, endpoint, columns, reportType, opts)
-		},
-	}, nil
+	return s.dayReplaceTable("custom_report", reportRequest{endpoint: endpoint, columns: columns, reportType: reportType, filters: filters}), nil
 }
 
-func (s *AppLovinSource) readTable(ctx context.Context, endpoint string, columns []string, reportType ReportType, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
-	schemaCols := buildSchemaColumns(columns)
+func (s *AppLovinSource) readTable(ctx context.Context, req reportRequest, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
+	schemaCols := buildSchemaColumns(req.columns)
 	results := make(chan source.RecordBatchResult, 8)
 
 	go func() {
 		defer close(results)
 
-		if err := s.fetch(ctx, endpoint, columns, schemaCols, reportType, opts, results); err != nil {
-			results <- source.RecordBatchResult{Err: err}
+		if err := s.fetch(ctx, req, schemaCols, opts, results); err != nil {
+			select {
+			case results <- source.RecordBatchResult{Err: err}:
+			case <-ctx.Done():
+			}
 		}
 	}()
 
 	return results, nil
 }
 
-// fetch handles both single and parallel fetching based on date range
-func (s *AppLovinSource) fetch(ctx context.Context, endpoint string, columns []string, schemaCols []schema.Column, reportType ReportType, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
+// fetch requests the interval (one request per day for long ranges) and fails
+// on the first failed request: delete+insert replaces every requested day, so
+// skipping a failed day would delete its existing rows.
+func (s *AppLovinSource) fetch(ctx context.Context, req reportRequest, schemaCols []schema.Column, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
 	start, end, err := parseTimeInterval(opts.IntervalStart, opts.IntervalEnd)
 	if err != nil {
 		return err
@@ -326,20 +317,15 @@ func (s *AppLovinSource) fetch(ctx context.Context, endpoint string, columns []s
 
 	startDate := start.Format("2006-01-02")
 	endDate := end.Format("2006-01-02")
-	config.Debug("[APPLOVIN] Reading %s report from %s to %s", endpoint, startDate, endDate)
+	config.Debug("[APPLOVIN] Reading %s report from %s to %s", req.endpoint, startDate, endDate)
 
-	daysDiff := int(end.Sub(start).Hours() / 24)
-
-	// Build date ranges to fetch
 	var dateRanges []dateFetchTask
-	if daysDiff > parallelThresholdDays {
-		// Split into individual days for parallel fetching
+	if int(end.Sub(start).Hours()/24) > parallelThresholdDays {
 		for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {
 			dateStr := d.Format("2006-01-02")
 			dateRanges = append(dateRanges, dateFetchTask{startDate: dateStr, endDate: dateStr})
 		}
 	} else {
-		// Single range fetch
 		dateRanges = append(dateRanges, dateFetchTask{startDate: startDate, endDate: endDate})
 	}
 
@@ -347,54 +333,48 @@ func (s *AppLovinSource) fetch(ctx context.Context, endpoint string, columns []s
 	if parallelism <= 0 {
 		parallelism = defaultParallelism
 	}
-
-	if len(dateRanges) == 1 {
-		parallelism = 1
-	}
+	parallelism = min(parallelism, len(dateRanges))
 
 	config.Debug("[APPLOVIN] Fetching %d range(s) with parallelism %d", len(dateRanges), parallelism)
 
-	taskChan := make(chan dateFetchTask, len(dateRanges))
-	resultChan := make(chan dateFetchResult, parallelism*2)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
+	taskChan := make(chan dateFetchTask, len(dateRanges))
+	for _, dr := range dateRanges {
+		taskChan <- dr
+	}
+	close(taskChan)
+
+	resultChan := make(chan dateFetchResult)
 	var wg sync.WaitGroup
 	for i := 0; i < parallelism; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for task := range taskChan {
-				select {
-				case <-ctx.Done():
+				if ctx.Err() != nil {
 					return
-				default:
 				}
-
-				data, err := s.fetchReport(ctx, endpoint, columns, reportType, task.startDate, task.endDate)
+				data, err := s.fetchReport(ctx, req, task.startDate, task.endDate)
 				if err != nil {
-					config.Debug("[APPLOVIN] Error fetching %s to %s: %v", task.startDate, task.endDate, err)
+					err = fmt.Errorf("failed to fetch applovin %s report for %s to %s: %w", req.endpoint, task.startDate, task.endDate, err)
 				} else {
 					config.Debug("[APPLOVIN] Fetched %d records for %s to %s", len(data), task.startDate, task.endDate)
 				}
-				resultChan <- dateFetchResult{data: data, err: err}
+				select {
+				case resultChan <- dateFetchResult{data: data, err: err}:
+				case <-ctx.Done():
+					return
+				}
 			}
 		}()
 	}
-
-	// Send tasks
-	go func() {
-		for _, dr := range dateRanges {
-			taskChan <- dr
-		}
-		close(taskChan)
-	}()
-
-	// Close result channel when workers done
 	go func() {
 		wg.Wait()
 		close(resultChan)
 	}()
 
-	// Collect and send results
 	batchSize := opts.PageSize
 	if batchSize <= 0 {
 		batchSize = 1000
@@ -415,7 +395,12 @@ func (s *AppLovinSource) fetch(ctx context.Context, endpoint string, columns []s
 			return fmt.Errorf("failed to convert to Arrow: %w", err)
 		}
 
-		results <- source.RecordBatchResult{Batch: record}
+		select {
+		case results <- source.RecordBatchResult{Batch: record}:
+		case <-ctx.Done():
+			record.Release()
+			return ctx.Err()
+		}
 		config.Debug("[APPLOVIN] Sent batch with %d records (total: %d)", len(pendingData), totalSent+len(pendingData))
 		totalSent += len(pendingData)
 		pendingData = nil
@@ -423,17 +408,14 @@ func (s *AppLovinSource) fetch(ctx context.Context, endpoint string, columns []s
 		return nil
 	}
 
-	var fetchErrors []error
 	for result := range resultChan {
 		if result.err != nil {
-			config.Debug("[APPLOVIN] Error fetching: %v", result.err)
-			fetchErrors = append(fetchErrors, result.err)
-			continue
+			return result.err
 		}
 
 		for _, item := range result.data {
 			if totalLimit > 0 && totalSent+len(pendingData) >= totalLimit {
-				break
+				return sendBatch()
 			}
 
 			if opts.MaxBatchBytes > 0 {
@@ -453,35 +435,16 @@ func (s *AppLovinSource) fetch(ctx context.Context, endpoint string, columns []s
 				}
 			}
 		}
-
-		if totalLimit > 0 && totalSent >= totalLimit {
-			break
-		}
-	}
-
-	// If we have no data and there were errors, return the first error
-	if totalSent == 0 && len(pendingData) == 0 && len(fetchErrors) > 0 {
-		return fmt.Errorf("all fetch requests failed: %w", fetchErrors[0])
 	}
 
 	return sendBatch()
 }
 
 func (s *AppLovinSource) fetchAPI(ctx context.Context, endpoint string, params map[string]string) (map[string]interface{}, error) {
-	// Build URL with params
-	fullURL := "/" + endpoint
-	if len(params) > 0 {
-		values := url.Values{}
-		for k, v := range params {
-			values.Set(k, v)
-		}
-		fullURL = fullURL + "?" + values.Encode()
-	}
-
-	config.Debug("[APPLOVIN] Fetching: %s%s", baseURL, endpoint)
+	config.Debug("[APPLOVIN] Fetching: %s/%s", baseURL, endpoint)
 
 	var result map[string]interface{}
-	resp, err := s.client.R(ctx).SetResult(&result).Get(fullURL)
+	resp, err := s.client.R(ctx).SetQueryParams(params).SetResult(&result).Get("/" + endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch %s: %w", endpoint, errors.New(sanitizeError(err, s.apiKey)))
 	}
@@ -492,23 +455,26 @@ func (s *AppLovinSource) fetchAPI(ctx context.Context, endpoint string, params m
 	}
 
 	if resp.StatusCode() >= 400 {
-		return nil, fmt.Errorf("API returned status %d for %s: %s", resp.StatusCode(), endpoint, resp.String())
+		return nil, fmt.Errorf("API returned status %d for %s: %s", resp.StatusCode(), endpoint, sanitizeError(errors.New(resp.String()), s.apiKey))
 	}
 
 	return result, nil
 }
 
-func (s *AppLovinSource) fetchReport(ctx context.Context, endpoint string, columns []string, reportType ReportType, startDate, endDate string) ([]map[string]interface{}, error) {
+func (s *AppLovinSource) fetchReport(ctx context.Context, req reportRequest, startDate, endDate string) ([]map[string]interface{}, error) {
 	params := map[string]string{
 		"api_key":     s.apiKey,
 		"format":      "json",
-		"report_type": string(reportType),
-		"columns":     strings.Join(columns, ","),
+		"report_type": string(req.reportType),
+		"columns":     strings.Join(req.columns, ","),
 		"start":       startDate,
 		"end":         endDate,
 	}
+	for key := range req.filters {
+		params[key] = req.filters.Get(key)
+	}
 
-	result, err := s.fetchAPI(ctx, endpoint, params)
+	result, err := s.fetchAPI(ctx, req.endpoint, params)
 	if err != nil {
 		return nil, err
 	}
@@ -594,24 +560,6 @@ func excludeColumns(columns []string, exclude map[string]bool) []string {
 	result := make([]string, 0, len(columns))
 	for _, col := range columns {
 		if !exclude[col] {
-			result = append(result, col)
-		}
-	}
-	return result
-}
-
-func getDimensionColumns(columns []string) []string {
-	result := make([]string, 0)
-	// Always include "day" first if present
-	for _, col := range columns {
-		if col == "day" {
-			result = append(result, col)
-			break
-		}
-	}
-	// Add other dimensions
-	for _, col := range columns {
-		if dimensions[col] && col != "day" {
 			result = append(result, col)
 		}
 	}
