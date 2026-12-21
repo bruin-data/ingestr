@@ -136,6 +136,7 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
               { text: "GCP Spanner", link: "/supported-sources/spanner.md" },
               { text: "IBM Db2", link: "/supported-sources/db2.md" },
               { text: "InfluxDB", link: "/supported-sources/influxdb.md" },
+              { text: "Apache Iggy", link: "/supported-sources/iggy.md" },
               { text: "Kafka", link: "/supported-sources/kafka.md" },
               { text: "Local CSV Files", link: "/supported-sources/csv.md" },
               {
