@@ -3238,8 +3238,13 @@ func TestRedshiftCreateTableLeavesNonKeyColumnsNullableForLaterRelaxation(t *tes
 	require.Contains(t, createSQL, `"id" BIGINT NOT NULL`)
 	require.NotContains(t, createSQL, `"name" VARCHAR(65535) NOT NULL`)
 
+	db.tables["public.users"].columns = fakeColumnsFromCreateSQL(t, createSQL)
+
 	destSchema, err := d.GetTableSchema(ctx, "public.users")
 	require.NoError(t, err)
+	require.NotNil(t, destSchema)
+	require.Len(t, destSchema.Columns, 2)
+	require.True(t, destSchema.Columns[1].Nullable, "non-key column must read back as nullable")
 	relaxed := &schema.TableSchema{Columns: []schema.Column{
 		{Name: "id", DataType: schema.TypeInt64, Nullable: false},
 		{Name: "name", DataType: schema.TypeString, Nullable: true},
@@ -3248,4 +3253,25 @@ func TestRedshiftCreateTableLeavesNonKeyColumnsNullableForLaterRelaxation(t *tes
 	require.NoError(t, err)
 	_, _, err = destination.RenderEvolution(&Dialect{}, `"public"."users"`, comparison)
 	require.NoError(t, err, "a source column relaxed to nullable must not need an unsupported DROP NOT NULL")
+}
+
+func fakeColumnsFromCreateSQL(t *testing.T, createSQL string) []schema.Column {
+	t.Helper()
+	types := map[string]schema.DataType{"BIGINT": schema.TypeInt64, "VARCHAR(65535)": schema.TypeString}
+	body := createSQL[strings.Index(createSQL, "(")+1 : strings.LastIndex(createSQL, ")")]
+	var cols []schema.Column
+	for _, def := range strings.Split(body, ",") {
+		fields := strings.Fields(strings.TrimSpace(def))
+		if len(fields) < 2 || !strings.HasPrefix(fields[0], `"`) {
+			continue
+		}
+		dataType, ok := types[fields[1]]
+		require.True(t, ok, "unmapped type in %q", def)
+		cols = append(cols, schema.Column{
+			Name:     strings.Trim(fields[0], `"`),
+			DataType: dataType,
+			Nullable: !strings.Contains(def, "NOT NULL"),
+		})
+	}
+	return cols
 }
