@@ -375,6 +375,11 @@ dependencies:
       licenses:
         - Apache-2.0
       status: allowed
+    - module: github.com/apache/iggy/foreign/go
+      version: v0.10.0
+      licenses:
+        - Apache-2.0
+      status: allowed
     - module: github.com/apache/pulsar-client-go
       version: v0.20.0
       licenses:

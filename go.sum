@@ -792,6 +792,8 @@ github.com/apache/cassandra-gocql-driver/v2 v2.1.1 h1:DjmtmSRoUuIFswczA8LPBppRb8
 github.com/apache/cassandra-gocql-driver/v2 v2.1.1/go.mod h1:QH/asJjB3mHvY6Dot6ZKMMpTcOrWJ8i9GhsvG1g0PK4=
 github.com/apache/iceberg-go v0.7.1-0.20261005191743-0df6c6f31355 h1:qS7av/aMoPcbBd0HHLYoA+6OjQBC9sYkia68rLq5o88=
 github.com/apache/iceberg-go v0.7.1-0.20261005191743-0df6c6f31355/go.mod h1:fTS7aAFLzHk2B3K0pynzV6bHzHhlD+UMur1Taa6J7og=
+github.com/apache/iggy/foreign/go v0.10.0 h1:GLAkep2NGNoMnP99B5onW34AyJHzEzd8KOknjPT+WgM=
+github.com/apache/iggy/foreign/go v0.10.0/go.mod h1:SPRJQnN7m73RJ0og6nAN9hLw606hUPAxvXo8J5qOrUI=
 github.com/apache/pulsar-client-go v0.20.0 h1:r/jacV7Bf7SR2LiIC3d43vHlPOBUi2vw2yUadot7rV0=
 github.com/apache/pulsar-client-go v0.20.0/go.mod h1:/Zf8Q8bSSc6ndEJ8V1muIHf6ZWsMrHoQU+98Ww9pOeI=
 github.com/apache/thrift v0.16.0/go.mod h1:PHK3hniurgQaNMZYaCLEqXKsYK8upmhPbmdP2FXSqgU=

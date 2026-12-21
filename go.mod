@@ -25,6 +25,7 @@ require (
 	github.com/apache/arrow-go/v18 v18.8.0
 	github.com/apache/cassandra-gocql-driver/v2 v2.1.1
 	github.com/apache/iceberg-go v0.7.1-0.20261005191743-0df6c6f31355
+	github.com/apache/iggy/foreign/go v0.10.0
 	github.com/apache/pulsar-client-go v0.20.0
 	github.com/araddon/dateparse v0.0.0-20210429162001-6b43995a97de
 	github.com/aws/aws-msk-iam-sasl-signer-go v1.0.4
