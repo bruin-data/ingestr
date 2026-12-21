@@ -110,6 +110,7 @@ Use this page to browse platforms by category. The sidebar keeps the full alphab
 - [Azure Blob Storage](/supported-sources/azure-blob.md)
 - [Azure Data Lake Storage Gen2](/supported-sources/adls.md)
 - [Bruin](/supported-sources/bruin.md)
+- [Cloudflare](/supported-sources/cloudflare.md)
 - [Cloudflare Radar](/supported-sources/cloudflare-radar.md)
 - [Cursor](/supported-sources/cursor.md)
 - [Dune](/supported-sources/dune.md)
