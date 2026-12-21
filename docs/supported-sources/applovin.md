@@ -101,12 +101,33 @@ $ duckdb report.db 'select day from public.publisher_report group by 1'
 
 ## Tables
 
-| Name | Merge Key | Inc Key | Inc Strategy |  Details |
+| Name | Primary Key | Inc Key | Inc Strategy |  Details |
 | --------------- | ----------- | --------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `publisher-report` | day | day | merge| Provides daily metrics from the `report` end point using the report_type `publisher` |
-| `advertiser-report` | day | day | merge| Provides daily metrics from the `report` end point using the report_type `advertiser`|
-| `advertiser-probabilistic-report` | day | day | merge| Provides daily metrics from the `probabilisticReport` end point using the report_type `advertiser` |
-| `advertiser-ska-report` | day | day | merge| Provides daily metrics from the `skaReport` end point using the report_type `advertiser` |
+| `publisher-report` | - | day | delete+insert | Provides daily metrics from the `report` end point using the report_type `publisher` |
+| `advertiser-report` | - | day | delete+insert | Provides daily metrics from the `report` end point using the report_type `advertiser`|
+| `advertiser-probabilistic-report` | - | day | delete+insert | Provides daily metrics from the `probabilisticReport` end point using the report_type `advertiser` |
+| `advertiser-ska-report` | - | day | delete+insert | Provides daily metrics from the `skaReport` end point using the report_type `advertiser` |
+
+AppLovin returns the complete set of rows for every requested day, and dimension columns can be `null`, so none of the tables (including custom reports) have a primary key: every run deletes the days in the requested interval and inserts all rows returned for them, without deduplication. If the request for any day fails, the run fails and the destination is left unchanged.
+
+> [!WARNING]
+> Up to v1.1.103, `advertiser-probabilistic-report` and `advertiser-ska-report` used `day` as their primary key, which kept a single row per day, and custom reports were keyed on a fixed list of known dimensions, which collapsed rows that differed only in other dimensions (e.g. `app_id_external`). `publisher-report` and `advertiser-report` were merged on all dimension columns. Reload existing tables with `--full-refresh` to restore missing rows; destinations that enforce primary keys, such as Postgres and DuckDB, need it once anyway to drop the old key constraint.
+
+## Filtering
+
+Any table, including custom reports, accepts [AppLovin report filters](https://support.applovin.com/en/app-discovery/api/reporting-api/) as a query-string suffix on `--source-table`. Each `filter_<column>` (or `filter_not_<column>`) parameter is forwarded to the API as-is; separate multiple values with commas.
+
+For example, to load the SKA report for a single app when the report key covers the whole account:
+
+```sh
+ingestr ingest \
+    --source-uri "applovin://?api_key=api_key_0" \
+    --source-table "advertiser-ska-report?filter_campaign_package_name=com.example.app" \
+    --dest-uri "duckdb:///report.db" \
+    --dest-table "public.ska_report_example_app"
+```
+
+Use `filter_campaign_package_name` for advertiser reports and `filter_package_name` for the publisher report.
 
 ## Custom Reports
 

@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/bruin-data/ingestr/internal/config"
 	httpclient "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/assert"
@@ -194,47 +197,6 @@ func TestExcludeColumns(t *testing.T) {
 	}
 }
 
-func TestGetDimensionColumns(t *testing.T) {
-	tests := []struct {
-		name     string
-		columns  []string
-		expected []string
-	}{
-		{
-			name:     "day in middle moves to first",
-			columns:  []string{"country", "day", "platform"},
-			expected: []string{"day", "country", "platform"},
-		},
-		{
-			name:     "day already first",
-			columns:  []string{"day", "country", "platform"},
-			expected: []string{"day", "country", "platform"},
-		},
-		{
-			name:     "no day column",
-			columns:  []string{"country", "platform"},
-			expected: []string{"country", "platform"},
-		},
-		{
-			name:     "filters out non-dimensions",
-			columns:  []string{"day", "clicks", "country", "impressions"},
-			expected: []string{"day", "country"},
-		},
-		{
-			name:     "empty columns",
-			columns:  []string{},
-			expected: []string{},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := getDimensionColumns(tt.columns)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
 func TestCreateCustomReportTable(t *testing.T) {
 	source := NewAppLovinSource()
 
@@ -267,7 +229,7 @@ func TestCreateCustomReportTable(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			table, err := source.createCustomReportTable(tt.spec)
+			table, err := source.createCustomReportTable(tt.spec, nil)
 			if tt.wantError {
 				assert.Error(t, err)
 			} else {
@@ -302,7 +264,7 @@ func TestAppLovinByteCap(t *testing.T) {
 			apiKey: "dummy",
 			client: httpclient.New(httpclient.WithBaseURL(srv.URL)),
 		}
-		results, err := s.readTable(context.Background(), "report", []string{"day", "blob"}, ReportTypeAdvertiser, source.ReadOptions{
+		results, err := s.readTable(context.Background(), reportRequest{endpoint: "report", columns: []string{"day", "blob"}, reportType: ReportTypeAdvertiser}, source.ReadOptions{
 			IntervalStart: &day,
 			IntervalEnd:   &day,
 			MaxBatchBytes: maxBytes,
@@ -334,4 +296,204 @@ func TestAppLovinByteCap(t *testing.T) {
 	if offR != onR || offR != nRows {
 		t.Fatalf("row mismatch off=%d on=%d want %d", offR, onR, nRows)
 	}
+}
+
+func TestTablesAreKeylessDayReplace(t *testing.T) {
+	s := NewAppLovinSource()
+	for _, name := range []string{
+		"publisher-report",
+		"advertiser-report",
+		"advertiser-probabilistic-report",
+		"advertiser-ska-report",
+		"custom:report:advertiser:campaign,app_id_external,cost",
+		"custom:skaReport:advertiser:day,campaign,cost?filter_campaign_package_name=com.a.app",
+	} {
+		t.Run(name, func(t *testing.T) {
+			table, err := s.GetTable(context.Background(), source.TableRequest{Name: name})
+			require.NoError(t, err)
+			assert.Empty(t, table.PrimaryKeys(), "a key on a subset of dimensions collapses rows")
+			assert.Equal(t, "day", table.IncrementalKey())
+			assert.Equal(t, config.StrategyDeleteInsert, table.Strategy())
+		})
+	}
+}
+
+func readAll(t *testing.T, s *AppLovinSource, name string, start, end time.Time, limit int) (int64, error) {
+	t.Helper()
+	table, err := s.GetTable(context.Background(), source.TableRequest{Name: name})
+	require.NoError(t, err)
+	results, err := table.Read(context.Background(), source.ReadOptions{IntervalStart: &start, IntervalEnd: &end, Limit: limit})
+	require.NoError(t, err)
+	var rows int64
+	var readErr error
+	for res := range results {
+		if res.Err != nil {
+			readErr = res.Err
+			continue
+		}
+		rows += res.Batch.NumRows()
+		res.Batch.Release()
+	}
+	return rows, readErr
+}
+
+func TestFailedDayFailsRead(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		day := r.URL.Query().Get("start")
+		if day == "2024-01-05" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"boom"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"results": []map[string]interface{}{{"day": day, "cost": "1"}}})
+	}))
+	defer srv.Close()
+
+	s := &AppLovinSource{apiKey: "secret-key", client: httpclient.New(httpclient.WithBaseURL(srv.URL))}
+	_, err := readAll(t, s, "advertiser-ska-report",
+		time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 1, 10, 0, 0, 0, 0, time.UTC), 0)
+	require.Error(t, err, "a failed day must fail the run; delete+insert would otherwise wipe it")
+	assert.Contains(t, err.Error(), "2024-01-05")
+	assert.NotContains(t, err.Error(), "secret-key")
+}
+
+func TestLimitThatTruncatesFailsWithoutHanging(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rows := make([]map[string]interface{}, 10)
+		for i := range rows {
+			rows[i] = map[string]interface{}{"day": r.URL.Query().Get("start"), "cost": "1"}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"results": rows})
+	}))
+	defer srv.Close()
+
+	s := &AppLovinSource{apiKey: "dummy", client: httpclient.New(httpclient.WithBaseURL(srv.URL))}
+	read := func(limit int) (int64, error) {
+		done := make(chan struct{})
+		var rows int64
+		var err error
+		go func() {
+			defer close(done)
+			rows, err = readAll(t, s, "advertiser-report",
+				time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 1, 31, 0, 0, 0, 0, time.UTC), limit)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("read did not finish after reaching the limit")
+		}
+		return rows, err
+	}
+
+	_, err := read(15)
+	require.Error(t, err, "a truncating limit must fail; delete+insert would otherwise drop the rest of the day")
+
+	rows, err := read(310)
+	require.NoError(t, err)
+	assert.Equal(t, int64(310), rows)
+}
+
+func TestNonMidnightBoundsFetchWholeDays(t *testing.T) {
+	var mu sync.Mutex
+	var days []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		days = append(days, r.URL.Query().Get("start")+".."+r.URL.Query().Get("end"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"results": []map[string]interface{}{}})
+	}))
+	defer srv.Close()
+
+	s := &AppLovinSource{apiKey: "dummy", client: httpclient.New(httpclient.WithBaseURL(srv.URL))}
+	_, err := readAll(t, s, "advertiser-report",
+		time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC), time.Date(2024, 1, 10, 0, 0, 0, 0, time.UTC), 0)
+	require.NoError(t, err)
+	assert.Len(t, days, 10)
+	assert.Contains(t, days, "2024-01-10..2024-01-10")
+
+	days = nil
+	_, err = readAll(t, s, "advertiser-report",
+		time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC), time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC), 0)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"2024-01-01..2024-01-02"}, days)
+
+	days = nil
+	plus2 := time.FixedZone("+02", 2*60*60)
+	_, err = readAll(t, s, "advertiser-report",
+		time.Date(2024, 1, 2, 0, 30, 0, 0, plus2), time.Date(2024, 1, 3, 0, 30, 0, 0, plus2), 0)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"2024-01-02..2024-01-03"}, days, "fetched days must match the days delete+insert deletes")
+}
+
+func TestParseTableFilters(t *testing.T) {
+	tests := []struct {
+		name      string
+		input     string
+		wantBase  string
+		wantQuery url.Values
+		wantError bool
+	}{
+		{name: "no filters", input: "advertiser-report", wantBase: "advertiser-report"},
+		{
+			name:      "package filter",
+			input:     "advertiser-report?filter_campaign_package_name=com.a.app,com.b.app",
+			wantBase:  "advertiser-report",
+			wantQuery: url.Values{"filter_campaign_package_name": {"com.a.app,com.b.app"}},
+		},
+		{
+			name:      "custom report with multiple filters",
+			input:     "custom:skaReport:advertiser:day,campaign,cost?filter_campaign_package_name=com.a.app&filter_not_country=us",
+			wantBase:  "custom:skaReport:advertiser:day,campaign,cost",
+			wantQuery: url.Values{"filter_campaign_package_name": {"com.a.app"}, "filter_not_country": {"us"}},
+		},
+		{name: "non-filter parameter", input: "advertiser-report?api_key=x", wantError: true},
+		{name: "bare filter_ prefix", input: "advertiser-report?filter_=x", wantError: true},
+		{name: "repeated filter", input: "advertiser-report?filter_country=us&filter_country=de", wantError: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			base, query, err := parseTableFilters(tt.input)
+			if tt.wantError {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantBase, base)
+			assert.Equal(t, tt.wantQuery, query)
+		})
+	}
+}
+
+func TestTableFiltersForwardedToAPI(t *testing.T) {
+	var gotQuery url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"results": []map[string]interface{}{
+			{"day": "2024-01-01", "campaign_package_name": "com.a.app", "cost": "1.5"},
+		}})
+	}))
+	defer srv.Close()
+
+	s := &AppLovinSource{apiKey: "dummy", client: httpclient.New(httpclient.WithBaseURL(srv.URL))}
+	table, err := s.GetTable(context.Background(), source.TableRequest{
+		Name: "advertiser-ska-report?filter_campaign_package_name=com.a.app,com.b.app",
+	})
+	require.NoError(t, err)
+
+	day := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	results, err := table.Read(context.Background(), source.ReadOptions{IntervalStart: &day, IntervalEnd: &day})
+	require.NoError(t, err)
+	for res := range results {
+		require.NoError(t, res.Err)
+		res.Batch.Release()
+	}
+
+	assert.Equal(t, "com.a.app,com.b.app", gotQuery.Get("filter_campaign_package_name"))
+	assert.Equal(t, "advertiser", gotQuery.Get("report_type"))
+	assert.Equal(t, "2024-01-01", gotQuery.Get("start"))
 }
