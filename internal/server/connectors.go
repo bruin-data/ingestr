@@ -324,6 +324,7 @@ func GetConnectors() []ConnectorType {
 		genericURIConnector("clevertap", "CleverTap", []string{"clevertap"}, true, true),
 		genericURIConnector("clickhouse", "ClickHouse", []string{"clickhouse"}, true, true),
 		genericURIConnector("clickup", "ClickUp", []string{"clickup"}, true, false),
+		genericURIConnector("cloudflare", "Cloudflare", []string{"cloudflare"}, true, false),
 		genericURIConnector("cloudflareradar", "Cloudflare Radar", []string{"cloudflare-radar", "cloudflareradar"}, true, false),
 		genericURIConnector("concur", "SAP Concur", []string{"concur", "sapconcur"}, true, false),
 		genericURIConnector("confluence", "Confluence", []string{"confluence"}, true, false),
