@@ -419,6 +419,13 @@ func TestNonMidnightBoundsFetchWholeDays(t *testing.T) {
 		time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC), time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC), 0)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"2024-01-01..2024-01-02"}, days)
+
+	days = nil
+	plus2 := time.FixedZone("+02", 2*60*60)
+	_, err = readAll(t, s, "advertiser-report",
+		time.Date(2024, 1, 2, 0, 30, 0, 0, plus2), time.Date(2024, 1, 3, 0, 30, 0, 0, plus2), 0)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"2024-01-02..2024-01-03"}, days, "fetched days must match the days delete+insert deletes")
 }
 
 func TestParseTableFilters(t *testing.T) {

@@ -315,7 +315,7 @@ func (s *AppLovinSource) fetch(ctx context.Context, req reportRequest, schemaCol
 		return err
 	}
 
-	start, end = utcDay(start), utcDay(end)
+	start, end = calendarDay(start), calendarDay(end)
 	startDate := start.Format("2006-01-02")
 	endDate := end.Format("2006-01-02")
 	config.Debug("[APPLOVIN] Reading %s report from %s to %s", req.endpoint, startDate, endDate)
@@ -526,10 +526,10 @@ func parseTimeInterval(intervalStart, intervalEnd interface{}) (startTime, endTi
 	return startTime, endTime, nil
 }
 
-// utcDay truncates to the UTC calendar day, matching how AppLovin's "day" and
-// the date-keyed delete+insert bounds are interpreted.
-func utcDay(t time.Time) time.Time {
-	y, m, d := t.UTC().Date()
+// calendarDay drops the time of day without shifting the date, matching how
+// delete+insert turns the interval bounds into the days it deletes.
+func calendarDay(t time.Time) time.Time {
+	y, m, d := t.Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 }
 
