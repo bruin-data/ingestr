@@ -783,7 +783,8 @@ func closestParent(all []*rawEndpoint, child, resource, param string) *rawEndpoi
 	for _, c := range all {
 		base := path.Base(c.path)
 		resourceMatch := sameResource(base, resource) && (sameProduct(c.path, child) || topLevel(c.path))
-		if !resourceMatch && !(sameResource(base, paramStem(param)) && sameProduct(c.path, child)) {
+		stemMatch := sameResource(base, paramStem(param)) && sameProduct(c.path, child)
+		if !resourceMatch && !stemMatch {
 			continue
 		}
 		candidates = append(candidates, c)
