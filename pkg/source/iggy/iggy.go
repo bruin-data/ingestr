@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -239,6 +240,12 @@ func (s *Source) CommitStream(ctx context.Context, token any) error {
 	}
 	for p, c := range positions {
 		if err := s.reader.Commit(ctx, c); err != nil {
+			// A rebalance can revoke a partition between delivery and flush.
+			// Its new owner resumes from the last durable offset.
+			if errors.Is(err, ierror.ErrConsumerGroupPartitionNotOwned) ||
+				(errors.Is(err, ierror.ErrInvalidCommand) && !slices.Contains(s.reader.Partitions(), p)) {
+				continue
+			}
 			return fmt.Errorf("iggy: commit partition %d: %w", p, err)
 		}
 	}

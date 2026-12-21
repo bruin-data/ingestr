@@ -19,7 +19,7 @@ func TestLive(t *testing.T) {
 	if uri == "" {
 		t.Skip("set IGGY_TEST_URI to a test broker URI without query parameters")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	name := fmt.Sprintf("ingestr%d", time.Now().UnixNano())
 	connect := func() *Source {
@@ -95,4 +95,25 @@ func TestLive(t *testing.T) {
 	consume(3, true)
 	send(0)
 	consume(1, true)
+
+	t.Run("rebalance before flush", func(t *testing.T) {
+		first, second := connect(), connect()
+		defer func() { require.NoError(t, first.Close(ctx)) }()
+		defer func() { require.NoError(t, second.Close(ctx)) }()
+		first.group, second.group = "rebalance", "rebalance"
+		require.NoError(t, first.join(ctx, topic))
+		pending := offsets{}
+		for len(pending) < 2 {
+			page, err := first.reader.Next(ctx)
+			require.NoError(t, err)
+			pending[page.PartitionId], _ = page.Checkpoint()
+		}
+		require.NoError(t, second.join(ctx, topic))
+		require.Eventually(t, func() bool { return len(first.reader.Partitions()) == 1 }, 10*time.Second, 100*time.Millisecond)
+		require.NoError(t, first.CommitStream(ctx, pending))
+		page, err := second.reader.Next(ctx)
+		require.NoError(t, err)
+		require.NotContains(t, first.reader.Partitions(), page.PartitionId)
+		require.Zero(t, page.Messages[0].Header.Offset)
+	})
 }
