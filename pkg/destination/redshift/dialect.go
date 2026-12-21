@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
 )
 
@@ -17,14 +16,14 @@ func (d *Dialect) Name() string {
 
 func (d *Dialect) AddColumnSQL(table string, col schema.Column) string {
 	return fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s",
-		destination.QuoteTableName(table),
+		quoteRedshiftTableName(table),
 		d.QuoteIdentifier(col.Name),
 		d.TypeName(col))
 }
 
 func (d *Dialect) AlterColumnTypeSQL(table, colName string, newType schema.Column) string {
 	return fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s TYPE %s",
-		destination.QuoteTableName(table),
+		quoteRedshiftTableName(table),
 		d.QuoteIdentifier(colName),
 		d.TypeName(newType))
 }
@@ -51,7 +50,9 @@ func (d *Dialect) TypeName(col schema.Column) string {
 		return "DOUBLE PRECISION"
 	case schema.TypeDecimal:
 		if col.Precision > 0 {
-			return fmt.Sprintf("DECIMAL(%d,%d)", col.Precision, col.Scale)
+			prec := min(col.Precision, 38)
+			scale := min(max(col.Scale, 0), prec)
+			return fmt.Sprintf("DECIMAL(%d,%d)", prec, scale)
 		}
 		return "DECIMAL(38,9)"
 	case schema.TypeString:

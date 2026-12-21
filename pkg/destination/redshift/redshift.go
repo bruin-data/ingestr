@@ -3,44 +3,126 @@ package redshift
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"math/big"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/bruin-data/ingestr/internal/arrowutil"
-	"github.com/bruin-data/ingestr/internal/config"
-	intredshift "github.com/bruin-data/ingestr/internal/redshift"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/destination/postgres"
+	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type RedshiftDestination struct {
 	*postgres.PostgresDestination
+	db                 redshiftDB
+	dbOIDMu            sync.Mutex
+	dbOID              int64
+	caseModeMu         sync.Mutex
+	caseModeKnown      bool
+	caseSensitive      bool
+	evolveMu           sync.Mutex
+	inFlightGuards     map[string]struct{}
+	leaseTTL           time.Duration
+	leaseRenewInterval time.Duration
+	nowFn              func() time.Time
+	openDB             func(ctx context.Context, uri string) (redshiftDB, error)
+}
+
+func (d *RedshiftDestination) now() time.Time {
+	if d != nil && d.nowFn != nil {
+		return d.nowFn()
+	}
+	return time.Now()
 }
 
 func NewRedshiftDestination() *RedshiftDestination {
-	// Redshift does not support the to_regclass/parse_ident resolver. Preserve
-	// its public-schema default instead of issuing PostgreSQL catalog queries.
-	return &RedshiftDestination{PostgresDestination: &postgres.PostgresDestination{DefaultSchema: "public"}}
+	return &RedshiftDestination{
+		PostgresDestination: &postgres.PostgresDestination{DefaultSchema: "public"},
+		leaseTTL:            defaultRedshiftLeaseTTL,
+		leaseRenewInterval:  defaultRedshiftLeaseRenewInterval,
+	}
 }
 
 func (d *RedshiftDestination) Schemes() []string {
 	return []string{"redshift", "redshift+psycopg2"}
 }
 
-func (d *RedshiftDestination) Connect(ctx context.Context, uri string) error {
-	return d.PostgresDestination.Connect(ctx, intredshift.NormalizeURI(uri))
-}
-
-func (d *RedshiftDestination) ValidateManagedCDCState() error {
-	return errors.New("redshift does not support destination-managed CDC state")
+func (d *RedshiftDestination) verifyCDCIncarnation(ctx context.Context, queryer redshiftQueryer, schemaName, tableName, table, expectedIncarnation string) error {
+	if expectedIncarnation == "" {
+		return nil
+	}
+	inc, exists, err := d.targetIncarnationInTx(ctx, queryer, schemaName, tableName)
+	if err != nil {
+		return err
+	}
+	if !exists || inc != expectedIncarnation {
+		return fmt.Errorf("redshift CDC target %q physical incarnation changed", table)
+	}
+	return nil
 }
 
 func (d *RedshiftDestination) Write(ctx context.Context, records <-chan source.RecordBatchResult, opts destination.WriteOptions) error {
+	if err := source.ConnectorLeaseLoss(ctx); err != nil {
+		return err
+	}
+
+	var (
+		db        redshiftDB
+		targetRef string
+		isSuper   func(string) bool
+	)
+	resolveTarget := func() error {
+		if db != nil {
+			return nil
+		}
+		conn, err := d.requireDB()
+		if err != nil {
+			return err
+		}
+		if err := d.recoverInterruptedSchemaEvolutions(ctx, conn); err != nil {
+			return err
+		}
+		schemaName, tableName, err := d.resolveSchemaTable(ctx, conn, opts.Table)
+		if err != nil {
+			return err
+		}
+		cols, err := redshiftSuperColumns(ctx, conn, schemaName, tableName)
+		if err != nil {
+			return err
+		}
+		caseSensitive, err := d.identifiersCaseSensitive(ctx)
+		if err != nil {
+			return err
+		}
+		db = conn
+		targetRef = quoteTable(schemaName, tableName)
+		isSuper = func(col string) bool {
+			if !caseSensitive {
+				col = foldRedshiftIdent(col)
+			}
+			_, ok := cols[col]
+			return ok
+		}
+		if err := d.verifyCDCIncarnation(ctx, db, schemaName, tableName, opts.Table, opts.CDCExpectedIncarnation); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	if opts.CDCExpectedIncarnation != "" {
+		if err := resolveTarget(); err != nil {
+			return err
+		}
+	}
+
 	for result := range records {
 		if result.Err != nil {
 			if result.Batch != nil {
@@ -61,36 +143,69 @@ func (d *RedshiftDestination) Write(ctx context.Context, records <-chan source.R
 			continue
 		}
 
+		if err := source.ConnectorLeaseLoss(ctx); err != nil {
+			record.Release()
+			return err
+		}
+		if err := resolveTarget(); err != nil {
+			record.Release()
+			return err
+		}
+
 		columns := make([]string, numCols)
 		for i := 0; i < numCols; i++ {
 			columns[i] = record.ColumnName(i)
 		}
 
-		const maxParams = 65535
-		rowsPerInsert := maxParams / max(1, numCols)
-		if rowsPerInsert > 1000 {
-			rowsPerInsert = 1000
-		}
-		if rowsPerInsert < 1 {
-			rowsPerInsert = 1
-		}
+		rowsPerInsert := rowsPerInsertFor(numCols)
 
-		for offset := 0; offset < numRows; offset += rowsPerInsert {
-			end := offset + rowsPerInsert
-			if end > numRows {
-				end = numRows
+		writeChunks := func(execFn func(sql string, args ...any) error) error {
+			for offset := 0; offset < numRows; offset += rowsPerInsert {
+				end := min(offset+rowsPerInsert, numRows)
+				sql, args := buildInsertSQL(targetRef, columns, record, offset, end, isSuper)
+				if err := execFn(sql, args...); err != nil {
+					return fmt.Errorf("failed to insert batch: %w", err)
+				}
 			}
-
-			sql, args := buildInsert(opts.Table, columns, record, offset, end)
-			if err := d.Exec(ctx, sql, args...); err != nil {
-				record.Release()
-				return fmt.Errorf("failed to insert batch: %w", err)
-			}
+			return nil
 		}
 
+		var err error
+		if opts.CDCExpectedIncarnation != "" {
+			err = d.withTx(ctx, func(tx redshiftTx) error {
+				if _, _, _, err := d.lockAndValidateCDCIncarnation(ctx, tx, opts.Table, opts.CDCExpectedIncarnation); err != nil {
+					return err
+				}
+				if err := writeChunks(func(sql string, args ...any) error {
+					_, execErr := tx.Exec(ctx, sql, args...)
+					return execErr
+				}); err != nil {
+					return err
+				}
+				return source.ConnectorLeaseLoss(ctx)
+			})
+		} else {
+			err = writeChunks(func(sql string, args ...any) error {
+				_, execErr := db.Exec(ctx, sql, args...)
+				return execErr
+			})
+		}
 		record.Release()
+		if err != nil {
+			return err
+		}
 	}
 
+	if err := source.ConnectorLeaseLoss(ctx); err != nil {
+		return err
+	}
+	if opts.CDCExpectedIncarnation != "" {
+		schemaName, tableName, err := d.resolveSchemaTable(ctx, db, opts.Table)
+		if err != nil {
+			return err
+		}
+		return d.verifyCDCIncarnation(ctx, db, schemaName, tableName, opts.Table, opts.CDCExpectedIncarnation)
+	}
 	return nil
 }
 
@@ -105,22 +220,43 @@ func buildInsert(table string, columns []string, record interface {
 	Column(int) arrow.Array
 }, startRow, endRow int,
 ) (string, []interface{}) {
+	return buildInsertSQL(quoteRedshiftTableName(table), columns, record, startRow, endRow, nil)
+}
+
+// redshiftMaxParams is Redshift's prepared-statement parameter limit.
+const redshiftMaxParams = 32767
+
+func rowsPerInsertFor(numCols int) int {
+	return min(1000, max(1, redshiftMaxParams/max(1, numCols)))
+}
+
+func buildInsertSQL(targetRef string, columns []string, record interface {
+	NumRows() int64
+	NumCols() int64
+	Column(int) arrow.Array
+}, startRow, endRow int, isSuper func(string) bool,
+) (string, []interface{}) {
 	var b strings.Builder
 
 	b.WriteString("INSERT INTO ")
-	b.WriteString(destination.QuoteTableName(table))
+	b.WriteString(targetRef)
 	b.WriteString(" (")
 	for i, col := range columns {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		b.WriteString(`"`)
-		b.WriteString(col)
-		b.WriteString(`"`)
+		b.WriteString(quoteRedshiftIdent(col))
 	}
 	b.WriteString(") VALUES ")
 
 	numCols := len(columns)
+	parseJSON := make([]bool, numCols)
+	for c := 0; c < numCols; c++ {
+		if isSuper != nil && isSuper(columns[c]) && isStructuredArrowType(record.Column(c).DataType()) {
+			parseJSON[c] = true
+		}
+	}
+
 	args := make([]interface{}, 0, (endRow-startRow)*numCols)
 	argIdx := 1
 
@@ -133,9 +269,13 @@ func buildInsert(table string, columns []string, record interface {
 			if c > 0 {
 				b.WriteString(", ")
 			}
-			fmt.Fprintf(&b, "$%d", argIdx)
+			if parseJSON[c] {
+				fmt.Fprintf(&b, "JSON_PARSE($%d)", argIdx)
+			} else {
+				fmt.Fprintf(&b, "$%d", argIdx)
+			}
 			argIdx++
-			args = append(args, arrowutil.Value(record.Column(c), r))
+			args = append(args, redshiftArgValue(record.Column(c), r))
 		}
 		b.WriteString(")")
 	}
@@ -143,68 +283,82 @@ func buildInsert(table string, columns []string, record interface {
 	return b.String(), args
 }
 
-func max(a, b int) int {
-	if a > b {
-		return a
+func isStructuredArrowType(dt arrow.DataType) bool {
+	switch t := dt.(type) {
+	case arrow.ExtensionType:
+		return t.ExtensionName() == schema.JSONExtensionName
+	case arrow.ListLikeType, *arrow.StructType:
+		return true
 	}
-	return b
+	return false
+}
+
+// redshiftArgValue binds values exactly: decimals keep full precision and
+// nested Arrow values are serialized to JSON text instead of becoming NULL.
+func redshiftArgValue(arr arrow.Array, idx int) any {
+	if arr.IsNull(idx) {
+		return nil
+	}
+	switch a := arr.(type) {
+	case *array.Decimal128:
+		dt := a.DataType().(*arrow.Decimal128Type)
+		return pgtype.Numeric{Int: a.Value(idx).BigInt(), Exp: -dt.Scale, Valid: true}
+	case *array.Decimal256:
+		dt := a.DataType().(*arrow.Decimal256Type)
+		return pgtype.Numeric{Int: a.Value(idx).BigInt(), Exp: -dt.Scale, Valid: true}
+	}
+	switch arr.DataType().(type) {
+	case arrow.ListLikeType, *arrow.StructType:
+		encoded, err := json.Marshal(arrowJSONValue(arr, idx))
+		if err != nil {
+			return arr.ValueStr(idx)
+		}
+		return string(encoded)
+	}
+	return arrowutil.Value(arr, idx)
+}
+
+// arrowJSONValue renders one Arrow element as a JSON-marshalable value,
+// keeping decimals numeric and embedding JSON-extension elements as parsed
+// JSON rather than quoted strings.
+func arrowJSONValue(arr arrow.Array, idx int) any {
+	if arr.IsNull(idx) {
+		return nil
+	}
+	switch a := arr.(type) {
+	case *array.Decimal128:
+		dt := a.DataType().(*arrow.Decimal128Type)
+		return json.Number(decimalText(a.Value(idx).BigInt(), dt.Scale))
+	case *array.Decimal256:
+		dt := a.DataType().(*arrow.Decimal256Type)
+		return json.Number(decimalText(a.Value(idx).BigInt(), dt.Scale))
+	case array.ExtensionArray:
+		if ext, ok := a.DataType().(arrow.ExtensionType); ok && ext.ExtensionName() == schema.JSONExtensionName {
+			if raw, ok := arrowutil.Value(a.Storage(), idx).(string); ok && json.Valid([]byte(raw)) {
+				return json.RawMessage(raw)
+			}
+		}
+		return arrowJSONValue(a.Storage(), idx)
+	case array.ListLike:
+		start, end := a.ValueOffsets(idx)
+		child := a.ListValues()
+		out := make([]any, 0, end-start)
+		for i := start; i < end; i++ {
+			out = append(out, arrowJSONValue(child, int(i)))
+		}
+		return out
+	case *array.Struct:
+		st := a.DataType().(*arrow.StructType)
+		out := make(map[string]any, a.NumField())
+		for f := 0; f < a.NumField(); f++ {
+			out[st.Field(f).Name] = arrowJSONValue(a.Field(f), idx)
+		}
+		return out
+	}
+	return arr.GetOneForMarshal(idx)
 }
 
 func (d *RedshiftDestination) GetScheme() string { return "redshift" }
-
-// MergeTable performs a merge operation using Redshift's native MERGE statement.
-// For CDC sources (detected by presence of _cdc_deleted column), it handles
-// deleted rows specially by only updating CDC columns (preserving original data).
-func (d *RedshiftDestination) MergeTable(ctx context.Context, opts destination.MergeOptions) error {
-	startMerge := time.Now()
-
-	if len(opts.PrimaryKeys) == 0 {
-		return fmt.Errorf("merge requires at least one primary key")
-	}
-
-	// Redshift MERGE only accepts equality predicates between source and target
-	// columns in its ON clause, so predicate merges run as UPDATE + anti-join INSERT.
-	if predicate := strings.TrimSpace(opts.IncrementalPredicate); predicate != "" {
-		if err := d.mergeWithPredicate(ctx, opts, predicate); err != nil {
-			return err
-		}
-		config.Debug("[MERGE] Merge completed in %v", time.Since(startMerge))
-		return nil
-	}
-
-	mergeSQL := d.buildMergeSQL(opts.StagingTable, opts.TargetTable, opts.PrimaryKeys, opts.Columns)
-	config.Debug("[MERGE] Executing MERGE: %s", mergeSQL)
-
-	if err := d.Exec(ctx, mergeSQL); err != nil {
-		return fmt.Errorf("failed to execute merge: %w", err)
-	}
-
-	config.Debug("[MERGE] Merge completed in %v", time.Since(startMerge))
-	return nil
-}
-
-func (d *RedshiftDestination) mergeWithPredicate(ctx context.Context, opts destination.MergeOptions, predicate string) error {
-	statements := buildPredicateMergeStatements(opts.StagingTable, opts.TargetTable, opts.PrimaryKeys, opts.Columns, predicate)
-
-	tx, err := d.BeginTransaction(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	for _, stmt := range statements {
-		config.Debug("[MERGE] Executing predicate merge statement: %s", stmt)
-		if err := tx.Exec(ctx, stmt); err != nil {
-			config.LogFailedQuery(stmt, err)
-			return fmt.Errorf("failed to execute predicate merge statement: %w", err)
-		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("failed to commit transaction: %w", err)
-	}
-	return nil
-}
 
 type mergeParts struct {
 	dedupSource    string
@@ -218,7 +372,7 @@ type mergeParts struct {
 func (d *RedshiftDestination) buildMergeSQL(stagingTable, targetTable string, primaryKeys, allColumns []string) string {
 	parts := buildMergeParts(stagingTable, primaryKeys, allColumns)
 	var sql strings.Builder
-	fmt.Fprintf(&sql, "MERGE INTO %s AS target\n", destination.QuoteTableName(targetTable))
+	fmt.Fprintf(&sql, "MERGE INTO %s AS target\n", quoteRedshiftTableName(targetTable))
 	fmt.Fprintf(&sql, "USING %s AS source\n", parts.dedupSource)
 	fmt.Fprintf(&sql, "ON %s\n", parts.joinCondition)
 
@@ -305,7 +459,7 @@ func buildMergeParts(stagingTable string, primaryKeys, allColumns []string) merg
 		strings.Join(stagingQuoted, ", "),
 		strings.Join(stagingQuoted, ", "),
 		strings.Join(quotedPKsForPartition, ", "),
-		destination.QuoteTableName(stagingTable),
+		quoteRedshiftTableName(stagingTable),
 	)
 
 	return mergeParts{
@@ -326,7 +480,7 @@ func buildMergeParts(stagingTable string, primaryKeys, allColumns []string) merg
 // INSERT re-add that row as a duplicate.
 func buildPredicateMergeStatements(stagingTable, targetTable string, primaryKeys, allColumns []string, predicate string) []string {
 	parts := buildMergeParts(stagingTable, primaryKeys, allColumns)
-	target := destination.QuoteTableName(targetTable)
+	target := quoteRedshiftTableName(targetTable)
 	matchCondition := destination.MergeJoinCondition(parts.joinCondition, predicate)
 
 	var statements []string
@@ -387,4 +541,52 @@ func cdcMergeAssign(col, targetExpr, sourceExpr, unchangedColsExpr string) strin
 		`"%s" = CASE WHEN CHARINDEX('%s', COALESCE(%s, '[]')) > 0 OR CHARINDEX('%s', COALESCE(%s, '[]')) > 0 THEN %s ELSE %s END`,
 		col, first, unchangedColsExpr, second, unchangedColsExpr, targetExpr, sourceExpr,
 	)
+}
+
+func redshiftSuperColumns(ctx context.Context, queryer redshiftQueryer, schemaName, tableName string) (map[string]struct{}, error) {
+	rows, err := queryer.Query(ctx, `
+		SELECT a.attname
+		FROM pg_catalog.pg_attribute a
+		JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+		WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped AND t.typname = 'super'
+	`, schemaName, tableName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read SUPER columns of %s.%s: %w", schemaName, tableName, err)
+	}
+	defer rows.Close()
+	cols := make(map[string]struct{})
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("failed to scan SUPER column of %s.%s: %w", schemaName, tableName, err)
+		}
+		cols[name] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate SUPER columns of %s.%s: %w", schemaName, tableName, err)
+	}
+	return cols, nil
+}
+
+// decimalText formats unscaled*10^-scale exactly for any scale; Arrow's
+// ToString panics for scales outside [-38, 38].
+func decimalText(unscaled *big.Int, scale int32) string {
+	digits := new(big.Int).Abs(unscaled).String()
+	sign := ""
+	if unscaled.Sign() < 0 {
+		sign = "-"
+	}
+	if scale <= 0 {
+		if unscaled.Sign() == 0 {
+			return "0"
+		}
+		return sign + digits + strings.Repeat("0", int(-scale))
+	}
+	if len(digits) <= int(scale) {
+		digits = strings.Repeat("0", int(scale)-len(digits)+1) + digits
+	}
+	point := len(digits) - int(scale)
+	return sign + digits[:point] + "." + digits[point:]
 }
