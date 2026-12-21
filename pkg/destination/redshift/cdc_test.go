@@ -3225,3 +3225,27 @@ func TestRedshiftJournalWithoutAccessDoesNotBlockUnrelatedLoads(t *testing.T) {
 		require.True(t, guardStill)
 	})
 }
+
+func TestRedshiftCreateTableLeavesNonKeyColumnsNullableForLaterRelaxation(t *testing.T) {
+	ctx := t.Context()
+	d, db := newConnectedFakeRedshift()
+	required := &schema.TableSchema{Columns: []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64, Nullable: false},
+		{Name: "name", DataType: schema.TypeString, Nullable: false},
+	}}
+	require.NoError(t, d.PrepareTable(ctx, destination.PrepareOptions{Table: "public.users", Schema: required, PrimaryKeys: []string{"id"}}))
+	createSQL := db.execLog[len(db.execLog)-1]
+	require.Contains(t, createSQL, `"id" BIGINT NOT NULL`)
+	require.NotContains(t, createSQL, `"name" VARCHAR(65535) NOT NULL`)
+
+	destSchema, err := d.GetTableSchema(ctx, "public.users")
+	require.NoError(t, err)
+	relaxed := &schema.TableSchema{Columns: []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64, Nullable: false},
+		{Name: "name", DataType: schema.TypeString, Nullable: true},
+	}}
+	comparison, err := schemaevolution.Compare(relaxed, destSchema, nil)
+	require.NoError(t, err)
+	_, _, err = destination.RenderEvolution(&Dialect{}, `"public"."users"`, comparison)
+	require.NoError(t, err, "a source column relaxed to nullable must not need an unsupported DROP NOT NULL")
+}

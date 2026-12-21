@@ -288,15 +288,11 @@ func buildRedshiftCreateTableSQLWithMode(schemaName, tableName string, opts dest
 			_, isPK := pkSet[col.Name]
 			_, isCDCKey := cdcKeySet[col.Name]
 
-			notNull := false
-			if isPK || isCDCKey {
-				notNull = true
-			} else if !opts.CDCMode && !col.Nullable {
-				notNull = true
-			}
-
+			// Redshift cannot ALTER COLUMN ... DROP NOT NULL, so only key columns
+			// get the constraint; a source column later relaxed to nullable must
+			// not make every subsequent load fail schema evolution.
 			def := fmt.Sprintf("%s %s", destination.QuoteIdentifier(col.Name), colType)
-			if notNull {
+			if isPK || isCDCKey {
 				def += " NOT NULL"
 			}
 			colDefs = append(colDefs, def)
