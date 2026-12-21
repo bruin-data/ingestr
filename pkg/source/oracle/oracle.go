@@ -191,7 +191,14 @@ func (s *OracleSource) HandlesIncrementality() bool {
 
 func (s *OracleSource) GetTable(ctx context.Context, req source.TableRequest) (source.SourceTable, error) {
 	if _, ok := source.IsCustomQuery(req.Name); ok {
-		return source.CustomQueryTable(req, s.ExecuteCustomQuery)
+		return source.PartitionedCustomQueryTable(req, s.ExecuteCustomQuery, source.PartitionedCustomQueryOptions{
+			QuoteIdentifier:         quoteIdentifier,
+			FormatTime:              source.NativeSQLTimeFormat,
+			GetSchema:               s.getCustomQuerySchema,
+			DiscoverBounds:          s.discoverCustomQueryExtractPartitionBounds,
+			OmitAliasAS:             true,
+			ValidatePartitionColumn: validateOraclePartitionColumn,
+		})
 	}
 
 	tableSchema, err := s.getSchema(ctx, req.Name)
@@ -390,8 +397,10 @@ func (s *OracleSource) read(ctx context.Context, table string, tableSchema *sche
 	if opts.ExtractPartitioningEnabled() {
 		if col, err := source.ValidateExtractPartitionColumn(tableSchema, opts.ExtractPartitionBy); err == nil {
 			for _, c := range tableSchema.Columns {
-				if c.Name == col && !oracleNumericPartitionColumn(c) {
-					return nil, fmt.Errorf("oracle extract partitioning supports integer columns only; %q is %s", col, c.DataType)
+				if c.Name == col {
+					if err := validateOraclePartitionColumn(c); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
@@ -465,19 +474,77 @@ func oracleNumericPartitionColumn(col schema.Column) bool {
 	return false
 }
 
+func validateOraclePartitionColumn(col schema.Column) error {
+	if !oracleNumericPartitionColumn(col) {
+		return fmt.Errorf("oracle extract partitioning supports integer columns only; %q is %s", col.Name, col.DataType)
+	}
+	return nil
+}
+
 func (s *OracleSource) discoverExtractPartitionBounds(ctx context.Context, table string, opts source.ReadOptions, asOf string) (source.ExtractPartitionBounds, error) {
 	partition := quoteIdentifier(opts.ExtractPartitionBy)
 	query := fmt.Sprintf("SELECT MIN(%s), MAX(%s), COUNT(*), COUNT(%s) FROM %s%s", partition, partition, partition, quoteTable(table), asOfClause(asOf))
+	bounds, err := s.queryNumericPartitionBounds(ctx, query, opts)
+	if err != nil {
+		return source.ExtractPartitionBounds{}, fmt.Errorf("failed to discover extract partition bounds: %w", err)
+	}
+	return bounds, nil
+}
+
+func (s *OracleSource) discoverCustomQueryExtractPartitionBounds(ctx context.Context, query string, opts source.ReadOptions) (source.ExtractPartitionBounds, error) {
+	bounds, err := s.queryNumericPartitionBounds(ctx, query, opts)
+	if err != nil {
+		return source.ExtractPartitionBounds{}, fmt.Errorf("failed to discover custom query extract partition bounds: %w", err)
+	}
+	return bounds, nil
+}
+
+func (s *OracleSource) queryNumericPartitionBounds(ctx context.Context, query string, opts source.ReadOptions) (source.ExtractPartitionBounds, error) {
+	config.Debug("[SOURCE] Bounds query: %s", query)
 	var minValue, maxValue sql.NullInt64
 	var totalCount, nonNullCount int64
 	if err := s.db.QueryRowContext(ctx, query).Scan(&minValue, &maxValue, &totalCount, &nonNullCount); err != nil {
-		return source.ExtractPartitionBounds{}, fmt.Errorf("failed to discover extract partition bounds: %w", err)
+		return source.ExtractPartitionBounds{}, err
 	}
 	var lo, hi any
 	if minValue.Valid {
 		lo, hi = minValue.Int64, maxValue.Int64
 	}
 	return source.ExtractPartitionBoundsFromValues(opts.ExtractPartitionKind, lo, hi, totalCount, nonNullCount)
+}
+
+func (s *OracleSource) getCustomQuerySchema(ctx context.Context, query string) (*schema.TableSchema, error) {
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("failed to inspect custom query schema: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	colTypes, err := rows.ColumnTypes()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get custom query column types: %w", err)
+	}
+	return &schema.TableSchema{Name: source.CustomQueryTableName, Columns: customQueryColumns(colTypes)}, nil
+}
+
+func customQueryColumns(colTypes []*sql.ColumnType) []schema.Column {
+	columns := make([]schema.Column, len(colTypes))
+	for i, ct := range colTypes {
+		dt, precision, scale, arrayType := MapOracleToDataType(ct.DatabaseTypeName())
+		// Expressions and unconstrained NUMBERs report an out-of-range scale; keep the default for them.
+		if p, s, ok := ct.DecimalSize(); ok && dt == schema.TypeDecimal && p > 0 && s >= 0 && s <= p {
+			precision, scale = int(p), int(s)
+		}
+		nullable, _ := ct.Nullable()
+		columns[i] = schema.Column{
+			Name:      ct.Name(),
+			DataType:  dt,
+			Nullable:  nullable,
+			Precision: precision,
+			Scale:     scale,
+			ArrayType: arrayType,
+		}
+	}
+	return columns
 }
 
 // readRaw reads the query in the driver's raw column mode. It reports false,
@@ -604,7 +671,7 @@ func (s *OracleSource) ExecuteCustomQuery(ctx context.Context, query string, opt
 		batchSize = 100000
 	}
 
-	results := make(chan source.RecordBatchResult, 8)
+	results := make(chan source.RecordBatchResult, source.RecordBatchBufferSize(opts, 8))
 
 	go func() {
 		defer close(results)
@@ -623,23 +690,7 @@ func (s *OracleSource) ExecuteCustomQuery(ctx context.Context, query string, opt
 			return
 		}
 
-		columns := make([]schema.Column, len(colTypes))
-		for i, ct := range colTypes {
-			dt, precision, scale, arrayType := MapOracleToDataType(ct.DatabaseTypeName())
-			// Expressions and unconstrained NUMBERs report an out-of-range scale; keep the default for them.
-			if p, s, ok := ct.DecimalSize(); ok && dt == schema.TypeDecimal && p > 0 && s >= 0 && s <= p {
-				precision, scale = int(p), int(s)
-			}
-			nullable, _ := ct.Nullable()
-			columns[i] = schema.Column{
-				Name:      ct.Name(),
-				DataType:  dt,
-				Nullable:  nullable,
-				Precision: precision,
-				Scale:     scale,
-				ArrayType: arrayType,
-			}
-		}
+		columns := customQueryColumns(colTypes)
 		arrowSchema := buildArrowSchema(columns)
 		defer beginOracleReadGC()()
 		pipe := newRowPipe(ctx, rows, len(columns))

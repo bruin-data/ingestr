@@ -3015,7 +3015,7 @@ func validateExtractPartitionSupport(cfg *config.IngestConfig, table source.Sour
 	}
 	provider, ok := table.(source.ExtractPartitioningProvider)
 	if !ok || !provider.SupportsExtractPartitioning() {
-		return fmt.Errorf("source table %q does not support extract partitioning; supported sources are postgres, mysql, mssql, sqlite, and ADBC-backed SQL sources", table.Name())
+		return fmt.Errorf("source table %q does not support extract partitioning; supported sources are postgres, mysql, mssql, oracle, sqlite, and ADBC-backed SQL sources", table.Name())
 	}
 	return nil
 }
