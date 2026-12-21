@@ -565,17 +565,25 @@ func SQLExtractPartitionConditions(opts ReadOptions, quote func(string) string, 
 }
 
 func SQLCustomQuerySchemaQuery(query string, quote func(string) string) string {
-	return fmt.Sprintf("SELECT * FROM (%s) AS %s WHERE 1 = 0", normalizeCustomQuery(query), quote(customQueryAlias))
+	return sqlCustomQuerySchemaQuery(query, quote, true)
+}
+
+func sqlCustomQuerySchemaQuery(query string, quote func(string) string, aliasAS bool) string {
+	return fmt.Sprintf("SELECT * FROM %s WHERE 1 = 0", customQuerySubquery(query, quote, aliasAS))
 }
 
 func SQLCustomQuerySelectQuery(query string, opts ReadOptions, quote func(string) string, format func(time.Time) string) string {
+	return sqlCustomQuerySelectQuery(query, opts, quote, format, true)
+}
+
+func sqlCustomQuerySelectQuery(query string, opts ReadOptions, quote func(string) string, format func(time.Time) string, aliasAS bool) string {
 	alias := quote(customQueryAlias)
 	qualifiedQuote := func(column string) string {
 		return alias + "." + quote(column)
 	}
 	conditions := SQLExtractPartitionConditions(opts, qualifiedQuote, format)
 
-	result := fmt.Sprintf("SELECT * FROM (%s) AS %s", normalizeCustomQuery(query), alias)
+	result := "SELECT * FROM " + customQuerySubquery(query, quote, aliasAS)
 	if len(conditions) > 0 {
 		result += " WHERE " + strings.Join(conditions, " AND ")
 	}
@@ -583,16 +591,28 @@ func SQLCustomQuerySelectQuery(query string, opts ReadOptions, quote func(string
 }
 
 func SQLCustomQueryBoundsQuery(query, partitionColumn string, quote func(string) string) string {
-	alias := quote(customQueryAlias)
-	partition := alias + "." + quote(partitionColumn)
+	return sqlCustomQueryBoundsQuery(query, partitionColumn, quote, true)
+}
+
+func sqlCustomQueryBoundsQuery(query, partitionColumn string, quote func(string) string, aliasAS bool) string {
+	partition := quote(customQueryAlias) + "." + quote(partitionColumn)
 	return fmt.Sprintf(
-		"SELECT MIN(%s), MAX(%s), COUNT(*), COUNT(%s) FROM (%s) AS %s",
+		"SELECT MIN(%s), MAX(%s), COUNT(*), COUNT(%s) FROM %s",
 		partition,
 		partition,
 		partition,
-		normalizeCustomQuery(query),
-		alias,
+		customQuerySubquery(query, quote, aliasAS),
 	)
+}
+
+// customQuerySubquery wraps the query as an aliased derived table. aliasAS is
+// false for dialects such as Oracle that reject AS before a table alias.
+func customQuerySubquery(query string, quote func(string) string, aliasAS bool) string {
+	keyword := " AS "
+	if !aliasAS {
+		keyword = " "
+	}
+	return "(" + normalizeCustomQuery(query) + ")" + keyword + quote(customQueryAlias)
 }
 
 func normalizeCustomQuery(query string) string {

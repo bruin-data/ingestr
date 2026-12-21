@@ -2,8 +2,12 @@ package source
 
 import (
 	"context"
+	"fmt"
+	"reflect"
 	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -283,6 +287,119 @@ func TestPartitionedCustomQueryTable(t *testing.T) {
 	}
 	if !strings.Contains(executedQueries[1], `"__ingestr_query"."created_at" <= '2026-01-03 00:00:00'`) {
 		t.Fatalf("final window query does not use an inclusive end: %s", executedQueries[1])
+	}
+}
+
+func TestPartitionedCustomQueryTableWithoutAliasAS(t *testing.T) {
+	var mu sync.Mutex
+	var schemaQuery, boundsQuery string
+	var executedQueries []string
+	tableSchema := &schema.TableSchema{
+		Name:    CustomQueryTableName,
+		Columns: []schema.Column{{Name: "ID", DataType: schema.TypeDecimal, Precision: 10}},
+	}
+	table, err := PartitionedCustomQueryTable(
+		TableRequest{Name: "query:SELECT id FROM orders;"},
+		func(ctx context.Context, query string, opts ReadOptions) (<-chan RecordBatchResult, error) {
+			mu.Lock()
+			executedQueries = append(executedQueries, query)
+			mu.Unlock()
+			return closedRecordBatchResults(), nil
+		},
+		PartitionedCustomQueryOptions{
+			QuoteIdentifier: func(name string) string { return `"` + name + `"` },
+			FormatTime:      NativeSQLTimeFormat,
+			GetSchema: func(ctx context.Context, query string) (*schema.TableSchema, error) {
+				schemaQuery = query
+				return tableSchema, nil
+			},
+			DiscoverBounds: func(ctx context.Context, query string, opts ReadOptions) (ExtractPartitionBounds, error) {
+				boundsQuery = query
+				return ExtractPartitionBounds{Kind: ExtractPartitionKindNumeric, NumericStart: 1, NumericEnd: 20, HasRange: true, HasNulls: true}, nil
+			},
+			OmitAliasAS: true,
+		},
+	)
+	if err != nil {
+		t.Fatalf("PartitionedCustomQueryTable() error = %v", err)
+	}
+
+	readSchema, err := table.GetReadSchema(context.Background(), ReadOptions{ExtractPartitionBy: "id"})
+	if err != nil {
+		t.Fatalf("GetReadSchema() error = %v", err)
+	}
+	if want := `SELECT * FROM (SELECT id FROM orders) "__ingestr_query" WHERE 1 = 0`; schemaQuery != want {
+		t.Fatalf("schema query = %s, want %s", schemaQuery, want)
+	}
+
+	records, err := table.Read(context.Background(), ReadOptions{
+		ExtractPartitionBy:              "id",
+		ExtractPartitionNumericInterval: 10,
+		ExtractPartitionSchema:          readSchema,
+		Parallelism:                     2,
+	})
+	if err != nil {
+		t.Fatalf("Read() error = %v", err)
+	}
+	for result := range records {
+		if result.Err != nil {
+			t.Fatalf("Read() result error = %v", result.Err)
+		}
+	}
+
+	if want := `SELECT MIN("__ingestr_query"."ID"), MAX("__ingestr_query"."ID"), COUNT(*), COUNT("__ingestr_query"."ID") FROM (SELECT id FROM orders) "__ingestr_query"`; boundsQuery != want {
+		t.Fatalf("bounds query = %s, want %s", boundsQuery, want)
+	}
+	sort.Strings(executedQueries)
+	want := []string{
+		`SELECT * FROM (SELECT id FROM orders) "__ingestr_query" WHERE "__ingestr_query"."ID" >= 1 AND "__ingestr_query"."ID" < 11`,
+		`SELECT * FROM (SELECT id FROM orders) "__ingestr_query" WHERE "__ingestr_query"."ID" >= 11 AND "__ingestr_query"."ID" <= 20`,
+		`SELECT * FROM (SELECT id FROM orders) "__ingestr_query" WHERE "__ingestr_query"."ID" IS NULL`,
+	}
+	if !reflect.DeepEqual(executedQueries, want) {
+		t.Fatalf("executed queries = %q, want %q", executedQueries, want)
+	}
+}
+
+func TestPartitionedCustomQueryTableValidatesPartitionColumn(t *testing.T) {
+	table, err := PartitionedCustomQueryTable(
+		TableRequest{Name: "query:SELECT created_at FROM orders"},
+		func(ctx context.Context, query string, opts ReadOptions) (<-chan RecordBatchResult, error) {
+			t.Fatal("no partition should be read")
+			return nil, nil
+		},
+		PartitionedCustomQueryOptions{
+			QuoteIdentifier: func(name string) string { return `"` + name + `"` },
+			FormatTime:      NativeSQLTimeFormat,
+			GetSchema: func(ctx context.Context, query string) (*schema.TableSchema, error) {
+				return nil, nil
+			},
+			DiscoverBounds: func(ctx context.Context, query string, opts ReadOptions) (ExtractPartitionBounds, error) {
+				t.Fatal("bounds should not be discovered")
+				return ExtractPartitionBounds{}, nil
+			},
+			ValidatePartitionColumn: func(col schema.Column) error {
+				return fmt.Errorf("%s is not an integer", col.Name)
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("PartitionedCustomQueryTable() error = %v", err)
+	}
+
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(48 * time.Hour)
+	_, err = table.Read(context.Background(), ReadOptions{
+		IntervalStart:            &start,
+		IntervalEnd:              &end,
+		ExtractPartitionBy:       "created_at",
+		ExtractPartitionInterval: 24 * time.Hour,
+		ExtractPartitionSchema: &schema.TableSchema{
+			Columns: []schema.Column{{Name: "CREATED_AT", DataType: schema.TypeTimestamp}},
+		},
+	})
+	if err == nil || err.Error() != "CREATED_AT is not an integer" {
+		t.Fatalf("Read() error = %v, want validation error", err)
 	}
 }
 

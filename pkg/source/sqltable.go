@@ -146,6 +146,12 @@ type PartitionedCustomQueryOptions struct {
 	FormatTime      func(time.Time) string
 	GetSchema       func(ctx context.Context, query string) (*schema.TableSchema, error)
 	DiscoverBounds  func(ctx context.Context, query string, opts ReadOptions) (ExtractPartitionBounds, error)
+	// OmitAliasAS drops the AS keyword before the derived table alias, which
+	// Oracle rejects.
+	OmitAliasAS bool
+	// ValidatePartitionColumn rejects partition columns the source cannot
+	// filter on, before any partition is read.
+	ValidatePartitionColumn func(col schema.Column) error
 }
 
 // PartitionedCustomQueryTable builds a custom query table whose result set can
@@ -173,6 +179,7 @@ func PartitionedCustomQueryTable(
 		}
 		return query, nil
 	}
+	aliasAS := !partitioning.OmitAliasAS
 
 	return &DynamicSourceTable{
 		TableName:                        CustomQueryTableName,
@@ -189,7 +196,7 @@ func PartitionedCustomQueryTable(
 			if err != nil {
 				return nil, err
 			}
-			return partitioning.GetSchema(ctx, SQLCustomQuerySchemaQuery(query, partitioning.QuoteIdentifier))
+			return partitioning.GetSchema(ctx, sqlCustomQuerySchemaQuery(query, partitioning.QuoteIdentifier, aliasAS))
 		},
 		ReadFn: func(ctx context.Context, opts ReadOptions) (<-chan RecordBatchResult, error) {
 			query, err := resolveQuery(opts)
@@ -201,16 +208,23 @@ func PartitionedCustomQueryTable(
 			}
 
 			read := func(ctx context.Context, readOpts ReadOptions) (<-chan RecordBatchResult, error) {
-				windowQuery := SQLCustomQuerySelectQuery(query, readOpts, partitioning.QuoteIdentifier, partitioning.FormatTime)
+				windowQuery := sqlCustomQuerySelectQuery(query, readOpts, partitioning.QuoteIdentifier, partitioning.FormatTime, aliasAS)
 				return executeFn(ctx, windowQuery, readOpts)
 			}
 			discover := func(ctx context.Context, readOpts ReadOptions) (ExtractPartitionBounds, error) {
-				boundsQuery := SQLCustomQueryBoundsQuery(query, readOpts.ExtractPartitionBy, partitioning.QuoteIdentifier)
+				boundsQuery := sqlCustomQueryBoundsQuery(query, readOpts.ExtractPartitionBy, partitioning.QuoteIdentifier, aliasAS)
 				return partitioning.DiscoverBounds(ctx, boundsQuery, readOpts)
 			}
 			partitionSchema := opts.ExtractPartitionSchema
 			if partitionSchema == nil {
 				partitionSchema = opts.Schema
+			}
+			if partitioning.ValidatePartitionColumn != nil {
+				if col, _, err := extractPartitionColumn(partitionSchema, opts.ExtractPartitionBy); err == nil {
+					if err := partitioning.ValidatePartitionColumn(col); err != nil {
+						return nil, err
+					}
+				}
 			}
 			return ReadExtractPartitions(ctx, opts, partitionSchema, read, discover)
 		},

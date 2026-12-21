@@ -53,7 +53,7 @@ In this example, the query is filtering the data to only include rows where the 
 > [!TIP]
 > See [Parallel Extract Partitioning](/getting-started/extract-partitioning) for how windows are built, the available options, and the tradeoffs of reading in parallel.
 
-Custom queries on PostgreSQL, MySQL, Microsoft SQL Server, SQLite, DuckDB, Snowflake, and BigQuery can split the query result into parallel extract windows. The partition column must be returned by the query and must have a unique output name.
+Custom queries on PostgreSQL, MySQL, Microsoft SQL Server, Oracle, SQLite, DuckDB, Snowflake, and BigQuery can split the query result into parallel extract windows. The partition column must be returned by the query and must have a unique output name. On Oracle, the partition column must be an integer (`NUMBER(p,0)`).
 
 ```bash
 ingestr ingest \

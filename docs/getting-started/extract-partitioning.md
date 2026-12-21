@@ -35,6 +35,8 @@ Extract partitioning is supported for tables and [custom queries](/supported-sou
 
 [MongoDB](/supported-sources/mongodb) collections are also supported, with restrictions: the partition field must hold integer values and be the leading field of an index, and aggregation pipelines cannot be partitioned.
 
+[Oracle](/supported-sources/oracle) tables and custom queries are also supported, with one restriction: the partition column must be an integer (`NUMBER(p,0)` or `INTEGER`-typed in a table; `NUMBER(p,0)` in a custom query, so cast expressions with `CAST(x AS NUMBER(19))`). Oracle does not accept `AS` before a table alias, so custom queries are wrapped as `FROM (<custom query>) "__ingestr_query"`. Table partitions read at one SCN when the user can read the current SCN and run flashback queries; custom-query partitions each read at their own start time.
+
 Any other source rejects `--extract-partition-by` with an error.
 
 ## Options
