@@ -189,7 +189,13 @@ func (s *CloudflareSource) fetchPages(ctx context.Context, ep *endpoint, path st
 		page, _ = strconv.Atoi(query.Get(pg.Page))
 	}
 	offset := 0
+	if pg.Offset != "" {
+		offset, _ = strconv.Atoi(query.Get(pg.Offset))
+	}
 	startIndex := 1
+	if v, err := strconv.Atoi(query.Get("startIndex")); err == nil && v > 0 {
+		startIndex = v
+	}
 	lastCursor := ""
 	lastFingerprint := ""
 

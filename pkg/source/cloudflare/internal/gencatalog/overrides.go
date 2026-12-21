@@ -17,6 +17,26 @@ type parentOverride struct {
 	field  string
 }
 
+// prefixParentOverrides wire a param for every path under a prefix, keyed "prefix#param".
+var prefixParentOverrides = map[string]parentOverride{
+	"/accounts/{account_id}/basin-catalog/#bucket_name":                {parent: "/accounts/{account_id}/r2/buckets", field: "name"},
+	"/accounts/{account_id}/event_notifications/r2/#bucket_name":       {parent: "/accounts/{account_id}/r2/buckets", field: "name"},
+	"/accounts/{account_id}/builds/workers/{script_name}/#script_name": {parent: "/accounts/{account_id}/workers/scripts", field: "id"},
+}
+
+func lookupParentOverride(path, param string) (parentOverride, bool) {
+	if o, ok := parentOverrides[path+"#"+param]; ok {
+		return o, true
+	}
+	for key, o := range prefixParentOverrides {
+		prefix, name, _ := strings.Cut(key, "#")
+		if name == param && strings.HasPrefix(path, prefix) {
+			return o, true
+		}
+	}
+	return parentOverride{}, false
+}
+
 // parentOverrides wires path params whose parent list the heuristics can't find, keyed "path#param".
 var parentOverrides = map[string]parentOverride{
 	"/accounts/{account_id}/storage/kv/namespaces/{namespace_id}/values/{key_name}#key_name":   {parent: "/accounts/{account_id}/storage/kv/namespaces/{namespace_id}/keys", field: "name"},

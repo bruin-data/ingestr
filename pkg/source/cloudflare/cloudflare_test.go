@@ -186,10 +186,18 @@ func TestTimeWindows(t *testing.T) {
 
 func TestIsReadOnlySQL(t *testing.T) {
 	t.Parallel()
-	for _, q := range []string{"SELECT 1", " with x as (select 1) select * from x", "-- c\nselect 1", "/* c */ PRAGMA table_list", "explain select 1"} {
+	for _, q := range []string{
+		"SELECT 1", " with x as (select 1) select * from x", "-- c\nselect 1", "/* c */ PRAGMA table_list", "explain select 1",
+		"select 'delete from t' as s", `select "update" from t;`, "select replace(name, 'a', 'b') from t", "pragma table_info(t)",
+		"select updated_at from t -- drop table t",
+	} {
 		assert.True(t, isReadOnlySQL(q), q)
 	}
-	for _, q := range []string{"", "DELETE FROM t", "insert into t values (1)", "drop table t", "-- select\ndelete from t", "update t set a=1"} {
+	for _, q := range []string{
+		"", "DELETE FROM t", "insert into t values (1)", "drop table t", "-- select\ndelete from t", "update t set a=1",
+		"WITH x AS (SELECT 1) DELETE FROM t", "with x as (select 1) insert into t select * from x", "select 1; delete from t",
+		"select 1; select 2", "pragma user_version = 3", "with x as (select 1) replace into t select * from x",
+	} {
 		assert.False(t, isReadOnlySQL(q), q)
 	}
 }
@@ -654,6 +662,10 @@ func TestDatasetGraphQLTable(t *testing.T) {
 	require.Len(t, rows, 2)
 	assert.Equal(t, "TR", rows[0]["country"])
 	assert.Contains(t, rows[0], "sum_bytes")
+
+	tooOld := time.Now().UTC().Add(-40 * 24 * time.Hour)
+	_, _, err = readAll(t, s, source.TableRequest{Name: "graphql:fooGroups?dimensions=country"}, source.ReadOptions{IntervalStart: &tooOld, IntervalEnd: &end})
+	require.ErrorContains(t, err, "only keeps")
 }
 
 func TestD1QueryTable(t *testing.T) {
@@ -689,6 +701,10 @@ func TestOffsetAndSCIMPagination(t *testing.T) {
 	rows, _, err := readAll(t, s, source.TableRequest{Name: "cloudforce_one_rules_search?query=x"}, source.ReadOptions{})
 	require.NoError(t, err)
 	assert.Len(t, rows, 250)
+
+	rows, _, err = readAll(t, s, source.TableRequest{Name: "cloudforce_one_rules_search?query=x&offset=200"}, source.ReadOptions{})
+	require.NoError(t, err)
+	assert.Len(t, rows, 50, "paging continues from the caller's offset")
 
 	f.handle("GET", "/accounts/acc1/scim/v2/Users", func(w http.ResponseWriter, r *http.Request) {
 		start, _ := strconv.Atoi(r.URL.Query().Get("startIndex"))
@@ -761,4 +777,20 @@ func TestFanOutToleratesPartialForbidden(t *testing.T) {
 	f2.handle("GET", "/accounts/acc1/workers/scripts/managed/settings", forbidden)
 	_, _, err = readAll(t, s2, source.TableRequest{Name: "workers_scripts_settings"}, source.ReadOptions{})
 	require.ErrorContains(t, err, "403")
+}
+
+func TestWalkAdaptiveErrorsWhenSmallestWindowIsFull(t *testing.T) {
+	t.Parallel()
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	emitted := 0
+	fetch := func(w timeWindow) ([]map[string]interface{}, bool, error) {
+		return []map[string]interface{}{{"a": 1}}, true, nil
+	}
+	emit := func(rows []map[string]interface{}) error {
+		emitted += len(rows)
+		return nil
+	}
+	err := walkAdaptive(context.Background(), "t", start, start.Add(48*time.Hour), 24*time.Hour, 24*time.Hour, 1, fetch, emit)
+	require.ErrorContains(t, err, "smallest window")
+	assert.Zero(t, emitted)
 }

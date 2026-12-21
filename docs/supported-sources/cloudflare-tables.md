@@ -132,11 +132,11 @@ Every table the [Cloudflare source](/supported-sources/cloudflare.md) exposes ou
 | `ai_finetunes_finetune_assets_detail` | `/accounts/{account_id}/ai/finetunes/{finetune_id}/finetune-assets/{file_name}` | Download a Finetune Asset; required `finetune_id`; required `file_name` |
 | `ai_finetunes_public` | `/accounts/{account_id}/ai/finetunes/public` | List Public Finetunes |
 | `ai_models` | `/accounts/{account_id}/ai/models` | List models for an account |
-| `ai_models_cf_detail` | `/accounts/{account_id}/ai/models/@cf/{author}/{name}` | Get a Workers AI model for an account |
-| `ai_models_cf_schema` | `/accounts/{account_id}/ai/models/@cf/{author}/{name}/schema` | Get a Workers AI model schema for an account |
-| `ai_models_detail` | `/accounts/{account_id}/ai/models/{author}/{name}` | Get a model for an account |
+| `ai_models_cf_detail` | `/accounts/{account_id}/ai/models/@cf/{author}/{name}` | Get a Workers AI model for an account; required `author`; required `name` |
+| `ai_models_cf_schema` | `/accounts/{account_id}/ai/models/@cf/{author}/{name}/schema` | Get a Workers AI model schema for an account; required `author`; required `name` |
+| `ai_models_detail` | `/accounts/{account_id}/ai/models/{author}/{name}` | Get a model for an account; required `name` |
 | `ai_models_schema` | `/accounts/{account_id}/ai/models/schema` | Get an AI model's input and output schemas; required `model` |
-| `ai_models_schema_by_author_name` | `/accounts/{account_id}/ai/models/{author}/{name}/schema` | Get a model schema for an account |
+| `ai_models_schema_by_author_name` | `/accounts/{account_id}/ai/models/{author}/{name}/schema` | Get a model schema for an account; required `name` |
 | `ai_models_search` | `/accounts/{account_id}/ai/models/search` | Model Search |
 | `ai_tasks_search` | `/accounts/{account_id}/ai/tasks/search` | Task Search |
 | `ai_tomarkdown_supported` | `/accounts/{account_id}/ai/tomarkdown/supported` | List supported Markdown conversion formats |
@@ -183,7 +183,7 @@ Every table the [Cloudflare source](/supported-sources/cloudflare.md) exposes ou
 | `ai_gateway_gateways_routes_deployments` | `/accounts/{account_id}/ai-gateway/gateways/{gateway_id}/routes/{id}/deployments` | List dynamic route deployments |
 | `ai_gateway_gateways_routes_detail` | `/accounts/{account_id}/ai-gateway/gateways/{gateway_id}/routes/{id}` | Get a dynamic route |
 | `ai_gateway_gateways_routes_versions` | `/accounts/{account_id}/ai-gateway/gateways/{gateway_id}/routes/{id}/versions` | List dynamic route versions |
-| `ai_gateway_gateways_routes_versions_detail` | `/accounts/{account_id}/ai-gateway/gateways/{gateway_id}/routes/{id}/versions/{version_id}` | Get a dynamic route version; required `version_id` |
+| `ai_gateway_gateways_routes_versions_detail` | `/accounts/{account_id}/ai-gateway/gateways/{gateway_id}/routes/{id}/versions/{version_id}` | Get a dynamic route version |
 | `ai_gateway_gateways_url_detail` | `/accounts/{account_id}/ai-gateway/gateways/{gateway_id}/url/{provider}` | Get Gateway URL; required `provider` |
 | `ai_gateway_logging_state` | `/accounts/{account_id}/ai-gateway/logging-state` | Get AI Gateway logging state |
 
@@ -256,8 +256,8 @@ Every table the [Cloudflare source](/supported-sources/cloudflare.md) exposes ou
 | `artifacts_namespaces` | `/accounts/{account_id}/artifacts/namespaces` | List namespaces |
 | `artifacts_namespaces_detail` | `/accounts/{account_id}/artifacts/namespaces/{namespace}` | Get a namespace |
 | `artifacts_namespaces_repos` | `/accounts/{account_id}/artifacts/namespaces/{namespace}/repos` | List repositories |
-| `artifacts_namespaces_repos_blob_detail` | `/accounts/{account_id}/artifacts/namespaces/{namespace}/repos/{name}/blob/{hash}` | Read a Git blob |
-| `artifacts_namespaces_repos_commit_detail` | `/accounts/{account_id}/artifacts/namespaces/{namespace}/repos/{name}/commit/{hash}` | Read a Git commit |
+| `artifacts_namespaces_repos_blob_detail` | `/accounts/{account_id}/artifacts/namespaces/{namespace}/repos/{name}/blob/{hash}` | Read a Git blob; required `hash` |
+| `artifacts_namespaces_repos_commit_detail` | `/accounts/{account_id}/artifacts/namespaces/{namespace}/repos/{name}/commit/{hash}` | Read a Git commit; required `hash` |
 | `artifacts_namespaces_repos_detail` | `/accounts/{account_id}/artifacts/namespaces/{namespace}/repos/{name}` | Get a repository |
 | `artifacts_namespaces_repos_file` | `/accounts/{account_id}/artifacts/namespaces/{namespace}/repos/{name}/file` | Read a file; required `path`; required `ref` |
 | `artifacts_namespaces_repos_log` | `/accounts/{account_id}/artifacts/namespaces/{namespace}/repos/{name}/log` | Read commit history |
@@ -421,7 +421,7 @@ Every table the [Cloudflare source](/supported-sources/cloudflare.md) exposes ou
 | `builds_builds_detail` | `/accounts/{account_id}/builds/builds/{build_uuid}` | Get a Workers build; required `build_uuid` |
 | `builds_builds_latest` | `/accounts/{account_id}/builds/builds/latest` | Get latest builds by script IDs; required `external_script_ids` |
 | `builds_builds_logs` | `/accounts/{account_id}/builds/builds/{build_uuid}/logs` | Get Workers build logs; required `build_uuid` |
-| `builds_repos_config_autofill` | `/accounts/{account_id}/builds/repos/{provider_type}/{provider_account_id}/{repo_id}/config_autofill` | Get repository configuration autofill; required `provider_account_id`; required `branch` |
+| `builds_repos_config_autofill` | `/accounts/{account_id}/builds/repos/{provider_type}/{provider_account_id}/{repo_id}/config_autofill` | Get repository configuration autofill; required `provider_account_id`; required `repo_id`; required `branch` |
 | `builds_tokens` | `/accounts/{account_id}/builds/tokens` | List build tokens |
 | `builds_triggers_environment_variables` | `/accounts/{account_id}/builds/triggers/{trigger_uuid}/environment_variables` | List build variables; required `trigger_uuid` |
 | `builds_workers_builds` | `/accounts/{account_id}/builds/workers/{external_script_id}/builds` | List builds for a Worker |
@@ -449,7 +449,7 @@ Every table the [Cloudflare source](/supported-sources/cloudflare.md) exposes ou
 | `cfd_tunnel` | `/accounts/{account_id}/cfd_tunnel` | List Cloudflare Tunnels |
 | `cfd_tunnel_configurations` | `/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations` | Get Tunnel configuration |
 | `cfd_tunnel_connections` | `/accounts/{account_id}/cfd_tunnel/{tunnel_id}/connections` | List Cloudflare Tunnel connections |
-| `cfd_tunnel_connectors_detail` | `/accounts/{account_id}/cfd_tunnel/{tunnel_id}/connectors/{connector_id}` | Get Cloudflare Tunnel connector |
+| `cfd_tunnel_connectors_detail` | `/accounts/{account_id}/cfd_tunnel/{tunnel_id}/connectors/{connector_id}` | Get Cloudflare Tunnel connector; required `connector_id` |
 | `cfd_tunnel_detail` | `/accounts/{account_id}/cfd_tunnel/{tunnel_id}` | Get a Cloudflare Tunnel |
 | `cfd_tunnel_token` | `/accounts/{account_id}/cfd_tunnel/{tunnel_id}/token` | Get a Cloudflare Tunnel token |
 
@@ -765,9 +765,9 @@ Every table the [Cloudflare source](/supported-sources/cloudflare.md) exposes ou
 | `dex_commands_quota` | `/accounts/{account_id}/dex/commands/quota` | Returns account commands usage, quota, and reset time |
 | `dex_devices_dex_tests` | `/accounts/{account_id}/dex/devices/dex_tests` | List Device DEX tests |
 | `dex_devices_dex_tests_detail` | `/accounts/{account_id}/dex/devices/dex_tests/{dex_test_id}` | Get Device DEX test |
-| `dex_devices_fleet_status_live` | `/accounts/{account_id}/dex/devices/{device_id}/fleet-status/live` | Get the latest status of a device; required `device_id`; required `since_minutes` |
-| `dex_devices_fleet_status_over_time` | `/accounts/{account_id}/dex/devices/{device_id}/fleet-status/over-time` | Get the status over time for a device; required `device_id`; required `interval`; interval-filtered |
-| `dex_devices_isps` | `/accounts/{account_id}/dex/devices/{device_id}/isps` | List device ISPs; required `device_id`; interval-filtered |
+| `dex_devices_fleet_status_live` | `/accounts/{account_id}/dex/devices/{device_id}/fleet-status/live` | Get the latest status of a device; required `since_minutes` |
+| `dex_devices_fleet_status_over_time` | `/accounts/{account_id}/dex/devices/{device_id}/fleet-status/over-time` | Get the status over time for a device; required `interval`; interval-filtered |
+| `dex_devices_isps` | `/accounts/{account_id}/dex/devices/{device_id}/isps` | List device ISPs; interval-filtered |
 | `dex_fleet_status_devices` | `/accounts/{account_id}/dex/fleet-status/devices` | List details of devices using WARP; interval-filtered |
 | `dex_fleet_status_live` | `/accounts/{account_id}/dex/fleet-status/live` | Get live aggregate device details by dimension; required `since_minutes` |
 | `dex_fleet_status_over_time` | `/accounts/{account_id}/dex/fleet-status/over-time` | Get over time aggregate details for devices by dimension; interval-filtered |
@@ -1185,7 +1185,7 @@ Every table the [Cloudflare source](/supported-sources/cloudflare.md) exposes ou
 | `magic_redundancy_groups` | `/accounts/{account_id}/magic/redundancy_groups` | List Redundancy Groups |
 | `magic_redundancy_groups_detail` | `/accounts/{account_id}/magic/redundancy_groups/{redundancy_group_id}` | Get Redundancy Group Details; required `redundancy_group_id` |
 | `magic_routes` | `/accounts/{account_id}/magic/routes` | List Routes |
-| `magic_routes_detail` | `/accounts/{account_id}/magic/routes/{route_id}` | Route Details |
+| `magic_routes_detail` | `/accounts/{account_id}/magic/routes/{route_id}` | Route Details; required `route_id` |
 | `magic_sites` | `/accounts/{account_id}/magic/sites` | List Sites |
 | `magic_sites_acls` | `/accounts/{account_id}/magic/sites/{site_id}/acls` | List Site ACLs |
 | `magic_sites_acls_detail` | `/accounts/{account_id}/magic/sites/{site_id}/acls/{acl_id}` | Site ACL Details |
@@ -1460,14 +1460,14 @@ Every table the [Cloudflare source](/supported-sources/cloudflare.md) exposes ou
 | `realtime_kit_recordings_active_recording_detail` | `/accounts/{account_id}/realtime/kit/{app_id}/recordings/active-recording/{meeting_id}` | Fetch active recording |
 | `realtime_kit_recordings_detail` | `/accounts/{account_id}/realtime/kit/{app_id}/recordings/{recording_id}` | Fetch details of a recording |
 | `realtime_kit_sessions` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions` | Fetch all sessions of an App; interval-filtered |
-| `realtime_kit_sessions_chat` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/{session_id}/chat` | Fetch all chat messages of a session; required `session_id` |
-| `realtime_kit_sessions_detail` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/{session_id}` | Fetch details of a session; required `session_id` |
-| `realtime_kit_sessions_livestream_sessions` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/{session_id}/livestream-sessions` | Fetch livestream session details using a session ID; required `session_id` |
-| `realtime_kit_sessions_participants` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/{session_id}/participants` | Fetch participants list of a session; required `session_id` |
-| `realtime_kit_sessions_participants_detail` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/{session_id}/participants/{participant_id}` | Fetch details of a participant; required `session_id`; required `participant_id` |
-| `realtime_kit_sessions_peer_report_detail` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/peer-report/{peer_id}` | Fetch details of peer |
-| `realtime_kit_sessions_summary` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/{session_id}/summary` | Fetch summary of transcripts for a session; required `session_id` |
-| `realtime_kit_sessions_transcript` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/{session_id}/transcript` | Fetch the complete transcript for a session; required `session_id` |
+| `realtime_kit_sessions_chat` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/{session_id}/chat` | Fetch all chat messages of a session |
+| `realtime_kit_sessions_detail` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/{session_id}` | Fetch details of a session |
+| `realtime_kit_sessions_livestream_sessions` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/{session_id}/livestream-sessions` | Fetch livestream session details using a session ID |
+| `realtime_kit_sessions_participants` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/{session_id}/participants` | Fetch participants list of a session |
+| `realtime_kit_sessions_participants_detail` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/{session_id}/participants/{participant_id}` | Fetch details of a participant |
+| `realtime_kit_sessions_peer_report_detail` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/peer-report/{peer_id}` | Fetch details of peer; required `peer_id` |
+| `realtime_kit_sessions_summary` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/{session_id}/summary` | Fetch summary of transcripts for a session |
+| `realtime_kit_sessions_transcript` | `/accounts/{account_id}/realtime/kit/{app_id}/sessions/{session_id}/transcript` | Fetch the complete transcript for a session |
 | `realtime_kit_webhooks` | `/accounts/{account_id}/realtime/kit/{app_id}/webhooks` | Fetch all webhooks details |
 | `realtime_kit_webhooks_all` | `/accounts/{account_id}/realtime/kit/{app_id}/webhooks/all` | Fetch all supported webhook events |
 | `realtime_kit_webhooks_detail` | `/accounts/{account_id}/realtime/kit/{app_id}/webhooks/{webhook_id}` | Fetch details of a webhook |
@@ -1543,7 +1543,7 @@ Every table the [Cloudflare source](/supported-sources/cloudflare.md) exposes ou
 | Table | Endpoint | Notes |
 | --- | --- | --- |
 | `rules_lists` | `/accounts/{account_id}/rules/lists` | Get lists |
-| `rules_lists_bulk_operations_detail` | `/accounts/{account_id}/rules/lists/bulk_operations/{operation_id}` | Get bulk operation status |
+| `rules_lists_bulk_operations_detail` | `/accounts/{account_id}/rules/lists/bulk_operations/{operation_id}` | Get bulk operation status; required `operation_id` |
 | `rules_lists_detail` | `/accounts/{account_id}/rules/lists/{list_id}` | Get a list |
 | `rules_lists_items` | `/accounts/{account_id}/rules/lists/{list_id}/items` | Get list items |
 | `rules_lists_items_detail` | `/accounts/{account_id}/rules/lists/{list_id}/items/{item_id}` | Get a list item |
@@ -1565,12 +1565,12 @@ Every table the [Cloudflare source](/supported-sources/cloudflare.md) exposes ou
 
 | Table | Endpoint | Notes |
 | --- | --- | --- |
-| `rum_site_info_detail` | `/accounts/{account_id}/rum/site_info/{site_id}` | Get a Web Analytics site |
+| `rum_site_info_detail` | `/accounts/{account_id}/rum/site_info/{site_id}` | Get a Web Analytics site; required `site_id` |
 | `rum_site_info_list` | `/accounts/{account_id}/rum/site_info/list` | List Web Analytics sites |
 | `rum_site_info_site_tag_list` | `/accounts/{account_id}/rum/site_info/site_tag/list` | List Web Analytics site tags |
 | `rum_site_info_validate_detail` | `/accounts/{account_id}/rum/site_info/validate/{hostname}` | Validate a Web Analytics site hostname; required `hostname` |
 | `rum_site_info_zone_tag_list` | `/accounts/{account_id}/rum/site_info/zone_tag/list` | List Web Analytics zone tags |
-| `rum_v2_rules` | `/accounts/{account_id}/rum/v2/{ruleset_id}/rules` | List rules in Web Analytics ruleset |
+| `rum_v2_rules` | `/accounts/{account_id}/rum/v2/{ruleset_id}/rules` | List rules in Web Analytics ruleset; required `ruleset_id` |
 
 ## Account: scim
 
@@ -1805,7 +1805,7 @@ Every table the [Cloudflare source](/supported-sources/cloudflare.md) exposes ou
 | `warp_connector` | `/accounts/{account_id}/warp_connector` | List Mesh nodes |
 | `warp_connector_configurations` | `/accounts/{account_id}/warp_connector/{tunnel_id}/configurations` | Get Mesh node configuration |
 | `warp_connector_connections` | `/accounts/{account_id}/warp_connector/{tunnel_id}/connections` | List Mesh node connections |
-| `warp_connector_connectors_detail` | `/accounts/{account_id}/warp_connector/{tunnel_id}/connectors/{connector_id}` | Get a Mesh node connector |
+| `warp_connector_connectors_detail` | `/accounts/{account_id}/warp_connector/{tunnel_id}/connectors/{connector_id}` | Get a Mesh node connector; required `connector_id` |
 | `warp_connector_detail` | `/accounts/{account_id}/warp_connector/{tunnel_id}` | Get a Mesh node |
 | `warp_connector_hostnames` | `/accounts/{account_id}/warp_connector/{tunnel_id}/hostnames` | List Mesh node hostnames |
 | `warp_connector_hostnames_detail` | `/accounts/{account_id}/warp_connector/{tunnel_id}/hostnames/{hostname_id}` | Get a Mesh node hostname |
@@ -1842,7 +1842,7 @@ Every table the [Cloudflare source](/supported-sources/cloudflare.md) exposes ou
 | `workers_observability_metricsexport` | `/accounts/{account_id}/workers/observability/metricsexport` | List Metrics Exports |
 | `workers_observability_queries` | `/accounts/{account_id}/workers/observability/queries` | List queries |
 | `workers_observability_queries_detail` | `/accounts/{account_id}/workers/observability/queries/{queryId}` | Get query |
-| `workers_observability_shared_query_detail` | `/accounts/{account_id}/workers/observability/shared/query/{id}` | View a query that has been shared |
+| `workers_observability_shared_query_detail` | `/accounts/{account_id}/workers/observability/shared/query/{id}` | View a query that has been shared; required `id` |
 | `workers_observability_usage` | `/accounts/{account_id}/workers/observability/usage` | Get event count; interval-filtered |
 | `workers_placement_regions` | `/accounts/{account_id}/workers/placement/regions` | List Workers Smart Placement Regions |
 | `workers_scripts` | `/accounts/{account_id}/workers/scripts` | List Worker Scripts |
@@ -1932,8 +1932,8 @@ Every table the [Cloudflare source](/supported-sources/cloudflare.md) exposes ou
 | Table | Endpoint | Notes |
 | --- | --- | --- |
 | `ai_catalog_models` | `/ai/catalog/models` | List public models |
-| `ai_catalog_models_cf_detail` | `/ai/catalog/models/@cf/{author}/{name}` | Get a public Workers AI model; required `name` |
-| `ai_catalog_models_cf_schema` | `/ai/catalog/models/@cf/{author}/{name}/schema` | Get a public Workers AI model schema; required `name` |
+| `ai_catalog_models_cf_detail` | `/ai/catalog/models/@cf/{author}/{name}` | Get a public Workers AI model; required `author`; required `name` |
+| `ai_catalog_models_cf_schema` | `/ai/catalog/models/@cf/{author}/{name}/schema` | Get a public Workers AI model schema; required `author`; required `name` |
 | `ai_catalog_models_detail` | `/ai/catalog/models/{author}/{name}` | Get a public model; required `name` |
 | `ai_catalog_models_schema` | `/ai/catalog/models/{author}/{name}/schema` | Get a public model schema; required `name` |
 
@@ -2281,7 +2281,7 @@ Every table the [Cloudflare source](/supported-sources/cloudflare.md) exposes ou
 | `zone_cache_cache_reserve` | `/zones/{zone_id}/cache/cache_reserve` | Get Cache Reserve setting |
 | `zone_cache_cache_reserve_clear` | `/zones/{zone_id}/cache/cache_reserve_clear` | Get Cache Reserve Clear |
 | `zone_cache_origin_cloud_regions` | `/zones/{zone_id}/cache/origin_cloud_regions` | List origin cloud region mappings; deprecated |
-| `zone_cache_origin_cloud_regions_detail` | `/zones/{zone_id}/cache/origin_cloud_regions/{origin_ip}` | Get an origin cloud region mapping; deprecated |
+| `zone_cache_origin_cloud_regions_detail` | `/zones/{zone_id}/cache/origin_cloud_regions/{origin_ip}` | Get an origin cloud region mapping; required `origin_ip`; deprecated |
 | `zone_cache_origin_cloud_regions_supported_regions` | `/zones/{zone_id}/cache/origin_cloud_regions/supported_regions` | List supported cloud vendors and regions; deprecated |
 | `zone_cache_origin_post_quantum_encryption` | `/zones/{zone_id}/cache/origin_post_quantum_encryption` | Get Origin Post-Quantum Encryption setting; deprecated |
 | `zone_cache_regional_tiered_cache` | `/zones/{zone_id}/cache/regional_tiered_cache` | Get Regional Tiered Cache setting |
@@ -2763,7 +2763,7 @@ Every table the [Cloudflare source](/supported-sources/cloudflare.md) exposes ou
 | `zone_speed_api_pages_tests` | `/zones/{zone_id}/speed_api/pages/{url}/tests` | List page test history |
 | `zone_speed_api_pages_tests_detail` | `/zones/{zone_id}/speed_api/pages/{url}/tests/{test_id}` | Get a page test result |
 | `zone_speed_api_pages_trend` | `/zones/{zone_id}/speed_api/pages/{url}/trend` | List core web vital metrics trend; required `deviceType`; required `metrics`; required `region`; required `tz`; interval-filtered |
-| `zone_speed_api_schedule_detail` | `/zones/{zone_id}/speed_api/schedule/{url}` | Get a page test schedule |
+| `zone_speed_api_schedule_detail` | `/zones/{zone_id}/speed_api/schedule/{url}` | Get a page test schedule; required `url` |
 
 ## Zone: ssl
 

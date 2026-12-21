@@ -674,7 +674,10 @@ func (s *CloudflareSource) readDataset(ctx context.Context, plan *datasetPlan, o
 	if plan.notOlder > 0 {
 		oldest := time.Now().UTC().Add(-plan.notOlder).Add(time.Minute).Truncate(time.Minute)
 		if start.Before(oldest) {
-			config.Debug("[CLOUDFLARE] %s retains %s of data; starting at %s instead of %s", plan.dataset, plan.notOlder, oldest, start)
+			// The destination deletes from the requested start, so silently skipping older data would erase stored history.
+			if opts.IntervalStart != nil {
+				return fmt.Errorf("dataset %s only keeps %s of data: interval start %s is before the oldest available %s", plan.dataset, plan.notOlder, start.Format(time.RFC3339), oldest.Format(time.RFC3339))
+			}
 			start = oldest
 		}
 	}
@@ -735,7 +738,8 @@ func walkAdaptive(ctx context.Context, label string, start, end time.Time, maxSp
 			continue
 		}
 		if full {
-			config.Debug("[CLOUDFLARE] %s: window %s-%s still returns %d rows; results may be truncated", label, cur.Format(time.RFC3339), wEnd.Format(time.RFC3339), limit)
+			// Emitting a capped page would let delete+insert replace complete stored rows with a partial window.
+			return fmt.Errorf("%s: %s to %s returns at least %d rows even at the smallest window (%s); raise limit or narrow the query with filter", label, cur.Format(time.RFC3339), wEnd.Format(time.RFC3339), limit, minSpan)
 		}
 		if err := emit(rows); err != nil {
 			return err

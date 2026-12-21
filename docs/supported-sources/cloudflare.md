@@ -130,7 +130,7 @@ Other parameters:
 - `limit`: Rows per query, capped at the dataset's page size.
 - `lookback`: The time range to read when no interval is given. The default is 24 hours, or 7 days for daily datasets.
 
-A query that hits the row limit is retried with a narrower time window. Windows widen again once results get sparse, so busy zones with millions of firewall events per hour load completely. The start time is moved up to the dataset's retention limit when needed, so the API doesn't reject the query.
+A query that hits the row limit is retried with a narrower time window. Windows widen again once results get sparse, so busy zones with millions of firewall events per hour load completely. If even the smallest window (one second, or one day for daily datasets) still hits the limit, the run fails instead of loading partial data; raise `limit` or narrow it with `filter`. An interval that starts before the dataset's retention limit is rejected, so a reload can't delete history Cloudflare no longer has. Without an interval, the default lookback is cut to the retention limit.
 
 ### Custom queries
 
@@ -170,7 +170,7 @@ Add more variables with `variables={"host":"example.com"}`. Each element of ever
 
 Two read-only `POST` query endpoints are also available as tables:
 
-- `d1_query?sql=<SELECT ...>&params=[...]&database_id=<uuid>` runs SQL against D1. Without `database_id`, it runs against every database. Only `SELECT`, `WITH`, `PRAGMA`, `EXPLAIN`, and `VALUES` statements are accepted.
+- `d1_query?sql=<SELECT ...>&params=[...]&database_id=<uuid>` runs SQL against D1. Without `database_id`, it runs against every database. Only a single `SELECT`, `WITH`, `PRAGMA`, `EXPLAIN`, or `VALUES` statement is accepted, and statements containing write keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, and so on) are rejected.
 - `workers_observability_query?view=events&parameters=<json>` runs a [Workers Observability](https://developers.cloudflare.com/workers/observability/) telemetry query over the run interval. The default is the last 24 hours. Events are paginated automatically and merged on their event ID.
 
 ## Notes

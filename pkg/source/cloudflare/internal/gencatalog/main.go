@@ -459,6 +459,11 @@ func (s *spec) resultShape(schema any, query map[string]map[string]any) (string,
 			if isArr, items := s.isArray(p, 0); isArr {
 				return key, true, s.properties(items, 0)
 			}
+			if hasPaging(query) {
+				if inner, items := s.singleArrayProp(s.properties(p, 0)); inner != "" {
+					return key + "." + inner, true, s.properties(items, 0)
+				}
+			}
 		}
 	}
 	return "", false, props
@@ -683,9 +688,9 @@ func (s *spec) resolveParams(r *rawEndpoint, byPath map[string]*rawEndpoint, glo
 					parent = pluralSibling(byPath, prefix)
 				}
 				if !isListSource(parent) && !s.hasEnum(pathParamSchemas[name]) {
-					parent = closestParent(globalParents[name], r.path)
+					parent = closestParent(globalParents[name], r.path, segs[i-1], name)
 				}
-				if o, ok := parentOverrides[r.path+"#"+name]; ok {
+				if o, ok := lookupParentOverride(r.path, name); ok {
 					parent = byPath[o.parent]
 					param.Field = o.field
 				}
@@ -768,14 +773,20 @@ func (s *spec) hasEnum(param map[string]any) bool { return len(s.enumValues(para
 
 // closestParent picks the candidate list sharing the longest path prefix with the child;
 // it must share at least one segment beyond the account/zone scope.
-func closestParent(candidates []*rawEndpoint, child string) *rawEndpoint {
+func closestParent(all []*rawEndpoint, child, resource, param string) *rawEndpoint {
 	childSegs := strings.Split(child, "/")
 	scope := 1
 	if len(childSegs) > 2 && (childSegs[2] == "{account_id}" || childSegs[2] == "{zone_id}") {
 		scope = 3
 	}
-	var unique []*rawEndpoint
-	for _, c := range candidates {
+	var candidates, unique []*rawEndpoint
+	for _, c := range all {
+		base := path.Base(c.path)
+		resourceMatch := sameResource(base, resource) && (sameProduct(c.path, child) || topLevel(c.path))
+		if !resourceMatch && !(sameResource(base, paramStem(param)) && sameProduct(c.path, child)) {
+			continue
+		}
+		candidates = append(candidates, c)
 		if paramsSubset(c.path, child) {
 			unique = append(unique, c)
 		}
@@ -799,6 +810,54 @@ func closestParent(candidates []*rawEndpoint, child string) *rawEndpoint {
 		}
 	}
 	return best
+}
+
+// paramStem is the collection a param names (bucket_name -> bucket); generic names have none.
+func paramStem(param string) string {
+	for _, suffix := range []string{"_identifier", "_id", "_name", "_tag", "_uuid", "_slug"} {
+		if stem := strings.TrimSuffix(param, suffix); stem != param {
+			return stem
+		}
+	}
+	return ""
+}
+
+func topLevel(p string) bool {
+	segs := strings.Split(p, "/")
+	return len(segs) == 2 || (len(segs) == 4 && strings.HasPrefix(segs[2], "{"))
+}
+
+// sameProduct compares the first path segment after the account/zone scope (r2 vs r2-catalog match).
+func sameProduct(a, b string) bool {
+	product := func(p string) string {
+		segs := strings.Split(p, "/")
+		i := 1
+		if len(segs) > 2 && strings.HasPrefix(segs[2], "{") {
+			i = 3
+		}
+		if i >= len(segs) {
+			return ""
+		}
+		return strings.FieldsFunc(segs[i], func(r rune) bool { return r == '-' || r == '_' })[0]
+	}
+	pa := product(a)
+	return pa != "" && pa == product(b)
+}
+
+// sameResource requires the list to name the same collection as the segment before the
+// child's parameter (scripts/{script_name}), so a nearby but unrelated list is never used.
+func sameResource(list, resource string) bool {
+	norm := func(x string) string {
+		x = strings.ReplaceAll(strings.ToLower(x), "-", "_")
+		switch {
+		case strings.HasSuffix(x, "ies"):
+			return strings.TrimSuffix(x, "ies") + "y"
+		case strings.HasSuffix(x, "ses"), strings.HasSuffix(x, "xes"):
+			return strings.TrimSuffix(x, "es")
+		}
+		return strings.TrimSuffix(x, "s")
+	}
+	return resource != "" && norm(list) == norm(resource)
 }
 
 func paramsSubset(parentPath, childPath string) bool {

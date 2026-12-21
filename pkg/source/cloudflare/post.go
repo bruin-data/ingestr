@@ -26,8 +26,8 @@ const (
 )
 
 var (
-	sqlCommentRe  = regexp.MustCompile(`(?s)^\s*(--[^\n]*\n|/\*.*?\*/)`)
 	readOnlySQLRe = regexp.MustCompile(`(?i)^\s*(select|with|pragma|explain|values)\b`)
+	sqlWriteRe    = regexp.MustCompile(`(?i)\b(insert|update|delete|upsert|create|drop|alter|attach|detach|vacuum|reindex|truncate|replace\s+into|insert\s+or)\b`)
 )
 
 func isPostTable(base string) bool {
@@ -109,15 +109,60 @@ func (s *CloudflareSource) d1QueryTable(values url.Values) (*tableDef, error) {
 	}, nil
 }
 
+// isReadOnlySQL accepts a single read statement. Comments and quoted text are blanked before
+// checking, so a write can't hide behind WITH, a second statement, or a comment.
 func isReadOnlySQL(sql string) bool {
-	for {
-		stripped := sqlCommentRe.ReplaceAllString(sql, "")
-		if stripped == sql {
-			break
-		}
-		sql = stripped
+	code := sqlCode(sql)
+	if trimmed := strings.TrimSpace(code); strings.Contains(strings.TrimSuffix(trimmed, ";"), ";") {
+		return false
 	}
-	return readOnlySQLRe.MatchString(sql)
+	if !readOnlySQLRe.MatchString(code) || sqlWriteRe.MatchString(code) {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(code)), "pragma") && strings.Contains(code, "=") {
+		return false
+	}
+	return true
+}
+
+// sqlCode replaces comments and quoted strings/identifiers with spaces.
+func sqlCode(sql string) string {
+	var b strings.Builder
+	for i := 0; i < len(sql); i++ {
+		c := sql[i]
+		switch {
+		case c == '-' && i+1 < len(sql) && sql[i+1] == '-':
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+			b.WriteByte(' ')
+		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
+			end := strings.Index(sql[i+2:], "*/")
+			if end < 0 {
+				return b.String()
+			}
+			i += end + 3
+			b.WriteByte(' ')
+		case c == '\'' || c == '"' || c == '`' || c == '[':
+			closer := c
+			if c == '[' {
+				closer = ']'
+			}
+			for i++; i < len(sql); i++ {
+				if sql[i] == closer {
+					if i+1 < len(sql) && sql[i+1] == closer && closer != ']' {
+						i++
+						continue
+					}
+					break
+				}
+			}
+			b.WriteString(" x ")
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func (s *CloudflareSource) observabilityTable(values url.Values) (*tableDef, error) {
