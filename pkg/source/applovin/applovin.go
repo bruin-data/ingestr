@@ -315,6 +315,7 @@ func (s *AppLovinSource) fetch(ctx context.Context, req reportRequest, schemaCol
 		return err
 	}
 
+	start, end = utcDay(start), utcDay(end)
 	startDate := start.Format("2006-01-02")
 	endDate := end.Format("2006-01-02")
 	config.Debug("[APPLOVIN] Reading %s report from %s to %s", req.endpoint, startDate, endDate)
@@ -415,7 +416,7 @@ func (s *AppLovinSource) fetch(ctx context.Context, req reportRequest, schemaCol
 
 		for _, item := range result.data {
 			if totalLimit > 0 && totalSent+len(pendingData) >= totalLimit {
-				return sendBatch()
+				return fmt.Errorf("applovin %s report has more than %d rows for %s to %s; a row limit would drop part of a day that delete+insert replaces in full, so raise or remove the limit", req.endpoint, totalLimit, startDate, endDate)
 			}
 
 			if opts.MaxBatchBytes > 0 {
@@ -523,6 +524,13 @@ func parseTimeInterval(intervalStart, intervalEnd interface{}) (startTime, endTi
 
 	config.Debug("[APPLOVIN] Parsed time: start=%s, end=%s", startTime.Format("2006-01-02"), endTime.Format("2006-01-02"))
 	return startTime, endTime, nil
+}
+
+// utcDay truncates to the UTC calendar day, matching how AppLovin's "day" and
+// the date-keyed delete+insert bounds are interpreted.
+func utcDay(t time.Time) time.Time {
+	y, m, d := t.UTC().Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 }
 
 func parseTimestamp(value interface{}, defaultVal time.Time) time.Time {

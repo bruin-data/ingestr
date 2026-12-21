@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -357,7 +358,7 @@ func TestFailedDayFailsRead(t *testing.T) {
 	assert.NotContains(t, err.Error(), "secret-key")
 }
 
-func TestLimitStopsReadWithoutHanging(t *testing.T) {
+func TestLimitThatTruncatesFailsWithoutHanging(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rows := make([]map[string]interface{}, 10)
 		for i := range rows {
@@ -369,21 +370,55 @@ func TestLimitStopsReadWithoutHanging(t *testing.T) {
 	defer srv.Close()
 
 	s := &AppLovinSource{apiKey: "dummy", client: httpclient.New(httpclient.WithBaseURL(srv.URL))}
-	done := make(chan struct{})
-	var rows int64
-	var err error
-	go func() {
-		defer close(done)
-		rows, err = readAll(t, s, "advertiser-report",
-			time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 1, 31, 0, 0, 0, 0, time.UTC), 15)
-	}()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("read did not finish after reaching the limit")
+	read := func(limit int) (int64, error) {
+		done := make(chan struct{})
+		var rows int64
+		var err error
+		go func() {
+			defer close(done)
+			rows, err = readAll(t, s, "advertiser-report",
+				time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 1, 31, 0, 0, 0, 0, time.UTC), limit)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("read did not finish after reaching the limit")
+		}
+		return rows, err
 	}
+
+	_, err := read(15)
+	require.Error(t, err, "a truncating limit must fail; delete+insert would otherwise drop the rest of the day")
+
+	rows, err := read(310)
 	require.NoError(t, err)
-	assert.Equal(t, int64(15), rows)
+	assert.Equal(t, int64(310), rows)
+}
+
+func TestNonMidnightBoundsFetchWholeDays(t *testing.T) {
+	var mu sync.Mutex
+	var days []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		days = append(days, r.URL.Query().Get("start")+".."+r.URL.Query().Get("end"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"results": []map[string]interface{}{}})
+	}))
+	defer srv.Close()
+
+	s := &AppLovinSource{apiKey: "dummy", client: httpclient.New(httpclient.WithBaseURL(srv.URL))}
+	_, err := readAll(t, s, "advertiser-report",
+		time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC), time.Date(2024, 1, 10, 0, 0, 0, 0, time.UTC), 0)
+	require.NoError(t, err)
+	assert.Len(t, days, 10)
+	assert.Contains(t, days, "2024-01-10..2024-01-10")
+
+	days = nil
+	_, err = readAll(t, s, "advertiser-report",
+		time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC), time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC), 0)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"2024-01-01..2024-01-02"}, days)
 }
 
 func TestParseTableFilters(t *testing.T) {
