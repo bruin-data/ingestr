@@ -375,6 +375,7 @@ func GetConnectors() []ConnectorType {
 		genericURIConnector("jira", "Jira", []string{"jira"}, true, false),
 		genericURIConnector("jobtread", "JobTread", []string{"jobtread"}, true, false),
 		genericURIConnector("json", "JSON File", []string{"json"}, true, false),
+		genericURIConnector("iggy", "Apache Iggy", []string{"iggy"}, true, false),
 		genericURIConnector("kafka", "Kafka", []string{"kafka"}, true, false),
 		genericURIConnector("kalshi", "Kalshi", []string{"kalshi"}, true, false),
 		genericURIConnector("kinesis", "Kinesis", []string{"kinesis"}, true, false),
