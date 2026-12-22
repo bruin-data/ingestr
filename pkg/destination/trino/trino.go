@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1310,15 +1311,21 @@ func (d *TrinoDestination) mergeTableLocked(
 	for i, pk := range opts.PrimaryKeys {
 		quotedPKsForPartition[i] = quoteIdentifier(pk)
 	}
+	dedupOrderBy := ""
+	// Replace passes the configured key as is, so it may not be a staged column.
+	if slices.ContainsFunc(opts.Columns, func(col string) bool { return strings.EqualFold(col, opts.IncrementalKey) }) {
+		dedupOrderBy = fmt.Sprintf(" ORDER BY %s DESC NULLS LAST", quoteIdentifier(opts.IncrementalKey))
+	}
 	dedupWhere := "__bruin_dedup_rn = 1"
 	if incarnationPred != "" {
 		dedupWhere += " AND " + incarnationPred
 	}
 	dedupSource := fmt.Sprintf(
-		`(SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s) AS __bruin_dedup_rn FROM %s) AS _numbered WHERE %s)`,
+		`(SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s%s) AS __bruin_dedup_rn FROM %s) AS _numbered WHERE %s)`,
 		strings.Join(insertCols, ", "),
 		strings.Join(insertCols, ", "),
 		strings.Join(quotedPKsForPartition, ", "),
+		dedupOrderBy,
 		stagingFQN,
 		dedupWhere,
 	)
