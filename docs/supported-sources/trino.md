@@ -117,6 +117,21 @@ The Hive connector supports multi-statement writes by default when `hive.single-
 
 The Iceberg connector does **not** support multi-statement writes in current Trino versions. Iceberg snapshot atomicity applies to each individual statement, not to a `DELETE` and `INSERT` spanning one Trino transaction. Iceberg and other unsupported connectors reject the operation with an error such as `Catalog only supports writes using autocommit`.
 
+`replace` uses `CREATE OR REPLACE TABLE`. On catalogs that don't support it, ingestr first tries a `DELETE` and `INSERT` in one transaction, which keeps the existing table and its schema. If the existing table's columns or types differ from the replacement, or the catalog doesn't support transactions or `DELETE`, ingestr instead drops the existing table and renames the staging table into place. That fallback is not atomic: readers can briefly see no table. If the rename fails, the target stays missing and ingestr drops the staging table, so rerun the load from the source.
+
+## CDC destination notes
+
+Managed CDC is built for the Iceberg connector. Other connectors that support `MERGE` also work, with the weaker guarantees noted below.
+
+- **Don't edit ingestr's table comments.** Each managed CDC target has a `__ingestr_cdc_incarnation=<marker>` comment on the table and on its `_cdc_lsn` column. ingestr treats a changed table comment as a replaced table and fails with `physical incarnation changed`. Don't overwrite or remove these comments.
+- **Use one Trino identity per connector.** To recover an interrupted multi-table batch, ingestr waits until that batch's in-flight statements have left `system.runtime.queries`. Trino only shows a user the queries it is allowed to view. Run every ingestr writer for the same CDC targets as the same Trino user, or let those users view each other's queries.
+- **No outside writers.** Concurrent writes from other tools into a managed CDC target are not supported. On Iceberg, ingestr checks the table's snapshot refs (`$refs`) and aborts its own write if someone else committed in between. Catalogs without snapshot refs have no such check, so an outside write that lands during a batch or its recovery can be lost.
+- **When recovery refuses to roll back.** After an interrupted batch, the next run restores the batch's targets from their backups. It only does this when it can prove the current table is the batch's own publish. Otherwise it fails with `refusing to roll back Trino CDC target ...`, naming the target, the batch, the backup table and the journal table. To resolve it:
+  1. List every target in the batch, not just the one named in the error. A multi-table batch stops at the first target it can't restore: `SELECT target_table, backup_name FROM <catalog>._bruin_staging.__ingestr_cdc_batch_journal WHERE batch_id = '<batch id>'`.
+  2. For each target, compare it with its backup (`_bruin_staging.<backup_name>`). Decide which rows are correct, and restore from the backup wherever the target should go back to its pre-batch state.
+  3. Only after every target is reconciled, delete the batch's journal rows: `DELETE FROM <catalog>._bruin_staging.__ingestr_cdc_batch_journal WHERE batch_id = '<batch id>'`. The backups are kept until you do this. Afterwards a later run drops them.
+  4. Rerun. Changes that were not committed are applied again.
+
 ## Data type handling
 Trino automatically handles most SQL data type conversions. When used as a destination:
 - JSON types are converted to `VARCHAR` by default, or to Iceberg v3 `VARIANT` with `json_type=variant`

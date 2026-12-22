@@ -19,3 +19,10 @@ URI parameters:
 - `sslmode`: optional, the SSL mode to use when connecting to the database
 
 The same URI structure can be used both for sources and destinations. You can read more about SQLAlchemy's Redshift dialect [here](https://aws.amazon.com/blogs/big-data/use-the-amazon-redshift-sqlalchemy-dialect-to-interact-with-amazon-redshift/).
+
+## Destination notes
+
+- **Sessions run in UTC.** ingestr sets `timezone` to `UTC` on every destination session, so `CURRENT_DATE` and `GETDATE()` in an `--incremental-predicate` are evaluated in UTC.
+- **Identifier length.** Schema and table names longer than 127 bytes are rejected, because Redshift would otherwise truncate them silently.
+- **Case of table names.** Table and schema names follow `enable_case_sensitive_identifier`. With the default (`off`), names are folded to lower case as Redshift does, so `Sales.Orders` resolves to `sales.orders`. With it `on`, names are matched exactly.
+- **Nested values.** JSON and array columns are created as `SUPER`. JSON, array and struct values written to `SUPER` columns are loaded with `JSON_PARSE`, so they are stored as SUPER objects and arrays, not as strings.
