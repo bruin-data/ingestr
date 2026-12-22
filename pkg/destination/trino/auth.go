@@ -17,6 +17,8 @@ import (
 	"github.com/trinodb/trino-go-client/trino"
 )
 
+const timeZoneHeader = "X-Trino-Time-Zone"
+
 // translateAliases rewrites v0 (Python/SQLAlchemy) parameter names to the
 // names trino-go-client understands. Existing canonical keys win on conflict.
 // The `verify` parameter is left in place when its value is a bool — that form
@@ -157,7 +159,9 @@ func buildAndRegisterCustomClient(q url.Values) (string, *transactionRegistry, e
 	if tlsCfg != nil {
 		transport.TLSClientConfig = tlsCfg
 	}
-	var rt http.RoundTripper = transport
+	// Without a session zone Trino uses the server's, which shifts timestamps that have
+	// no zone when they meet ones that do. ingestr treats those as UTC.
+	var rt http.RoundTripper = &headerRoundTripper{base: transport, headers: http.Header{timeZoneHeader: {"UTC"}}}
 	transactions := newTransactionRegistry()
 	rt = &transactionRoundTripper{base: rt, registry: transactions}
 	if headers != nil {

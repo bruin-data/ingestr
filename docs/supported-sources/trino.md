@@ -139,6 +139,7 @@ Trino automatically handles most SQL data type conversions. When used as a desti
 - JSON types are converted to `VARCHAR` by default, or to Iceberg v3 `VARIANT` with `json_type=variant`
 - Binary types are converted to TEXT/VARCHAR
 - All integer types are mapped to BIGINT for compatibility
+- Timestamps without a time zone are treated as UTC, whatever the Trino server's own time zone. ingestr sets its session time zone to UTC. If the server overrides this with `sql.forced-session-time-zone`, `delete+insert` on a timestamp key without a time zone uses that zone for the interval bounds
 
 ## Limitations
 
