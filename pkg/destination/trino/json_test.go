@@ -53,10 +53,10 @@ func TestFormatJSONValueForSQL(t *testing.T) {
 	builder.Release()
 	defer values.Release()
 
-	require.Equal(t, `'{"owner":"O''Reilly"}'`, formatValueForSQL(values, 0, jsonTypeVarchar))
-	require.Equal(t, `CAST(JSON '{"owner":"O''Reilly"}' AS VARIANT)`, formatValueForSQL(values, 0, jsonTypeVariant))
-	require.Equal(t, "CAST(NULL AS VARCHAR)", formatValueForSQL(values, 1, jsonTypeVarchar))
-	require.Equal(t, "CAST(NULL AS VARIANT)", formatValueForSQL(values, 1, jsonTypeVariant))
+	require.Equal(t, `'{"owner":"O''Reilly"}'`, formatValueForSQL(values, 0, jsonTypeVarchar, false))
+	require.Equal(t, `CAST(JSON '{"owner":"O''Reilly"}' AS VARIANT)`, formatValueForSQL(values, 0, jsonTypeVariant, false))
+	require.Equal(t, "CAST(NULL AS VARCHAR)", formatValueForSQL(values, 1, jsonTypeVarchar, false))
+	require.Equal(t, "CAST(NULL AS VARIANT)", formatValueForSQL(values, 1, jsonTypeVariant, false))
 }
 
 func TestFormatJSONArrayForVariant(t *testing.T) {
@@ -72,7 +72,7 @@ func TestFormatJSONArrayForVariant(t *testing.T) {
 	builder.Release()
 	defer values.Release()
 
-	require.Equal(t, `ARRAY[CAST(JSON '{"id":1}' AS VARIANT)]`, formatValueForSQL(values, 0, jsonTypeVariant))
+	require.Equal(t, `ARRAY[CAST(JSON '{"id":1}' AS VARIANT)]`, formatValueForSQL(values, 0, jsonTypeVariant, false))
 }
 
 func TestValidateExistingVariantTable(t *testing.T) {
