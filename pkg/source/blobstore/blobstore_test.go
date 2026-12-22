@@ -32,6 +32,7 @@ import (
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/internal/output"
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
+	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/pkg/sftp"
 	"github.com/stretchr/testify/assert"
@@ -834,6 +835,34 @@ func TestReadJSONLFileLimitWithByteFlush(t *testing.T) {
 	require.Equal(t, int64(3), emittedRows)
 	require.Equal(t, int64(3), totalRows)
 	require.Equal(t, []int64{1, 1, 1}, batchRows)
+}
+
+func TestReadJSONLFilePreservesLargeIntegers(t *testing.T) {
+	s := NewBlobstoreSource()
+	input := strings.NewReader("{\"id\":1234567890123456789}\n{\"id\":9007199254740993}\n")
+	results := make(chan source.RecordBatchResult, 5)
+	var totalRows int64
+	var batchNum int
+
+	err := s.readJSONLFile(context.Background(), input, results, &totalRows, &batchNum, 10, source.ReadOptions{}, blobstoreFileMetadata{})
+	require.NoError(t, err)
+	close(results)
+
+	var values []string
+	for result := range results {
+		require.NoError(t, result.Err)
+		require.NotNil(t, result.Batch)
+		column := result.Batch.Column(0)
+		unknown, ok := column.(*schema.UnknownArray)
+		require.True(t, ok, "expected unknown column, got %T (%s)", column, column.DataType())
+		storage, ok := unknown.Storage().(*array.String)
+		require.True(t, ok)
+		for i := 0; i < storage.Len(); i++ {
+			values = append(values, storage.Value(i))
+		}
+		result.Batch.Release()
+	}
+	require.Equal(t, []string{"1234567890123456789", "9007199254740993"}, values)
 }
 
 func TestReadCSVFileLimitWithByteFlush(t *testing.T) {

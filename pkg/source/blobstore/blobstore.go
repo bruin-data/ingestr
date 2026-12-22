@@ -1492,7 +1492,15 @@ func (s *BlobstoreSource) readJSONLFile(ctx context.Context, reader io.Reader, r
 		}
 
 		var item map[string]interface{}
-		if err := json.Unmarshal([]byte(line), &item); err != nil {
+		decoder := json.NewDecoder(strings.NewReader(line))
+		decoder.UseNumber()
+		if err := decoder.Decode(&item); err != nil {
+			return fmt.Errorf("failed to parse JSON at line %d: %w", lineNum, err)
+		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			if err == nil {
+				err = fmt.Errorf("multiple JSON values")
+			}
 			return fmt.Errorf("failed to parse JSON at line %d: %w", lineNum, err)
 		}
 
