@@ -10,22 +10,40 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func expectStagedNullKeyCheck(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(`SELECT count_if\(.* IS NULL\) > 0 FROM`).WillReturnRows(sqlmock.NewRows([]string{"has_null"}).AddRow(false))
+}
+
 func TestMergeExpectedSQL(t *testing.T) {
-	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
-	require.NoError(t, err)
-	defer func() { _ = db.Close() }()
-	d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
-	mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."order" AS t
+	const nullSafeID = `IF(t."key""id" IS NULL, ARRAY[], ARRAY[t."key""id"]) = IF(s."key""id" IS NULL, ARRAY[], ARRAY[s."key""id"]) AND t."key""id" IS NOT DISTINCT FROM s."key""id"`
+	for _, tt := range []struct {
+		name   string
+		idNull bool
+		wantID string
+	}{
+		{"no staged NULL keys", false, `t."key""id" = s."key""id"`},
+		{"staged NULL in one key", true, nullSafeID},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+			mock.ExpectQuery(`SELECT count_if("tenant" IS NULL) > 0, count_if("key""id" IS NULL) > 0 FROM "landing"."raw"."stage"`).
+				WillReturnRows(sqlmock.NewRows([]string{"tenant", "id"}).AddRow(false, tt.idNull))
+			mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."order" AS t
 USING (SELECT "tenant", "key""id", "value" FROM (SELECT "tenant", "key""id", "value", ROW_NUMBER() OVER (PARTITION BY "tenant", "key""id") AS __bruin_dedup_rn FROM "landing"."raw"."stage") AS _numbered WHERE __bruin_dedup_rn = 1) AS s
-ON t."tenant" = s."tenant" AND t."key""id" = s."key""id" AND (t."value" > 10 OR t."value" IS NULL)
+ON t."tenant" = s."tenant" AND ` + tt.wantID + ` AND (t."value" > 10 OR t."value" IS NULL)
 WHEN MATCHED THEN UPDATE SET "tenant" = s."tenant", "key""id" = s."key""id", "value" = s."value"
 WHEN NOT MATCHED THEN INSERT ("tenant", "key""id", "value") VALUES (s."tenant", s."key""id", s."value")`).WillReturnResult(sqlmock.NewResult(0, 2))
-	require.NoError(t, d.MergeTable(t.Context(), destination.MergeOptions{
-		TargetTable: "order", StagingTable: "landing.raw.stage",
-		Columns: []string{"tenant", `key"id`, "value"}, PrimaryKeys: []string{"tenant", `key"id`},
-		IncrementalPredicate: `t."value" > 10 OR t."value" IS NULL`,
-	}))
-	require.NoError(t, mock.ExpectationsWereMet())
+			require.NoError(t, d.MergeTable(t.Context(), destination.MergeOptions{
+				TargetTable: "order", StagingTable: "landing.raw.stage",
+				Columns: []string{"tenant", `key"id`, "value"}, PrimaryKeys: []string{"tenant", `key"id`},
+				IncrementalPredicate: `t."value" > 10 OR t."value" IS NULL`,
+			}))
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }
 
 func TestMergeDedupOrder(t *testing.T) {
@@ -47,6 +65,8 @@ func TestMergeDedupOrder(t *testing.T) {
 			require.NoError(t, err)
 			defer func() { _ = db.Close() }()
 			d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics", jsonType: tt.jsonType}
+			mock.ExpectQuery(`SELECT count_if("id" IS NULL) > 0 FROM "iceberg"."analytics"."stage"`).
+				WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(false))
 			mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."orders" AS t
 USING (SELECT "id", "updated""at" FROM (SELECT "id", "updated""at", ROW_NUMBER() OVER (PARTITION BY "id"` + tt.wantOrder + `) AS __bruin_dedup_rn FROM "iceberg"."analytics"."stage") AS _numbered WHERE __bruin_dedup_rn = 1) AS s
 ON t."id" = s."id"

@@ -192,7 +192,7 @@ func TestTrinoMergeVariantIncrementalKey(t *testing.T) {
 	}
 }
 
-func writeDedupJSONL(t *testing.T, rows []dedupRow) string {
+func writeDedupJSONL[T any](t *testing.T, rows []T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "rows.jsonl")
 	file, err := os.Create(path)

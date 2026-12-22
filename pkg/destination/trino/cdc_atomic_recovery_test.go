@@ -231,7 +231,9 @@ func TestMergeCDCTablesAtomically_CommitPointAmbiguity(t *testing.T) {
 			mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."` + tbl.name + `\$refs"`).
 				WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(tbl.snapID))
 		}
+		expectStagedNullKeyCheck(mock)
 		mock.ExpectExec(`MERGE INTO "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 1))
+		expectStagedNullKeyCheck(mock)
 		mock.ExpectExec(`MERGE INTO "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 1))
 		for _, tbl := range []struct {
 			name, marker string
