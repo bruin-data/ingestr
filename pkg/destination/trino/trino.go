@@ -1311,11 +1311,6 @@ func (d *TrinoDestination) mergeTableLocked(
 	for i, pk := range opts.PrimaryKeys {
 		quotedPKsForPartition[i] = quoteIdentifier(pk)
 	}
-	dedupOrderBy := ""
-	// Replace passes the configured key as is, so it may not be a staged column.
-	if slices.ContainsFunc(opts.Columns, func(col string) bool { return strings.EqualFold(col, opts.IncrementalKey) }) {
-		dedupOrderBy = fmt.Sprintf(" ORDER BY %s DESC NULLS LAST", quoteIdentifier(opts.IncrementalKey))
-	}
 	dedupWhere := "__bruin_dedup_rn = 1"
 	if incarnationPred != "" {
 		dedupWhere += " AND " + incarnationPred
@@ -1325,7 +1320,7 @@ func (d *TrinoDestination) mergeTableLocked(
 		strings.Join(insertCols, ", "),
 		strings.Join(insertCols, ", "),
 		strings.Join(quotedPKsForPartition, ", "),
-		dedupOrderBy,
+		mergeDedupOrderBy(opts, d.jsonType),
 		stagingFQN,
 		dedupWhere,
 	)
@@ -1363,6 +1358,25 @@ WHEN NOT MATCHED THEN INSERT (%s) VALUES (%s)`,
 
 	config.Debug("[TRINO MERGE] Merge completed in %v", time.Since(startMerge))
 	return nil
+}
+
+// mergeDedupOrderBy makes the greatest incremental key win among duplicates. It
+// returns "" when the key is not staged: replace passes the configured key as is.
+func mergeDedupOrderBy(opts destination.MergeOptions, jsonType jsonTypeMode) string {
+	if !slices.ContainsFunc(opts.Columns, func(col string) bool { return strings.EqualFold(col, opts.IncrementalKey) }) {
+		return ""
+	}
+	key := quoteIdentifier(opts.IncrementalKey)
+	if opts.Schema != nil {
+		for _, col := range opts.Schema.Columns {
+			// VARIANT is not orderable; compare its text, as json_type=varchar does.
+			if strings.EqualFold(col.Name, opts.IncrementalKey) && strings.Contains(mapDataTypeToTrino(col, jsonType), "VARIANT") {
+				key = fmt.Sprintf("json_format(CAST(%s AS JSON))", key)
+				break
+			}
+		}
+	}
+	return fmt.Sprintf(" ORDER BY %s DESC NULLS LAST", key)
 }
 
 func (d *TrinoDestination) DeleteInsertTable(ctx context.Context, opts destination.DeleteInsertOptions) error {
