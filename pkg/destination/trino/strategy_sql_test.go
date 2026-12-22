@@ -114,7 +114,7 @@ WHERE source."tenant" = "iceberg"."analytics"."order"."tenant" AND source."key""
 AND ("iceberg"."analytics"."order"."value" IS DISTINCT FROM source."value") ))`).WillReturnResult(sqlmock.NewResult(0, 1))
 			if !incremental {
 				mock.ExpectExec(`UPDATE "iceberg"."analytics"."order" SET
-"_scd_valid_to" = TIMESTAMP '2026-02-03 04:05:06.123456', "_scd_is_current" = false
+"_scd_valid_to" = TIMESTAMP '2026-02-03 04:05:06.123456 UTC', "_scd_is_current" = false
 WHERE "_scd_is_current" = true AND NOT EXISTS (
 SELECT 1 FROM "landing"."raw"."stage" AS source
 WHERE source."tenant" = "iceberg"."analytics"."order"."tenant" AND source."key""id" = "iceberg"."analytics"."order"."key""id" )`).WillReturnResult(sqlmock.NewResult(0, 1))
@@ -126,7 +126,7 @@ WHERE target."tenant" = __ingestr_source."tenant" AND target."key""id" = __inges
 			opts := destination.SCD2Options{
 				TargetTable: "order", StagingTable: "landing.raw.stage",
 				Columns:     []string{"tenant", `key"id`, "value", "_scd_valid_from", "_scd_valid_to", "_scd_is_current"},
-				PrimaryKeys: []string{"tenant", `key"id`}, Timestamp: time.Date(2026, 2, 3, 4, 5, 6, 123456000, time.UTC),
+				PrimaryKeys: []string{"tenant", `key"id`}, Timestamp: time.Date(2026, 2, 3, 9, 35, 6, 123456000, time.FixedZone("", 19800)),
 			}
 			if incremental {
 				opts.IncrementalKey = "value"

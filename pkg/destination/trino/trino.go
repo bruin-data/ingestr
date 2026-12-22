@@ -1508,7 +1508,7 @@ func (d *TrinoDestination) SCD2Table(ctx context.Context, opts destination.SCD2O
 
 	// Step 2: Soft-delete missing records (only if no incremental_key)
 	if opts.IncrementalKey == "" {
-		timestamp := opts.Timestamp.Format("2006-01-02 15:04:05.000000")
+		timestamp := opts.Timestamp.UTC().Format("2006-01-02 15:04:05.000000 UTC")
 		notExistsCondition := buildSCD2NotExistsCondition(targetFQN, stagingFQN, opts.PrimaryKeys)
 
 		softDeleteSQL := fmt.Sprintf(
