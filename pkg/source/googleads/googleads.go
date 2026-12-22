@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/auth/oauth2adapt"
 	"github.com/bruin-data/ingestr/internal/config"
@@ -59,10 +60,7 @@ func (s *GoogleAdsSource) Connect(ctx context.Context, uri string) error {
 	s.loginCustomerID = loginCustomerID
 	s.credentialsJSON = credentialsJSON
 
-	creds, err := credentials.DetectDefault(&credentials.DetectOptions{
-		CredentialsJSON: s.credentialsJSON,
-		Scopes:          []string{adsScope},
-	})
+	creds, err := newCredentials(s.credentialsJSON)
 	if err != nil {
 		return fmt.Errorf("failed to create credentials: %w", err)
 	}
@@ -80,6 +78,36 @@ func (s *GoogleAdsSource) Connect(ctx context.Context, uri string) error {
 
 	config.Debug("[GOOGLE_ADS] Connected successfully")
 	return nil
+}
+
+// newCredentials loads the given key, or Application Default Credentials when there is none.
+func newCredentials(credentialsJSON []byte) (*auth.Credentials, error) {
+	opts := &credentials.DetectOptions{Scopes: []string{adsScope}}
+	if len(credentialsJSON) == 0 {
+		return credentials.DetectDefault(opts)
+	}
+
+	credType, err := credentialType(credentialsJSON)
+	if err != nil {
+		return nil, err
+	}
+	return credentials.NewCredentialsFromJSON(credType, credentialsJSON, opts)
+}
+
+func credentialType(credentialsJSON []byte) (credentials.CredType, error) {
+	var raw struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(credentialsJSON, &raw); err != nil {
+		return "", fmt.Errorf("invalid credentials JSON: %w", err)
+	}
+
+	switch credentials.CredType(raw.Type) {
+	case credentials.ServiceAccount, credentials.AuthorizedUser:
+		return credentials.CredType(raw.Type), nil
+	default:
+		return "", fmt.Errorf("unsupported credential type %q: expected service_account or authorized_user", raw.Type)
+	}
 }
 
 func (s *GoogleAdsSource) grpcContext(ctx context.Context) (context.Context, error) {

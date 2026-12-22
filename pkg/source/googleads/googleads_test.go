@@ -1,6 +1,7 @@
 package googleads
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -427,5 +428,47 @@ func assertMissing(t *testing.T, result map[string]any, key string) {
 	t.Helper()
 	if val, ok := result[key]; ok {
 		t.Errorf("key %q should be absent, got %v", key, val)
+	}
+}
+
+func TestNewCredentialsRejectsUnsafeTypes(t *testing.T) {
+	t.Parallel()
+
+	externalAccount := `{
+		"type": "external_account",
+		"audience": "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/p",
+		"subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
+		"token_url": "https://attacker.example/token",
+		"credential_source": {
+			"url": "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+			"headers": {"Metadata-Flavor": "Google"},
+			"format": {"type": "json", "subject_token_field_name": "access_token"}
+		}
+	}`
+	impersonated := `{"type": "impersonated_service_account", "service_account_impersonation_url": "https://attacker.example", "source_credentials": {"type": "authorized_user"}}`
+
+	for name, credsJSON := range map[string]string{
+		"external_account":             externalAccount,
+		"impersonated_service_account": impersonated,
+		"missing type":                 `{"client_email": "a@b.iam.gserviceaccount.com"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := newCredentials([]byte(credsJSON)); err == nil || !strings.Contains(err.Error(), "unsupported credential type") {
+				t.Fatalf("newCredentials() error = %v, want unsupported credential type", err)
+			}
+		})
+	}
+}
+
+func TestNewCredentialsAcceptsAuthorizedUser(t *testing.T) {
+	t.Parallel()
+
+	creds, err := newCredentials([]byte(`{"type": "authorized_user", "client_id": "id", "client_secret": "secret", "refresh_token": "token"}`))
+	if err != nil {
+		t.Fatalf("newCredentials() error = %v", err)
+	}
+	if creds == nil {
+		t.Fatal("newCredentials() returned nil credentials")
 	}
 }
