@@ -40,6 +40,8 @@ Chargebee source allows ingesting the following resources:
 | `orders` | id | updated_at | merge | Orders generated for invoices, including fulfillment status and shipping details. |
 | `events` | id | occurred_at | merge | Activity events such as subscription and customer changes, useful for change-style ingestion. |
 
+Every table except `events` also includes records deleted in Chargebee, marked with `deleted = true`. Filter on `deleted` to count live records only.
+
 Use these exact names as the `--source-table` parameter in the `ingestr ingest` command.
 
 ```sh
