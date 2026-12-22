@@ -642,6 +642,12 @@ func (d *FabricDestination) MergeTable(ctx context.Context, opts destination.Mer
 }
 
 func buildMergeSQLWithPredicate(targetTable, stagingTable string, primaryKeys, quotedColumns, nonPKColumns []string, incrementalPredicate string) string {
+	return buildMergeSQLWithDedupKey(targetTable, stagingTable, primaryKeys, quotedColumns, nonPKColumns, incrementalPredicate, "")
+}
+
+// buildMergeSQLWithDedupKey keeps, per primary key, the staging row with the
+// greatest incrementalKey; with no key the surviving duplicate is arbitrary.
+func buildMergeSQLWithDedupKey(targetTable, stagingTable string, primaryKeys, quotedColumns, nonPKColumns []string, incrementalPredicate, incrementalKey string) string {
 	onConditions := make([]string, len(primaryKeys))
 	for i, pk := range primaryKeys {
 		onConditions[i] = fmt.Sprintf("target.%s = source.%s", quoteColumn(pk), quoteColumn(pk))
@@ -664,13 +670,11 @@ func buildMergeSQLWithPredicate(targetTable, stagingTable string, primaryKeys, q
 
 	// Deduplicate the staging side so duplicate PKs don't break MERGE.
 	quotedPKs := quoteColumns(primaryKeys)
-	dedupSource := fmt.Sprintf(
-		`(SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY (SELECT NULL)) AS __bruin_dedup_rn FROM %s) AS _numbered WHERE __bruin_dedup_rn = 1)`,
-		insertCols,
-		insertCols,
-		strings.Join(quotedPKs, ", "),
-		quoteTable(stagingTable),
-	)
+	orderByCol := ""
+	if strings.TrimSpace(incrementalKey) != "" {
+		orderByCol = quoteColumn(incrementalKey)
+	}
+	dedupSource := "(" + destination.DedupStagingSelect(insertCols, strings.Join(quotedPKs, ", "), quoteTable(stagingTable), orderByCol) + ")"
 
 	return fmt.Sprintf(
 		`MERGE %s AS target

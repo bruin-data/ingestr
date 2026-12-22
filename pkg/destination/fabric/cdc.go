@@ -224,7 +224,7 @@ func buildFabricMergeSQL(opts destination.MergeOptions) string {
 	columns := destination.DestinationColumns(opts.Columns)
 	quotedColumns := quoteColumns(columns)
 	nonPKColumns := filterColumns(columns, opts.PrimaryKeys)
-	return buildMergeSQLWithPredicate(opts.TargetTable, opts.StagingTable, opts.PrimaryKeys, quotedColumns, nonPKColumns, opts.IncrementalPredicate)
+	return buildMergeSQLWithDedupKey(opts.TargetTable, opts.StagingTable, opts.PrimaryKeys, quotedColumns, nonPKColumns, opts.IncrementalPredicate, opts.IncrementalKey)
 }
 
 func isFabricCDCMergeColumns(columns []string) bool {

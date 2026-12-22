@@ -1864,3 +1864,22 @@ func TestWriteWithTruncateBoundariesFencesFabricAppend(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
+
+func TestBuildFabricMergeSQLDedupKeepsGreatestIncrementalKey(t *testing.T) {
+	sql := buildFabricMergeSQL(destination.MergeOptions{
+		TargetTable:    "dbo.items",
+		StagingTable:   "_bruin_staging.items_raw",
+		PrimaryKeys:    []string{"id"},
+		Columns:        []string{"id", "value", "updated_at"},
+		IncrementalKey: "updated_at",
+	})
+	require.Contains(t, sql, "ROW_NUMBER() OVER (PARTITION BY [id] ORDER BY [updated_at] DESC)")
+
+	unordered := buildFabricMergeSQL(destination.MergeOptions{
+		TargetTable:  "dbo.items",
+		StagingTable: "_bruin_staging.items_raw",
+		PrimaryKeys:  []string{"id"},
+		Columns:      []string{"id", "value"},
+	})
+	require.Contains(t, unordered, "ORDER BY (SELECT NULL)")
+}
