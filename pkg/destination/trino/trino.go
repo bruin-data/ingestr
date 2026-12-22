@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -221,7 +222,10 @@ func (d *TrinoDestination) WriteParallel(ctx context.Context, records <-chan sou
 	return d.writeBatch(ctx, records, opts)
 }
 
-const maxRowsPerInsert = 100
+const (
+	maxRowsPerInsert         = 100
+	trinoMaxDecimalPrecision = 38
+)
 
 func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source.RecordBatchResult, opts destination.WriteOptions) error {
 	config.Debug("[TRINO] Starting write to %s", opts.Table)
@@ -251,6 +255,11 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 		guardPred = trinoIncarnationExistsPredicate(meta.catalog, meta.schemaName, meta.tableName, marker)
 		guardMarker = marker
 		guardMeta = meta
+	}
+
+	uuidColumns, err := d.uuidTargetColumns(ctx, catalog, schemaName, tableName, opts.Schema)
+	if err != nil {
+		return err
 	}
 
 	var totalRows int64
@@ -290,7 +299,7 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 				chunkEnd = numRows
 			}
 
-			insertSQL := buildInsertSQLWithValues(catalog, schemaName, tableName, columns, record, int(chunkStart), int(chunkEnd), d.jsonType)
+			insertSQL := buildInsertSQLWithValues(catalog, schemaName, tableName, columns, uuidColumns, record, int(chunkStart), int(chunkEnd), d.jsonType)
 			if guardPred != "" {
 				// The snapshot is read before the lease check so a successor that commits after this
 				// writer's last check aborts the insert instead of having stale rows appended to it.
@@ -311,7 +320,7 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 					record.Release()
 					return err
 				}
-				insertSQL = buildGuardedInsertSQLWithValues(catalog, schemaName, tableName, columns, record, int(chunkStart), int(chunkEnd), d.jsonType, chunkPred)
+				insertSQL = buildGuardedInsertSQLWithValues(catalog, schemaName, tableName, columns, uuidColumns, record, int(chunkStart), int(chunkEnd), d.jsonType, chunkPred)
 				if d.beforeGuardedAppend != nil {
 					d.beforeGuardedAppend()
 				}
@@ -1773,7 +1782,7 @@ func buildCreateTableSQLWithOptions(catalog, schemaName, table string, columns [
 	return sqlStr
 }
 
-func buildInsertSQLWithValues(catalog, schemaName, table string, columns []string, record arrow.RecordBatch, startRow, endRow int, jsonType jsonTypeMode) string {
+func buildInsertSQLWithValues(catalog, schemaName, table string, columns []string, uuidColumns map[string]bool, record arrow.RecordBatch, startRow, endRow int, jsonType jsonTypeMode) string {
 	quotedCols := make([]string, len(columns))
 	for i, col := range columns {
 		quotedCols[i] = quoteIdentifier(col)
@@ -1783,7 +1792,7 @@ func buildInsertSQLWithValues(catalog, schemaName, table string, columns []strin
 	for rowIdx := startRow; rowIdx < endRow; rowIdx++ {
 		var values []string
 		for colIdx := 0; colIdx < len(columns); colIdx++ {
-			values = append(values, formatValueForSQL(record.Column(colIdx), rowIdx, jsonType))
+			values = append(values, formatValueForSQL(record.Column(colIdx), rowIdx, jsonType, uuidColumns[strings.ToLower(columns[colIdx])]))
 		}
 		rows = append(rows, "("+strings.Join(values, ", ")+")")
 	}
@@ -1796,13 +1805,13 @@ func buildInsertSQLWithValues(catalog, schemaName, table string, columns []strin
 
 // buildGuardedInsertSQLWithValues appends rows only while guardPred holds; otherwise the statement
 // aborts with the incarnation guard sentinel instead of writing into a replaced table.
-func buildGuardedInsertSQLWithValues(catalog, schemaName, table string, columns []string, record arrow.RecordBatch, startRow, endRow int, jsonType jsonTypeMode, guardPred string) string {
+func buildGuardedInsertSQLWithValues(catalog, schemaName, table string, columns []string, uuidColumns map[string]bool, record arrow.RecordBatch, startRow, endRow int, jsonType jsonTypeMode, guardPred string) string {
 	quotedCols := quoteColumns(columns)
 	rows := make([]string, 0, endRow-startRow)
 	for rowIdx := startRow; rowIdx < endRow; rowIdx++ {
 		values := make([]string, len(columns))
 		for colIdx := range columns {
-			values[colIdx] = formatValueForSQL(record.Column(colIdx), rowIdx, jsonType)
+			values[colIdx] = formatValueForSQL(record.Column(colIdx), rowIdx, jsonType, uuidColumns[strings.ToLower(columns[colIdx])])
 		}
 		rows = append(rows, "("+strings.Join(values, ", ")+")")
 	}
@@ -1819,9 +1828,42 @@ func buildGuardedInsertSQLWithValues(catalog, schemaName, table string, columns 
 	)
 }
 
-func formatValueForSQL(arr arrow.Array, idx int, jsonType jsonTypeMode) string {
+// uuidTargetColumns returns the lowercased names of the UUID source columns whose target column is
+// UUID or ARRAY(UUID). UUIDs travel as Arrow strings, so the type has to come from the schemas; the
+// target is checked because an existing table may store them as VARCHAR.
+func (d *TrinoDestination) uuidTargetColumns(ctx context.Context, catalog, schemaName, tableName string, tableSchema *schema.TableSchema) (map[string]bool, error) {
+	if tableSchema == nil {
+		return nil, nil
+	}
+	uuidColumns := make(map[string]bool)
+	for _, col := range tableSchema.Columns {
+		if isUUIDColumn(col) {
+			uuidColumns[strings.ToLower(col.Name)] = true
+		}
+	}
+	if len(uuidColumns) == 0 {
+		return nil, nil
+	}
+
+	specs, err := d.readTrinoSwapColumnSpecs(ctx, catalog, schemaName, tableName)
+	if err != nil {
+		return nil, err
+	}
+	for _, spec := range specs {
+		if !isUUIDColumn(mapTrinoTypeToColumn(spec.dataType)) {
+			delete(uuidColumns, strings.ToLower(spec.name))
+		}
+	}
+	return uuidColumns, nil
+}
+
+func isUUIDColumn(col schema.Column) bool {
+	return col.DataType == schema.TypeUUID || (col.DataType == schema.TypeArray && col.ArrayType == schema.TypeUUID)
+}
+
+func formatValueForSQL(arr arrow.Array, idx int, jsonType jsonTypeMode, isUUID bool) string {
 	if arr.IsNull(idx) {
-		return castNull(arr.DataType(), jsonType)
+		return castNull(arr.DataType(), jsonType, isUUID)
 	}
 
 	switch a := arr.(type) {
@@ -1847,13 +1889,13 @@ func formatValueForSQL(arr arrow.Array, idx int, jsonType jsonTypeMode) string {
 	case *array.Uint64:
 		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
 	case *array.Float32:
-		return fmt.Sprintf("%g", a.Value(idx))
+		return formatFloat(float64(a.Value(idx)), 32)
 	case *array.Float64:
-		return fmt.Sprintf("%g", a.Value(idx))
+		return formatFloat(a.Value(idx), 64)
 	case *array.String:
-		return escapeString(a.Value(idx))
+		return formatString(a.Value(idx), isUUID)
 	case *array.LargeString:
-		return escapeString(a.Value(idx))
+		return formatString(a.Value(idx), isUUID)
 	case *array.Binary:
 		return fmt.Sprintf("X'%x'", a.Value(idx))
 	case *array.Date32:
@@ -1896,13 +1938,13 @@ func formatValueForSQL(arr arrow.Array, idx int, jsonType jsonTypeMode) string {
 			}
 		}
 		storage := a.Storage()
-		return formatValueForSQL(storage, idx, jsonType)
+		return formatValueForSQL(storage, idx, jsonType, isUUID)
 	case *array.List:
 		start, end := a.ValueOffsets(idx)
 		listValues := a.ListValues()
 		var elements []string
 		for i := int(start); i < int(end); i++ {
-			elements = append(elements, formatValueForSQL(listValues, i, jsonType))
+			elements = append(elements, formatValueForSQL(listValues, i, jsonType, isUUID))
 		}
 		return "ARRAY[" + strings.Join(elements, ", ") + "]"
 	default:
@@ -1910,39 +1952,71 @@ func formatValueForSQL(arr arrow.Array, idx int, jsonType jsonTypeMode) string {
 	}
 }
 
-func castNull(dt arrow.DataType, jsonType jsonTypeMode) string {
+func formatFloat(v float64, bitSize int) string {
+	switch {
+	case math.IsNaN(v):
+		return "nan()"
+	case math.IsInf(v, 1):
+		return "infinity()"
+	case math.IsInf(v, -1):
+		return "-infinity()"
+	default:
+		return strconv.FormatFloat(v, 'g', -1, bitSize)
+	}
+}
+
+func formatString(v string, isUUID bool) string {
+	if isUUID {
+		return "UUID " + escapeString(v)
+	}
+	return escapeString(v)
+}
+
+func castNull(dt arrow.DataType, jsonType jsonTypeMode, isUUID bool) string {
+	return fmt.Sprintf("CAST(NULL AS %s)", literalType(dt, jsonType, isUUID))
+}
+
+// literalType returns the Trino type of the literals formatValueForSQL emits for dt, so that NULLs
+// share a type with the other rows in a VALUES list.
+func literalType(dt arrow.DataType, jsonType jsonTypeMode, isUUID bool) string {
+	switch t := dt.(type) {
+	case *arrow.ListType:
+		return fmt.Sprintf("ARRAY(%s)", literalType(t.Elem(), jsonType, isUUID))
+	case arrow.DecimalType:
+		return fmt.Sprintf("DECIMAL(%d,%d)", min(t.GetPrecision(), trinoMaxDecimalPrecision), t.GetScale())
+	case *arrow.TimestampType:
+		if t.TimeZone != "" {
+			return "TIMESTAMP(6) WITH TIME ZONE"
+		}
+		return "TIMESTAMP"
+	case arrow.ExtensionType:
+		if t.ExtensionName() != schema.JSONExtensionName {
+			return literalType(t.StorageType(), jsonType, isUUID)
+		}
+		if jsonType.normalized() == jsonTypeVariant {
+			return "VARIANT"
+		}
+		return "VARCHAR"
+	}
+
 	switch dt.ID() {
 	case arrow.INT8, arrow.INT16, arrow.INT32, arrow.INT64, arrow.UINT8, arrow.UINT16, arrow.UINT32, arrow.UINT64:
-		return "CAST(NULL AS BIGINT)"
+		return "BIGINT"
 	case arrow.FLOAT32, arrow.FLOAT64:
-		return "CAST(NULL AS DOUBLE)"
+		return "DOUBLE"
 	case arrow.BOOL:
-		return "CAST(NULL AS BOOLEAN)"
+		return "BOOLEAN"
 	case arrow.DATE32, arrow.DATE64:
-		return "CAST(NULL AS DATE)"
+		return "DATE"
 	case arrow.TIME64:
-		return "CAST(NULL AS TIME)"
-	case arrow.TIMESTAMP:
-		if tsType, ok := dt.(*arrow.TimestampType); ok && tsType.TimeZone != "" {
-			return "CAST(NULL AS TIMESTAMP(6) WITH TIME ZONE)"
-		}
-		return "CAST(NULL AS TIMESTAMP)"
+		return "TIME"
 	case arrow.BINARY:
-		return "CAST(NULL AS VARBINARY)"
-	case arrow.EXTENSION:
-		ext, ok := dt.(arrow.ExtensionType)
-		if !ok {
-			return "CAST(NULL AS VARCHAR)"
-		}
-		if ext.ExtensionName() == schema.JSONExtensionName {
-			if jsonType.normalized() == jsonTypeVariant {
-				return "CAST(NULL AS VARIANT)"
-			}
-			return "CAST(NULL AS VARCHAR)"
-		}
-		return castNull(ext.StorageType(), jsonType)
+		return "VARBINARY"
 	default:
-		return "CAST(NULL AS VARCHAR)"
+		if isUUID {
+			return "UUID"
+		}
+		return "VARCHAR"
 	}
 }
 

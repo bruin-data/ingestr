@@ -51,7 +51,7 @@ func (d *TrinoDestination) NormalizeSchemaEvolutionSourceColumn(source, dest sch
 }
 
 func (d *TrinoDestination) MaxDecimalPrecision() int {
-	return 38
+	return trinoMaxDecimalPrecision
 }
 
 // ApplySchemaEvolution renders the abstract schema-change plan into this
