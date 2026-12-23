@@ -34,46 +34,46 @@ func TestBuildCDCMergeSQL_SoftDelete(t *testing.T) {
 		StagingTable: "_bruin_staging.orders_stage",
 		PrimaryKeys:  []string{"id"},
 		Columns:      []string{"id", "name", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at"},
-	})
+	}, []bool{false}, nil, "")
 
-	require.NotContains(t, got, "QUALIFY")
-	require.NotContains(t, got, "_cdc_unchanged_cols")
-	require.Contains(t, got, `MERGE INTO "iceberg"."analytics"."orders" AS t`)
-	require.Contains(t, got, `ORDER BY "_cdc_lsn" DESC, "_cdc_deleted" DESC`)
-	require.Contains(t, got, `WHERE "_cdc_deleted" = false`)
-	require.Contains(t, got, `ON la."id" IS NOT DISTINCT FROM act."id"`)
-	require.Contains(t, got, `act."_cdc_lsn" IS NOT NULL AS "__ingestr_has_active"`)
-	require.Contains(t, got, `act."_cdc_lsn" AS "__ingestr_active_lsn"`)
-	require.Contains(t, got, `ON t."id" = s."id"`)
-	require.Contains(t, got, `WHEN MATCHED AND (t."_cdc_lsn" IS NULL OR s."_cdc_lsn" > t."_cdc_lsn" OR (s."_cdc_lsn" = t."_cdc_lsn" AND s."_cdc_deleted" = true AND COALESCE(t."_cdc_deleted", false) = false)) AND (s."_cdc_deleted" = false OR (s."__ingestr_has_active" AND (t."_cdc_lsn" IS NULL OR s."__ingestr_active_lsn" >= t."_cdc_lsn"))) THEN`)
-	require.Contains(t, got, `UPDATE SET "name" = s."name", "_cdc_lsn" = s."_cdc_lsn", "_cdc_deleted" = s."_cdc_deleted", "_cdc_synced_at" = s."_cdc_synced_at"`)
-	require.Contains(t, got, "WHEN MATCHED AND (t.\"_cdc_lsn\" IS NULL OR s.\"_cdc_lsn\" > t.\"_cdc_lsn\" OR (s.\"_cdc_lsn\" = t.\"_cdc_lsn\" AND s.\"_cdc_deleted\" = true AND COALESCE(t.\"_cdc_deleted\", false) = false)) AND s.\"_cdc_deleted\" = true THEN\n  UPDATE SET \"_cdc_deleted\" = true, \"_cdc_lsn\" = s.\"_cdc_lsn\", \"_cdc_synced_at\" = s.\"_cdc_synced_at\"")
-	require.Contains(t, got, `WHEN NOT MATCHED THEN`+"\n"+`  INSERT ("id", "name", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at") VALUES (s."id", s."name", s."_cdc_lsn", s."_cdc_deleted", s."_cdc_synced_at")`)
+	require.Equal(t, `MERGE INTO "iceberg"."analytics"."orders" AS t
+USING (SELECT "id", "__ingestr_la"[1] AS "_cdc_lsn", "__ingestr_la"[2] AS "_cdc_deleted", "__ingestr_la"[3] AS "_cdc_synced_at", "__ingestr_act"[1] IS NOT NULL AS "__ingestr_has_active", "__ingestr_act"[1] AS "__ingestr_active_lsn", "__ingestr_act"[2] AS "name" FROM (SELECT "id", max_by(ROW("_cdc_lsn", "_cdc_deleted", "_cdc_synced_at"), ROW(COALESCE("_cdc_lsn", ''), COALESCE("_cdc_deleted", false))) AS "__ingestr_la", max_by(ROW("_cdc_lsn", "name"), COALESCE("_cdc_lsn", '')) FILTER (WHERE "_cdc_deleted" = false) AS "__ingestr_act" FROM "iceberg"."_bruin_staging"."orders_stage" GROUP BY "id") AS _latest) AS s
+ON t."id" = s."id"
+WHEN MATCHED AND (t."_cdc_lsn" IS NULL OR s."_cdc_lsn" > t."_cdc_lsn" OR (s."_cdc_lsn" = t."_cdc_lsn" AND s."_cdc_deleted" = true AND COALESCE(t."_cdc_deleted", false) = false)) AND (s."_cdc_deleted" = false OR (s."__ingestr_has_active" AND (t."_cdc_lsn" IS NULL OR s."__ingestr_active_lsn" >= t."_cdc_lsn"))) THEN
+  UPDATE SET "name" = s."name", "_cdc_lsn" = s."_cdc_lsn", "_cdc_deleted" = s."_cdc_deleted", "_cdc_synced_at" = s."_cdc_synced_at"
+WHEN MATCHED AND (t."_cdc_lsn" IS NULL OR s."_cdc_lsn" > t."_cdc_lsn" OR (s."_cdc_lsn" = t."_cdc_lsn" AND s."_cdc_deleted" = true AND COALESCE(t."_cdc_deleted", false) = false)) AND s."_cdc_deleted" = true THEN
+  UPDATE SET "_cdc_deleted" = true, "_cdc_lsn" = s."_cdc_lsn", "_cdc_synced_at" = s."_cdc_synced_at"
+WHEN NOT MATCHED THEN
+  INSERT ("id", "name", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at") VALUES (s."id", s."name", s."_cdc_lsn", s."_cdc_deleted", s."_cdc_synced_at")`, got)
 }
 
-func TestBuildCDCMergeSQL_SoftDeleteWithUnchangedColsAndCaseSensitivity(t *testing.T) {
+func TestBuildCDCMergeSQL_UnchangedCols(t *testing.T) {
 	t.Parallel()
 
 	d := &TrinoDestination{catalog: "iceberg", schema: "analytics"}
-	got := d.buildCDCMergeSQL(destination.MergeOptions{
+	opts := destination.MergeOptions{
 		TargetTable:          "orders",
 		StagingTable:         "_bruin_staging.orders_stage",
 		PrimaryKeys:          []string{"id"},
-		Columns:              []string{"id", "CONFIG_DATA", "o'name", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at", "_cdc_unchanged_cols"},
+		Columns:              []string{"id", "CONFIG_DATA", "o'name", "qty", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at", "_cdc_unchanged_cols"},
 		IncrementalPredicate: `t."id" > 0`,
-	})
+	}
 
-	require.Contains(t, got, `WITH __ingestr_changes AS`)
-	require.Contains(t, got, `tgt."_cdc_lsn" IS NULL OR stg."_cdc_lsn" > tgt."_cdc_lsn"`)
-	require.Contains(t, got, `JOIN __ingestr_v_1`)
-	require.Contains(t, got, `TRY(CAST(json_parse(lower(COALESCE(NULLIF(stg."_cdc_unchanged_cols", ''), '[]'))) AS ARRAY(VARCHAR))) AS "__ingestr_unchanged_arr"`)
-	require.Contains(t, got, `NOT COALESCE(contains("__ingestr_unchanged_arr", 'config_data'), false)`)
+	got := d.buildCDCMergeSQL(opts, []bool{false}, map[string]bool{"config_data": true, "o'name": true, "id": true, "_cdc_lsn": true}, "")
+	require.Contains(t, got, `TRY(CAST(json_parse(lower(COALESCE(NULLIF(s."_cdc_unchanged_cols", ''), '[]'))) AS ARRAY(VARCHAR))) AS "__ingestr_unchanged_arr" FROM "iceberg"."_bruin_staging"."orders_stage" AS s LEFT JOIN "iceberg"."analytics"."orders" AS t ON t."id" = s."id" WHERE t."_cdc_lsn" IS NULL OR s."_cdc_lsn" >= t."_cdc_lsn") AS _changes`)
+	require.Contains(t, got, `max_by(ROW("CONFIG_DATA"), COALESCE("_cdc_lsn", '')) FILTER (WHERE "_cdc_deleted" = false AND NOT COALESCE(contains("__ingestr_unchanged_arr", 'config_data'), false)) AS "__ingestr_v_0"`)
 	require.Contains(t, got, `NOT COALESCE(contains("__ingestr_unchanged_arr", 'o''name'), false)`)
-	require.Contains(t, got, `"CONFIG_DATA" = CASE WHEN s."__ingestr_mat_1" THEN s."CONFIG_DATA" ELSE t."CONFIG_DATA" END`)
-	require.Contains(t, got, `"o'name" = CASE WHEN s."__ingestr_mat_2" THEN s."o'name" ELSE t."o'name" END`)
-	require.Contains(t, got, `WHEN MATCHED AND (t."id" > 0) AND (t."_cdc_lsn" IS NULL`)
-	require.NotContains(t, got, `INSERT ("id", "CONFIG_DATA", "o'name", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at", "_cdc_unchanged_cols")`)
-	require.Contains(t, got, `INSERT ("id", "CONFIG_DATA", "o'name", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at")`)
+	require.Contains(t, got, `"__ingestr_v_0"[1] AS "CONFIG_DATA", "__ingestr_v_0" IS NOT NULL AS "__ingestr_mat_1"`)
+	require.Contains(t, got, `max_by(ROW("_cdc_lsn", "qty"), COALESCE("_cdc_lsn", ''))`)
+	require.Contains(t, got, `UPDATE SET "CONFIG_DATA" = CASE WHEN s."__ingestr_mat_1" THEN s."CONFIG_DATA" ELSE t."CONFIG_DATA" END, "o'name" = CASE WHEN s."__ingestr_mat_2" THEN s."o'name" ELSE t."o'name" END, "qty" = s."qty", "_cdc_lsn" = s."_cdc_lsn"`)
+	require.Equal(t, 2, strings.Count(got, `WHEN MATCHED AND (t."id" > 0) AND (t."_cdc_lsn" IS NULL`))
+	require.Contains(t, got, `INSERT ("id", "CONFIG_DATA", "o'name", "qty", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at") VALUES`)
+
+	// Without a change that left out a column, the target is only read by the MERGE itself.
+	got = d.buildCDCMergeSQL(opts, []bool{false}, nil, "")
+	require.NotContains(t, got, "JOIN")
+	require.NotContains(t, got, "_cdc_unchanged_cols")
+	require.Contains(t, got, `UPDATE SET "CONFIG_DATA" = s."CONFIG_DATA", "o'name" = s."o'name", "qty" = s."qty"`)
 }
 
 func TestBuildCDCMergeSQL_HardDelete(t *testing.T) {
@@ -87,16 +87,33 @@ func TestBuildCDCMergeSQL_HardDelete(t *testing.T) {
 		Columns:              []string{"tenant", "id", "payload", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at", "_cdc_unchanged_cols"},
 		IncrementalPredicate: `t."tenant" = 'acme'`,
 		CDCHardDelete:        true,
-	})
+	}, []bool{true, false}, map[string]bool{"payload": true}, "")
 
-	require.NotContains(t, got, "QUALIFY")
-	require.NotContains(t, got, "__ingestr_has_active")
-	require.Contains(t, got, `PARTITION BY "tenant", "id" ORDER BY "_cdc_lsn" DESC, "_cdc_deleted" DESC`)
-	require.Contains(t, got, `ON t."tenant" = s."tenant" AND t."id" = s."id"`)
+	const on = ` ON IF(t."tenant" IS NULL, ARRAY[], ARRAY[t."tenant"]) = IF(s."tenant" IS NULL, ARRAY[], ARRAY[s."tenant"]) AND t."tenant" IS NOT DISTINCT FROM s."tenant" AND t."id" = s."id"`
+	require.Equal(t, 2, strings.Count(strings.ReplaceAll(got, "\n", " "), on))
+	require.Contains(t, got, `GROUP BY "tenant", "id"`)
 	require.Contains(t, got, "WHEN MATCHED AND (t.\"tenant\" = 'acme') AND s.\"_cdc_deleted\" = true AND (t.\"_cdc_lsn\" IS NULL OR s.\"_cdc_lsn\" >= t.\"_cdc_lsn\") THEN\n  DELETE")
-	require.Contains(t, got, `NOT COALESCE(contains("__ingestr_unchanged_arr", 'payload'), false)`)
 	require.Contains(t, got, "WHEN MATCHED AND (t.\"tenant\" = 'acme') AND s.\"_cdc_deleted\" = false AND (t.\"_cdc_lsn\" IS NULL OR s.\"_cdc_lsn\" > t.\"_cdc_lsn\") THEN\n  UPDATE SET \"payload\" = CASE WHEN s.\"__ingestr_mat_2\" THEN s.\"payload\" ELSE t.\"payload\" END, \"_cdc_lsn\" = s.\"_cdc_lsn\", \"_cdc_deleted\" = s.\"_cdc_deleted\", \"_cdc_synced_at\" = s.\"_cdc_synced_at\"")
 	require.Contains(t, got, "WHEN NOT MATCHED AND s.\"_cdc_deleted\" = false THEN\n  INSERT (\"tenant\", \"id\", \"payload\", \"_cdc_lsn\", \"_cdc_deleted\", \"_cdc_synced_at\") VALUES (s.\"tenant\", s.\"id\", s.\"payload\", s.\"_cdc_lsn\", s.\"_cdc_deleted\", s.\"_cdc_synced_at\")")
+}
+
+func TestBuildCDCMergeSQL_HardDeleteWithAllColumns(t *testing.T) {
+	t.Parallel()
+
+	d := &TrinoDestination{catalog: "iceberg", schema: "analytics"}
+	got := d.buildCDCMergeSQL(destination.MergeOptions{
+		TargetTable:   "orders",
+		StagingTable:  "_bruin_staging.orders_stage",
+		PrimaryKeys:   []string{"id"},
+		Columns:       []string{"id", "__ingestr_cdc_rn", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at"},
+		CDCHardDelete: true,
+	}, []bool{false}, nil, "")
+
+	const columns = `"id", "__ingestr_cdc_rn", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at"`
+	require.Contains(t, got, `USING (SELECT `+columns+` FROM (SELECT `+columns+`, ROW_NUMBER() OVER (PARTITION BY "id" ORDER BY "_cdc_lsn" DESC, "_cdc_deleted" DESC) AS "__ingestr_cdc_rn_" FROM "iceberg"."_bruin_staging"."orders_stage") AS _numbered WHERE "__ingestr_cdc_rn_" = 1) AS s
+ON t."id" = s."id"
+`)
+	require.Contains(t, got, `UPDATE SET "__ingestr_cdc_rn" = s."__ingestr_cdc_rn", "_cdc_lsn" = s."_cdc_lsn"`)
 }
 
 func TestBuildCDCMergeSQL_AvoidsSyntheticColumnCollision(t *testing.T) {
@@ -106,12 +123,13 @@ func TestBuildCDCMergeSQL_AvoidsSyntheticColumnCollision(t *testing.T) {
 	got := d.buildCDCMergeSQL(destination.MergeOptions{
 		TargetTable:  "orders",
 		StagingTable: "_bruin_staging.orders_stage",
-		PrimaryKeys:  []string{"id"},
-		Columns:      []string{"id", "__ingestr_cdc_rn", "__ingestr_has_active", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at"},
-	})
+		PrimaryKeys:  []string{"__ingestr_la"},
+		Columns:      []string{"__ingestr_la", "__ingestr_act", "__ingestr_v_0", "__ingestr_has_active", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at"},
+	}, []bool{false}, map[string]bool{"__ingestr_act": true}, "")
 
-	require.Contains(t, got, `AS "__ingestr_cdc_rn_"`)
-	require.Contains(t, got, `AS "__ingestr_has_active_"`)
+	for _, alias := range []string{"__ingestr_la_", "__ingestr_act_", "__ingestr_v_0_", "__ingestr_has_active_"} {
+		require.Contains(t, got, `AS "`+alias+`"`)
+	}
 }
 
 func TestMergeCDC_ExecutesWithIncarnationFencing(t *testing.T) {
@@ -134,6 +152,7 @@ func TestMergeCDC_ExecutesWithIncarnationFencing(t *testing.T) {
 	expectTargetLockAcquire(mock, "iceberg", "analytics", "orders", "locktok01")
 	expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
 	expectNoSnapshotRefs(mock, "iceberg", "analytics", "orders")
+	expectStagedNullKeyCheck(mock)
 	mock.ExpectExec("MERGE INTO .* " + regexp.QuoteMeta(expectedGuard)).WillReturnResult(sqlmock.NewResult(0, 3))
 	expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
 	expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
@@ -150,38 +169,38 @@ func TestMergeCDC_ExecutesWithIncarnationFencing(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-func TestBuildCDCMergeSQLWithGuard_AllBranches(t *testing.T) {
+func TestBuildCDCMergeSQL_GuardAllBranches(t *testing.T) {
 	t.Parallel()
 
 	d := &TrinoDestination{catalog: "iceberg", schema: "analytics"}
 	marker := "0123456789abcdef0123456789abcdef"
 	guard := trinoIncarnationExistsPredicate("iceberg", "analytics", "orders", marker)
 
-	softSQL := d.buildCDCMergeSQLWithGuard(destination.MergeOptions{
+	softSQL := d.buildCDCMergeSQL(destination.MergeOptions{
 		TargetTable:  "orders",
 		StagingTable: "_bruin_staging.orders_stage",
 		PrimaryKeys:  []string{"id"},
 		Columns:      []string{"id", "val", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at"},
-	}, guard)
+	}, []bool{false}, map[string]bool{"payload": true}, guard)
 	require.Contains(t, softSQL, "WHERE "+guard+") AS s")
 
-	hardSQL := d.buildCDCMergeSQLWithGuard(destination.MergeOptions{
+	hardSQL := d.buildCDCMergeSQL(destination.MergeOptions{
 		TargetTable:   "orders",
 		StagingTable:  "_bruin_staging.orders_stage",
 		PrimaryKeys:   []string{"id"},
 		Columns:       []string{"id", "val", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at"},
 		CDCHardDelete: true,
-	}, guard)
-	require.Contains(t, hardSQL, `WHERE "__ingestr_cdc_rn" = 1 AND `+guard+`) AS s`)
+	}, []bool{false}, map[string]bool{"payload": true}, guard)
+	require.Contains(t, hardSQL, `WHERE "__ingestr_cdc_rn" = 1 AND `+guard+") AS s")
 
 	for _, hardDelete := range []bool{false, true} {
-		toastSQL := d.buildCDCMergeSQLWithGuard(destination.MergeOptions{
+		toastSQL := d.buildCDCMergeSQL(destination.MergeOptions{
 			TargetTable:   "orders",
 			StagingTable:  "_bruin_staging.orders_stage",
 			PrimaryKeys:   []string{"id"},
 			Columns:       []string{"id", "payload", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at", "_cdc_unchanged_cols"},
 			CDCHardDelete: hardDelete,
-		}, guard)
+		}, []bool{false}, map[string]bool{"payload": true}, guard)
 		require.Contains(t, toastSQL, "WHERE "+guard+") AS s")
 	}
 }
@@ -302,6 +321,7 @@ func TestMergeCDC_Errors(t *testing.T) {
 		expectTargetLockAcquire(mock, "iceberg", "analytics", "orders", "locktok-post")
 		expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
 		expectNoSnapshotRefs(mock, "iceberg", "analytics", "orders")
+		expectStagedNullKeyCheck(mock)
 		mock.ExpectExec("MERGE INTO").WillReturnResult(sqlmock.NewResult(0, 1))
 		expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+"cccccccccccccccccccccccccccccccc")
 		expectTargetLockRelease(mock, "iceberg", "analytics", "orders", "locktok-post")

@@ -117,7 +117,7 @@ The Hive connector supports multi-statement writes by default when `hive.single-
 
 The Iceberg connector does **not** support multi-statement writes in current Trino versions. Iceberg snapshot atomicity applies to each individual statement, not to a `DELETE` and `INSERT` spanning one Trino transaction. Iceberg and other unsupported connectors reject the operation with an error such as `Catalog only supports writes using autocommit`.
 
-Outside CDC, `merge` treats NULL as a key value: a row whose primary key, or part of a composite key, is NULL updates the existing row with the same key instead of being inserted again. If the target already holds several rows for such a key, all of them are updated and none are removed.
+`merge` treats NULL as a key value: a row whose primary key, or part of a composite key, is NULL updates the existing row with the same key instead of being inserted again. If the target already holds several rows for such a key, all of them are updated and none are removed.
 
 On catalogs backed by a database such as PostgreSQL, Trino only runs `MERGE` on a target that has a primary key. Tables that ingestr creates through Trino have none, so add one before the first `merge` and again after every `replace`. For a PostgreSQL catalog named `pg`, this can be done through Trino:
 

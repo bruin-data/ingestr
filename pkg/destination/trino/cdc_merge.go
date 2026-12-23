@@ -75,7 +75,18 @@ func (d *TrinoDestination) mergeCDCLocked(
 	}
 
 	startMerge := time.Now()
-	mergeSQL := d.buildCDCMergeSQLWithGuard(opts, incarnationPred)
+	stagingFQN := qualifyTrinoTable(d.parseTableName(opts.StagingTable))
+	nullKeys, err := d.stagedNullKeys(ctx, stagingFQN, opts.PrimaryKeys)
+	if err != nil {
+		return err
+	}
+	var unchangedCols map[string]bool
+	if destination.HasCDCUnchangedColsColumn(opts.Columns) {
+		if unchangedCols, err = d.stagedUnchangedColumns(ctx, stagingFQN); err != nil {
+			return err
+		}
+	}
+	mergeSQL := d.buildCDCMergeSQL(opts, nullKeys, unchangedCols, incarnationPred)
 	config.Debug("[TRINO CDC MERGE] Executing: %s", mergeSQL)
 
 	if _, err := d.db.ExecContext(ctx, mergeSQL); err != nil {
@@ -95,36 +106,64 @@ func (d *TrinoDestination) mergeCDCLocked(
 	return nil
 }
 
-func (d *TrinoDestination) buildCDCMergeSQL(opts destination.MergeOptions) string {
-	return d.buildCDCMergeSQLWithGuard(opts, "")
+// stagedUnchangedColumns returns the lower-cased names of the columns that at least one staged change left
+// out because their value did not change.
+func (d *TrinoDestination) stagedUnchangedColumns(ctx context.Context, stagingFQN string) (map[string]bool, error) {
+	query := fmt.Sprintf(
+		"SELECT DISTINCT u.name FROM %s AS s CROSS JOIN UNNEST(%s) AS u(name) WHERE u.name IS NOT NULL",
+		stagingFQN, unchangedColumnsArray("s"),
+	)
+	names := make(map[string]bool)
+	err := func() error {
+		rows, err := d.db.QueryContext(ctx, query)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return err
+			}
+			names[name] = true
+		}
+		return rows.Err()
+	}()
+	if err != nil {
+		config.LogFailedQuery(query, err)
+		return nil, fmt.Errorf("failed to read the unchanged columns of staged changes: %w", err)
+	}
+	return names, nil
 }
 
-func (d *TrinoDestination) buildCDCMergeSQLWithGuard(opts destination.MergeOptions, incarnationPred string) string {
-	stagingCatalog, stagingSchema, stagingName := d.parseTableName(opts.StagingTable)
-	targetCatalog, targetSchema, targetName := d.parseTableName(opts.TargetTable)
-	stagingFQN := qualifyTrinoTable(stagingCatalog, stagingSchema, stagingName)
-	targetFQN := qualifyTrinoTable(targetCatalog, targetSchema, targetName)
+// unchangedColumnsArray is NULL when the column does not hold a JSON array.
+func unchangedColumnsArray(table string) string {
+	return fmt.Sprintf(
+		"TRY(CAST(json_parse(lower(COALESCE(NULLIF(%s.%s, ''), '[]'))) AS ARRAY(VARCHAR)))",
+		table, quoteIdentifier(destination.CDCUnchangedColsColumn),
+	)
+}
 
-	allColumns := opts.Columns
-	destColumns := destination.DestinationColumns(allColumns)
-	hasUnchangedCols := destination.HasCDCUnchangedColsColumn(allColumns)
+// buildCDCMergeSQL applies the staged changes to the target. nullKeys and unchangedCols are the results of
+// stagedNullKeys and stagedUnchangedColumns.
+func (d *TrinoDestination) buildCDCMergeSQL(opts destination.MergeOptions, nullKeys []bool, unchangedCols map[string]bool, incarnationPred string) string {
+	targetFQN := qualifyTrinoTable(d.parseTableName(opts.TargetTable))
+	destColumns := destination.DestinationColumns(opts.Columns)
 
 	pkMap := make(map[string]bool, len(opts.PrimaryKeys))
 	onConditions := make([]string, len(opts.PrimaryKeys))
-	pkPartition := make([]string, len(opts.PrimaryKeys))
 	for i, pk := range opts.PrimaryKeys {
 		pkMap[strings.ToLower(pk)] = true
-		q := quoteIdentifier(pk)
-		pkPartition[i] = q
-		onConditions[i] = fmt.Sprintf("t.%s = s.%s", q, q)
+		onConditions[i] = mergeKeyCondition(quoteIdentifier(pk), nullKeys[i])
 	}
-	pkList := strings.Join(pkPartition, ", ")
+	onCondition := strings.Join(onConditions, " AND ")
 
-	var updateSets []string
+	hasActiveCol := uniqueTrinoAlias("__ingestr_has_active", opts.Columns)
+	activeLSNCol := uniqueTrinoAlias("__ingestr_active_lsn", opts.Columns)
+	materializedCols := make(map[string]string, len(unchangedCols))
+	var updateSets, dataCols []string
 	insertCols := make([]string, len(destColumns))
 	insertVals := make([]string, len(destColumns))
-	matAliases := make(map[string]string)
-	var unchangedDataCols []string
 	for i, col := range destColumns {
 		q := quoteIdentifier(col)
 		insertCols[i] = q
@@ -132,343 +171,162 @@ func (d *TrinoDestination) buildCDCMergeSQLWithGuard(opts destination.MergeOptio
 		if pkMap[strings.ToLower(col)] {
 			continue
 		}
-		if hasUnchangedCols && !destination.IsCDCMetaColumn(col) {
-			matAlias := uniqueTrinoAlias(fmt.Sprintf("__ingestr_mat_%d", i), allColumns)
-			matAliases[col] = matAlias
-			unchangedDataCols = append(unchangedDataCols, col)
-			updateSets = append(updateSets, fmt.Sprintf(`%s = CASE WHEN s.%s THEN s.%s ELSE t.%s END`, q, matAlias, q, q))
-		} else {
-			updateSets = append(updateSets, fmt.Sprintf("%s = s.%s", q, q))
+		if !destination.IsCDCColumn(col) {
+			dataCols = append(dataCols, col)
+			if unchangedCols[strings.ToLower(col)] {
+				materialized := uniqueTrinoAlias(fmt.Sprintf("__ingestr_mat_%d", i), opts.Columns)
+				materializedCols[col] = materialized
+				updateSets = append(updateSets, fmt.Sprintf("%s = CASE WHEN s.%s THEN s.%s ELSE t.%s END", q, materialized, q, q))
+				continue
+			}
 		}
+		updateSets = append(updateSets, fmt.Sprintf("%s = s.%s", q, q))
 	}
 
-	rnCol := uniqueTrinoAlias("__ingestr_cdc_rn", allColumns)
-	allColsList := strings.Join(quoteColumns(allColumns), ", ")
 	lsnCol := quoteIdentifier(destination.CDCLSNColumn)
 	deletedCol := quoteIdentifier(destination.CDCDeletedColumn)
 	syncedAtCol := quoteIdentifier(destination.CDCSyncedAtColumn)
+	whenMatched := "WHEN MATCHED AND "
+	if pred := strings.TrimSpace(opts.IncrementalPredicate); pred != "" {
+		whenMatched += "(" + pred + ") AND "
+	}
+
+	stagingFQN := qualifyTrinoTable(d.parseTableName(opts.StagingTable))
+	var latestChanges string
+	if opts.CDCHardDelete && len(materializedCols) == 0 {
+		latestChanges = buildCDCLatestChangeSource(stagingFQN, opts.PrimaryKeys, opts.Columns, incarnationPred)
+	} else {
+		latestChanges = buildCDCMergeSource(
+			stagingFQN, targetFQN, onCondition,
+			opts.PrimaryKeys, opts.Columns, dataCols, materializedCols, hasActiveCol, activeLSNCol, incarnationPred,
+		)
+	}
 
 	var sqlBuilder strings.Builder
-	fmt.Fprintf(&sqlBuilder, "MERGE INTO %s AS t\n", targetFQN)
-
-	incrementalPred := strings.TrimSpace(opts.IncrementalPredicate)
-
-	if hasUnchangedCols {
-		usingSubquery := buildCDCUnchangedUsingSubquery(
-			stagingFQN,
-			targetFQN,
-			opts.PrimaryKeys,
-			allColumns,
-			unchangedDataCols,
-			pkMap,
-			matAliases,
-			rnCol,
-			opts.CDCHardDelete,
-			incarnationPred,
-		)
-		fmt.Fprintf(&sqlBuilder, "USING %s AS s\n", usingSubquery)
-		fmt.Fprintf(&sqlBuilder, "ON %s\n", strings.Join(onConditions, " AND "))
-
-		if opts.CDCHardDelete {
-			matchedGuard := func(cond string) string {
-				if incrementalPred != "" {
-					return "(" + incrementalPred + ") AND " + cond
-				}
-				return cond
-			}
-			fmt.Fprintf(
-				&sqlBuilder,
-				"WHEN MATCHED AND %s THEN\n  DELETE\n",
-				matchedGuard(fmt.Sprintf(`s.%s = true AND (t.%s IS NULL OR s.%s >= t.%s)`, deletedCol, lsnCol, lsnCol, lsnCol)),
-			)
-			if len(updateSets) > 0 {
-				fmt.Fprintf(
-					&sqlBuilder,
-					"WHEN MATCHED AND %s THEN\n  UPDATE SET %s\n",
-					matchedGuard(fmt.Sprintf(`s.%s = false AND (t.%s IS NULL OR s.%s > t.%s)`, deletedCol, lsnCol, lsnCol, lsnCol)),
-					strings.Join(updateSets, ", "),
-				)
-			}
-			fmt.Fprintf(
-				&sqlBuilder,
-				"WHEN NOT MATCHED AND s.%s = false THEN\n  INSERT (%s) VALUES (%s)",
-				deletedCol,
-				strings.Join(insertCols, ", "),
-				strings.Join(insertVals, ", "),
-			)
-			return sqlBuilder.String()
-		}
-
-		hasActiveCol := uniqueTrinoAlias("__ingestr_has_active", allColumns)
-		activeLSNCol := uniqueTrinoAlias("__ingestr_active_lsn", allColumns)
-		newerLSN := fmt.Sprintf(
-			`(t.%s IS NULL OR s.%s > t.%s OR (s.%s = t.%s AND s.%s = true AND COALESCE(t.%s, false) = false))`,
-			lsnCol, lsnCol, lsnCol, lsnCol, lsnCol, deletedCol, deletedCol,
-		)
-		if incrementalPred != "" {
-			newerLSN = "(" + incrementalPred + ") AND " + newerLSN
-		}
-		if len(updateSets) > 0 {
-			hasFreshRowData := fmt.Sprintf(
-				`(s.%s = false OR (s.%s AND (t.%s IS NULL OR s.%s >= t.%s)))`,
-				deletedCol, hasActiveCol, lsnCol, activeLSNCol, lsnCol,
-			)
-			fmt.Fprintf(&sqlBuilder, "WHEN MATCHED AND %s AND %s THEN\n  UPDATE SET %s\n", newerLSN, hasFreshRowData, strings.Join(updateSets, ", "))
-		}
-		fmt.Fprintf(&sqlBuilder, "WHEN MATCHED AND %s AND s.%s = true THEN\n  UPDATE SET %s = true, %s = s.%s, %s = s.%s\n",
-			newerLSN, deletedCol, deletedCol, lsnCol, lsnCol, syncedAtCol, syncedAtCol,
-		)
-		fmt.Fprintf(&sqlBuilder, "WHEN NOT MATCHED THEN\n  INSERT (%s) VALUES (%s)", strings.Join(insertCols, ", "), strings.Join(insertVals, ", "))
-		return sqlBuilder.String()
-	}
+	fmt.Fprintf(&sqlBuilder, "MERGE INTO %s AS t\nUSING %s AS s\nON %s\n", targetFQN, latestChanges, onCondition)
 
 	if opts.CDCHardDelete {
-		hardWhere := rnCol + " = 1"
-		if incarnationPred != "" {
-			hardWhere += " AND " + incarnationPred
-		}
 		fmt.Fprintf(
-			&sqlBuilder,
-			"USING (SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s) AS %s FROM %s) AS _numbered WHERE %s) AS s\n",
-			allColsList,
-			allColsList,
-			pkList,
-			destination.CDCLatestOverallOrderBy(quoteIdentifier),
-			rnCol,
-			stagingFQN,
-			hardWhere,
+			&sqlBuilder, "%ss.%s = true AND (t.%s IS NULL OR s.%s >= t.%s) THEN\n  DELETE\n",
+			whenMatched, deletedCol, lsnCol, lsnCol, lsnCol,
 		)
-		fmt.Fprintf(&sqlBuilder, "ON %s\n", strings.Join(onConditions, " AND "))
-
-		matchedGuard := func(cond string) string {
-			if incrementalPred != "" {
-				return "(" + incrementalPred + ") AND " + cond
-			}
-			return cond
-		}
 		fmt.Fprintf(
-			&sqlBuilder,
-			"WHEN MATCHED AND %s THEN\n  DELETE\n",
-			matchedGuard(fmt.Sprintf(`s.%s = true AND (t.%s IS NULL OR s.%s >= t.%s)`, deletedCol, lsnCol, lsnCol, lsnCol)),
+			&sqlBuilder, "%ss.%s = false AND (t.%s IS NULL OR s.%s > t.%s) THEN\n  UPDATE SET %s\n",
+			whenMatched, deletedCol, lsnCol, lsnCol, lsnCol, strings.Join(updateSets, ", "),
 		)
-		if len(updateSets) > 0 {
-			fmt.Fprintf(
-				&sqlBuilder,
-				"WHEN MATCHED AND %s THEN\n  UPDATE SET %s\n",
-				matchedGuard(fmt.Sprintf(`s.%s = false AND (t.%s IS NULL OR s.%s > t.%s)`, deletedCol, lsnCol, lsnCol, lsnCol)),
-				strings.Join(updateSets, ", "),
-			)
-		}
 		fmt.Fprintf(
-			&sqlBuilder,
-			"WHEN NOT MATCHED AND s.%s = false THEN\n  INSERT (%s) VALUES (%s)",
-			deletedCol,
-			strings.Join(insertCols, ", "),
-			strings.Join(insertVals, ", "),
+			&sqlBuilder, "WHEN NOT MATCHED AND s.%s = false THEN\n  INSERT (%s) VALUES (%s)",
+			deletedCol, strings.Join(insertCols, ", "), strings.Join(insertVals, ", "),
 		)
 		return sqlBuilder.String()
 	}
-
-	hasActiveCol := uniqueTrinoAlias("__ingestr_has_active", allColumns)
-	activeLSNCol := uniqueTrinoAlias("__ingestr_active_lsn", allColumns)
-
-	laActJoin := make([]string, len(opts.PrimaryKeys))
-	for i, pk := range opts.PrimaryKeys {
-		q := quoteIdentifier(pk)
-		laActJoin[i] = fmt.Sprintf("la.%s IS NOT DISTINCT FROM act.%s", q, q)
-	}
-
-	selectCols := make([]string, 0, len(allColumns)+2)
-	for _, col := range allColumns {
-		alias := "act"
-		if pkMap[strings.ToLower(col)] || destination.IsCDCColumn(col) {
-			alias = "la"
-		}
-		selectCols = append(selectCols, fmt.Sprintf("%s.%s", alias, quoteIdentifier(col)))
-	}
-
-	selectCols = append(selectCols, fmt.Sprintf("act.%s IS NOT NULL AS %s", lsnCol, hasActiveCol))
-	selectCols = append(selectCols, fmt.Sprintf("act.%s AS %s", lsnCol, activeLSNCol))
-
-	softWhere := ""
-	if incarnationPred != "" {
-		softWhere = " WHERE " + incarnationPred
-	}
-	fmt.Fprintf(
-		&sqlBuilder,
-		"USING (SELECT %s FROM (SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s) AS %s FROM %s) AS _la_numbered WHERE %s = 1) AS la LEFT JOIN (SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s DESC) AS %s FROM %s WHERE %s = false) AS _act_numbered WHERE %s = 1) AS act ON %s%s) AS s\n",
-		strings.Join(selectCols, ", "),
-		allColsList,
-		allColsList,
-		pkList,
-		destination.CDCLatestOverallOrderBy(quoteIdentifier),
-		rnCol,
-		stagingFQN,
-		rnCol,
-		allColsList,
-		allColsList,
-		pkList,
-		lsnCol,
-		rnCol,
-		stagingFQN,
-		deletedCol,
-		rnCol,
-		strings.Join(laActJoin, " AND "),
-		softWhere,
-	)
-	fmt.Fprintf(&sqlBuilder, "ON %s\n", strings.Join(onConditions, " AND "))
 
 	newerLSN := fmt.Sprintf(
 		`(t.%s IS NULL OR s.%s > t.%s OR (s.%s = t.%s AND s.%s = true AND COALESCE(t.%s, false) = false))`,
 		lsnCol, lsnCol, lsnCol, lsnCol, lsnCol, deletedCol, deletedCol,
 	)
-	if incrementalPred != "" {
-		newerLSN = "(" + incrementalPred + ") AND " + newerLSN
-	}
-
-	if len(updateSets) > 0 {
-		hasFreshRowData := fmt.Sprintf(
-			`(s.%s = false OR (s.%s AND (t.%s IS NULL OR s.%s >= t.%s)))`,
-			deletedCol, hasActiveCol, lsnCol, activeLSNCol, lsnCol,
-		)
-		fmt.Fprintf(&sqlBuilder, "WHEN MATCHED AND %s AND %s THEN\n  UPDATE SET %s\n", newerLSN, hasFreshRowData, strings.Join(updateSets, ", "))
-	}
-
-	fmt.Fprintf(&sqlBuilder, "WHEN MATCHED AND %s AND s.%s = true THEN\n  UPDATE SET %s = true, %s = s.%s, %s = s.%s\n",
-		newerLSN, deletedCol, deletedCol, lsnCol, lsnCol, syncedAtCol, syncedAtCol,
+	hasFreshRowData := fmt.Sprintf(
+		`(s.%s = false OR (s.%s AND (t.%s IS NULL OR s.%s >= t.%s)))`,
+		deletedCol, hasActiveCol, lsnCol, activeLSNCol, lsnCol,
+	)
+	fmt.Fprintf(&sqlBuilder, "%s%s AND %s THEN\n  UPDATE SET %s\n", whenMatched, newerLSN, hasFreshRowData, strings.Join(updateSets, ", "))
+	fmt.Fprintf(
+		&sqlBuilder, "%s%s AND s.%s = true THEN\n  UPDATE SET %s = true, %s = s.%s, %s = s.%s\n",
+		whenMatched, newerLSN, deletedCol, deletedCol, lsnCol, lsnCol, syncedAtCol, syncedAtCol,
 	)
 	fmt.Fprintf(&sqlBuilder, "WHEN NOT MATCHED THEN\n  INSERT (%s) VALUES (%s)", strings.Join(insertCols, ", "), strings.Join(insertVals, ", "))
 	return sqlBuilder.String()
 }
 
-func buildCDCUnchangedUsingSubquery(
-	stagingFQN, targetFQN string,
-	primaryKeys, allColumns, unchangedDataCols []string,
-	pkMap map[string]bool,
-	matAliases map[string]string,
-	rnCol string,
-	hardDelete bool,
-	incarnationPred string,
+// buildCDCLatestChangeSource returns the latest change of each key. It is enough when deleted rows are removed
+// and every change has all its columns, and it is cheaper than the aggregation in buildCDCMergeSource.
+func buildCDCLatestChangeSource(stagingFQN string, primaryKeys, allColumns []string, incarnationPred string) string {
+	rnCol := uniqueTrinoAlias("__ingestr_cdc_rn", allColumns)
+	columns := strings.Join(quoteColumns(allColumns), ", ")
+	where := rnCol + " = 1"
+	if incarnationPred != "" {
+		where += " AND " + incarnationPred
+	}
+	return fmt.Sprintf(
+		"(SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s) AS %s FROM %s) AS _numbered WHERE %s)",
+		columns, columns, strings.Join(quoteColumns(primaryKeys), ", "),
+		destination.CDCLatestOverallOrderBy(quoteIdentifier), rnCol, stagingFQN, where,
+	)
+}
+
+// buildCDCMergeSource returns one row per key, with the CDC columns of its latest change and the data of its
+// latest change that is not a delete. The columns in materializedCols take the latest value that a change
+// has for them, and a flag tells whether there is one.
+//
+// All of this is one aggregation: Trino limits the stages of a query, so they must not grow with the number
+// of columns. The flags are computed here because Trino fails to compile a MERGE with a longer expression
+// for each of several hundred columns.
+func buildCDCMergeSource(
+	stagingFQN, targetFQN, onCondition string,
+	primaryKeys, allColumns, dataCols []string,
+	materializedCols map[string]string,
+	hasActiveCol, activeLSNCol, incarnationPred string,
 ) string {
 	lsnCol := quoteIdentifier(destination.CDCLSNColumn)
 	deletedCol := quoteIdentifier(destination.CDCDeletedColumn)
-	unchangedCol := quoteIdentifier(destination.CDCUnchangedColsColumn)
-	unchangedArrCol := uniqueTrinoAlias("__ingestr_unchanged_arr", allColumns)
+	syncedAtCol := quoteIdentifier(destination.CDCSyncedAtColumn)
+	latest := uniqueTrinoAlias("__ingestr_la", allColumns)
+	active := uniqueTrinoAlias("__ingestr_act", allColumns)
+	unchangedArr := uniqueTrinoAlias("__ingestr_unchanged_arr", allColumns)
+	pkList := strings.Join(quoteColumns(primaryKeys), ", ")
+	// max_by ignores rows whose order is NULL.
+	lsnOrder := fmt.Sprintf("COALESCE(%s, '')", lsnCol)
 
-	pkJoin := func(a, b string) string {
-		parts := make([]string, len(primaryKeys))
-		for i, pk := range primaryKeys {
-			q := quoteIdentifier(pk)
-			parts[i] = fmt.Sprintf("%s.%s IS NOT DISTINCT FROM %s.%s", a, q, b, q)
-		}
-		return strings.Join(parts, " AND ")
-	}
-	pkEqJoin := func(a, b string) string {
-		parts := make([]string, len(primaryKeys))
-		for i, pk := range primaryKeys {
-			q := quoteIdentifier(pk)
-			parts[i] = fmt.Sprintf("%s.%s = %s.%s", a, q, b, q)
-		}
-		return strings.Join(parts, " AND ")
-	}
-
-	quotedPKs := quoteColumns(primaryKeys)
-	pkList := strings.Join(quotedPKs, ", ")
-	allColsList := strings.Join(quoteColumns(allColumns), ", ")
-
-	stgPrefixed := make([]string, len(allColumns))
-	for i, col := range allColumns {
-		stgPrefixed[i] = "stg." + quoteIdentifier(col)
-	}
-
-	ctes := []string{
-		fmt.Sprintf(
-			`__ingestr_changes AS (
-  SELECT %s, TRY(CAST(json_parse(lower(COALESCE(NULLIF(stg.%s, ''), '[]'))) AS ARRAY(VARCHAR))) AS %s
-  FROM %s AS stg
-  LEFT JOIN %s AS tgt ON %s
-  WHERE tgt.%s IS NULL OR stg.%s > tgt.%s OR (stg.%s = tgt.%s AND (stg.%s = true OR EXISTS (SELECT 1 FROM %s AS tb WHERE %s AND tb.%s = stg.%s AND tb.%s = true)))
-)`,
-			strings.Join(stgPrefixed, ", "),
-			unchangedCol,
-			unchangedArrCol,
-			stagingFQN,
-			targetFQN,
-			pkEqJoin("tgt", "stg"),
-			lsnCol, lsnCol, lsnCol, lsnCol, lsnCol, deletedCol,
-			stagingFQN,
-			pkEqJoin("tb", "stg"),
-			lsnCol, lsnCol, deletedCol,
-		),
-		fmt.Sprintf(
-			`__ingestr_la AS (SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s) AS %s FROM __ingestr_changes) AS _la_numbered WHERE %s = 1)`,
-			allColsList,
-			allColsList,
-			pkList,
-			destination.CDCLatestOverallOrderBy(quoteIdentifier),
-			rnCol,
-			rnCol,
-		),
-	}
-
-	if !hardDelete {
-		ctes = append(ctes, fmt.Sprintf(
-			`__ingestr_act AS (SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s DESC) AS %s FROM __ingestr_changes WHERE %s = false) AS _act_numbered WHERE %s = 1)`,
-			allColsList,
-			allColsList,
-			pkList,
-			lsnCol,
-			rnCol,
-			deletedCol,
-			rnCol,
-		))
-	}
-
-	vAliases := make(map[string]string, len(unchangedDataCols))
-	joins := make([]string, 0, len(unchangedDataCols)+1)
-	if !hardDelete {
-		joins = append(joins, fmt.Sprintf("LEFT JOIN __ingestr_act AS act ON %s", pkJoin("la", "act")))
-	}
-	for i, col := range unchangedDataCols {
-		qCol := quoteIdentifier(col)
-		matAlias := matAliases[col]
-		cteName := fmt.Sprintf("__ingestr_v_%d", i)
-		vAlias := fmt.Sprintf("v_%d", i)
-		vAliases[col] = vAlias
-		ctes = append(ctes, fmt.Sprintf(
-			`%s AS (SELECT %s, %s, TRUE AS %s FROM (SELECT %s, %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s DESC) AS %s FROM __ingestr_changes WHERE %s = false AND NOT COALESCE(contains(%s, %s), false)) AS _v_%d_numbered WHERE %s = 1)`,
-			cteName, pkList, qCol, matAlias, pkList, qCol, pkList, lsnCol, rnCol, deletedCol, unchangedArrCol, escapeString(strings.ToLower(col)), i, rnCol,
-		))
-		joins = append(joins, fmt.Sprintf("LEFT JOIN %s AS %s ON %s", cteName, vAlias, pkJoin("la", vAlias)))
-	}
-
-	selectCols := make([]string, 0, len(allColumns)+len(unchangedDataCols)+2)
-	for _, col := range allColumns {
-		qCol := quoteIdentifier(col)
-		if vAlias, ok := vAliases[col]; ok {
-			selectCols = append(selectCols, fmt.Sprintf("%s.%s AS %s", vAlias, qCol, qCol))
-			selectCols = append(selectCols, fmt.Sprintf("COALESCE(%s.%s, false) AS %s", vAlias, matAliases[col], matAliases[col]))
+	selectCols := append(
+		quoteColumns(primaryKeys),
+		fmt.Sprintf("%s[1] AS %s", latest, lsnCol),
+		fmt.Sprintf("%s[2] AS %s", latest, deletedCol),
+		fmt.Sprintf("%s[3] AS %s", latest, syncedAtCol),
+		fmt.Sprintf("%s[1] IS NOT NULL AS %s", active, hasActiveCol),
+		fmt.Sprintf("%s[1] AS %s", active, activeLSNCol),
+	)
+	activeCols := []string{lsnCol}
+	var columnAggregates []string
+	for i, col := range dataCols {
+		q := quoteIdentifier(col)
+		materialized, ok := materializedCols[col]
+		if !ok {
+			activeCols = append(activeCols, q)
+			selectCols = append(selectCols, fmt.Sprintf("%s[%d] AS %s", active, len(activeCols), q))
 			continue
 		}
-		selectCols = append(selectCols, "la."+qCol)
-	}
-	if !hardDelete {
-		hasActiveCol := uniqueTrinoAlias("__ingestr_has_active", allColumns)
-		activeLSNCol := uniqueTrinoAlias("__ingestr_active_lsn", allColumns)
-		selectCols = append(selectCols, fmt.Sprintf("act.%s IS NOT NULL AS %s", lsnCol, hasActiveCol))
-		selectCols = append(selectCols, fmt.Sprintf("act.%s AS %s", lsnCol, activeLSNCol))
+		value := uniqueTrinoAlias(fmt.Sprintf("__ingestr_v_%d", i), allColumns)
+		columnAggregates = append(columnAggregates, fmt.Sprintf(
+			"max_by(ROW(%s), %s) FILTER (WHERE %s = false AND NOT COALESCE(contains(%s, %s), false)) AS %s",
+			q, lsnOrder, deletedCol, unchangedArr, escapeString(strings.ToLower(col)), value,
+		))
+		selectCols = append(selectCols, fmt.Sprintf("%s[1] AS %s, %s IS NOT NULL AS %s", value, q, value, materialized))
 	}
 
-	whereClause := ""
+	changes := stagingFQN
+	if len(materializedCols) > 0 {
+		// A change older than the target must not provide the value of a column that a newer one left out.
+		stagedCols := slices.Concat(primaryKeys, dataCols, []string{destination.CDCLSNColumn, destination.CDCDeletedColumn, destination.CDCSyncedAtColumn})
+		for i, col := range stagedCols {
+			stagedCols[i] = "s." + quoteIdentifier(col)
+		}
+		changes = fmt.Sprintf(
+			"(SELECT %s, %s AS %s FROM %s AS s LEFT JOIN %s AS t ON %s WHERE t.%s IS NULL OR s.%s >= t.%s) AS _changes",
+			strings.Join(stagedCols, ", "), unchangedColumnsArray("s"), unchangedArr, stagingFQN, targetFQN, onCondition, lsnCol, lsnCol, lsnCol,
+		)
+	}
+	aggregates := append([]string{
+		fmt.Sprintf("max_by(ROW(%s, %s, %s), ROW(%s, COALESCE(%s, false))) AS %s", lsnCol, deletedCol, syncedAtCol, lsnOrder, deletedCol, latest),
+		fmt.Sprintf("max_by(ROW(%s), %s) FILTER (WHERE %s = false) AS %s", strings.Join(activeCols, ", "), lsnOrder, deletedCol, active),
+	}, columnAggregates...)
+
+	where := ""
 	if incarnationPred != "" {
-		whereClause = " WHERE " + incarnationPred
+		where = " WHERE " + incarnationPred
 	}
 	return fmt.Sprintf(
-		"(WITH %s\nSELECT %s FROM __ingestr_la AS la %s%s)",
-		strings.Join(ctes, ",\n"),
-		strings.Join(selectCols, ", "),
-		strings.Join(joins, " "),
-		whereClause,
+		"(SELECT %s FROM (SELECT %s, %s FROM %s GROUP BY %s) AS _latest%s)",
+		strings.Join(selectCols, ", "), pkList, strings.Join(aggregates, ", "), changes, pkList, where,
 	)
 }
 
