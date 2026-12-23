@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
@@ -148,6 +149,10 @@ func TestRowsToArrowBatchKeepsNestedNulls(t *testing.T) {
 			want: `["{\"k\":1,\"z\":null}","{\"k\":0}","{}",null]`,
 		},
 		{
+			name: "map with NaN key as text", source: arrow.MapOf(arrow.PrimitiveTypes.Float64, i32), target: str,
+			data: `[[{"key":"NaN","value":7},{"key":1,"value":null}]]`, want: `["{\"1\":null,\"NaN\":7}"]`,
+		},
+		{
 			name: "map of lists as text", source: arrow.MapOf(str, arrow.ListOf(i32)), target: str,
 			data: `[[{"key":"k","value":[1,null]},{"key":"z","value":null}]]`, want: `["{\"k\":[1,null],\"z\":null}"]`,
 		},
@@ -239,12 +244,21 @@ func TestHasNullsWithUnknownNullCount(t *testing.T) {
 	assert.False(t, hasNulls(unknown(nil, 3, 0)))
 }
 
-func TestColumnValueKeepsNonFiniteFloatsInText(t *testing.T) {
+func TestColumnValueKeepsValuesJSONRejects(t *testing.T) {
 	t.Parallel()
 
 	assert.Equal(t,
 		[]interface{}{"NaN", "+Inf", 1.5},
 		columnValue([]float64{math.NaN(), math.Inf(1), 1.5}, arrow.BinaryTypes.String))
+
+	inRange := time.Date(2024, 2, 29, 1, 2, 3, 0, time.UTC)
+	assert.Equal(t,
+		[]interface{}{"10000-01-01T00:00:00Z", "-0043-03-15T00:00:00Z", inRange},
+		columnValue([]time.Time{
+			time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(-43, 3, 15, 0, 0, 0, 0, time.UTC),
+			inRange,
+		}, arrow.BinaryTypes.String))
 }
 
 type optionConnection struct {

@@ -179,6 +179,24 @@ func TestDuckDBSourceArrayNulls(t *testing.T) {
 	}
 }
 
+func TestDuckDBSourceArrayEdgeValuesAsText(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+
+	columns := []duckDBArrayColumn{
+		{"nan_key", "MAP(['NaN'::DOUBLE, 1.0::DOUBLE], [7, NULL])", "VARCHAR", `'{"1":null,"NaN":7}'`},
+		{"floats", "['NaN'::DOUBLE, 'infinity'::DOUBLE, NULL]", "VARCHAR", `'["NaN","+Inf",null]'`},
+		{"late_date", "[DATE '10000-01-01', NULL]", "VARCHAR", `'["10000-01-01T00:00:00Z",null]'`},
+		{"infinite_timestamp", "['infinity'::TIMESTAMP]", "VARCHAR", `'["294247-01-10T04:00:54.775807Z"]'`},
+	}
+	destPath := filepath.Join(t.TempDir(), "dest.duckdb")
+	loadDuckDBArrays(t, columns, true, "duckdb:///"+destPath)
+	dest := openDuckDBForTest(t, destPath)
+	defer func() { _ = dest.Close() }()
+	checkDuckDBArrays(t, dest, "main.dest", columns)
+}
+
 func TestDuckDBSourceArrayNullsToFileDestinations(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")

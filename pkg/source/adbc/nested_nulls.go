@@ -228,7 +228,12 @@ func restoreNulls(rv reflect.Value, arr arrow.Array, i int) (interface{}, error)
 			if err != nil {
 				return nil, fmt.Errorf("failed to read map key: %w", err)
 			}
-			value, err := restoreNulls(rv.MapIndex(reflect.ValueOf(key)), a.Items(), j)
+			// Go cannot look up a NaN key in rv, so read the value by position.
+			item, err := arreflect.AtAny(a.Items(), j)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read map value: %w", err)
+			}
+			value, err := restoreNulls(reflect.ValueOf(item), a.Items(), j)
 			if err != nil {
 				return nil, err
 			}

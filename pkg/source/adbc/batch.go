@@ -162,6 +162,10 @@ func jsonValue(v interface{}) interface{} {
 		if math.IsNaN(val) || math.IsInf(val, 0) {
 			return fmt.Sprint(val)
 		}
+	case time.Time:
+		if year := val.Year(); year < 0 || year > 9999 {
+			return val.Format(time.RFC3339Nano)
+		}
 	case decimal128.Num, decimal256.Num:
 		return fmt.Sprint(val)
 	}
