@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/pkg/destination/trino"
 	"github.com/bruin-data/ingestr/pkg/pipeline"
 	_ "github.com/bruin-data/ingestr/pkg/source/jsonl"
 	"github.com/stretchr/testify/require"
@@ -23,20 +24,15 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
-// TestTrinoReplaceWithoutCreateOrReplace covers replace on the PostgreSQL and memory connectors, which
-// have no CREATE OR REPLACE TABLE. PostgreSQL also can't rename across schemas.
-func TestTrinoReplaceWithoutCreateOrReplace(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping Trino replace integration test in short mode")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
-	defer cancel()
+// startTrinoPostgresContainer starts Trino with a memory catalog and a PostgreSQL catalog named pg.
+func startTrinoPostgresContainer(t *testing.T, ctx context.Context) (address string, db *sql.DB, postgres testcontainers.Container) {
+	t.Helper()
 
 	testNetwork, err := network.New(ctx)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = testNetwork.Remove(context.Background()) })
 
-	postgres, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+	postgres, err = testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:          "postgres:16-alpine",
 			Env:            map[string]string{"POSTGRES_PASSWORD": "testpass"},
@@ -53,6 +49,7 @@ func TestTrinoReplaceWithoutCreateOrReplace(t *testing.T) {
 	trinoContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:        "trinodb/trino:483",
+			Env:          map[string]string{"JAVA_TOOL_OPTIONS": trino.TrinoJavaOptions},
 			ExposedPorts: []string{"8080/tcp"},
 			Networks:     []string{testNetwork.Name},
 			Files: []testcontainers.ContainerFile{{
@@ -75,9 +72,24 @@ connection-password=testpass
 	require.NoError(t, err)
 	port, err := trinoContainer.MappedPort(ctx, "8080/tcp")
 	require.NoError(t, err)
-	db, err := sql.Open("trino", fmt.Sprintf("http://test@%s:%s", host, port.Port()))
+	address = host + ":" + port.Port()
+	db, err = sql.Open("trino", "http://test@"+address)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
+
+	return address, db, postgres
+}
+
+// TestTrinoReplaceWithoutCreateOrReplace covers replace on the PostgreSQL and memory connectors, which
+// have no CREATE OR REPLACE TABLE. PostgreSQL also can't rename across schemas.
+func TestTrinoReplaceWithoutCreateOrReplace(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Trino replace integration test in short mode")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+	defer cancel()
+
+	address, db, postgres := startTrinoPostgresContainer(t, ctx)
 
 	exec := func(t *testing.T, statement string) {
 		t.Helper()
@@ -101,20 +113,39 @@ connection-password=testpass
 
 	for _, catalog := range []string{"pg", "memory"} {
 		t.Run(catalog, func(t *testing.T) {
-			load := func(t *testing.T, table string, strategy config.IncrementalStrategy, stagingDataset string, lines ...string) error {
+			t.Run("parallel inserts", func(t *testing.T) {
+				rows := numberedRows(20_000)
+				for _, primaryKeys := range [][]string{nil, {"id"}} {
+					cfg := sizeTestConfig(t, fmt.Sprintf("trino://test@%s/%s/default", address, catalog), "parallel.rows", config.StrategyReplace, rows)
+					cfg.PrimaryKeys = primaryKeys
+					cfg.DestinationParallelism = 6
+					cfg.LoaderFileSize = 500
+					require.NoError(t, pipeline.New(cfg).Run(ctx))
+					requirePayloads(t, ctx, db, catalog+".parallel.rows", rows)
+				}
+			})
+
+			loadKeyed := func(t *testing.T, table string, strategy config.IncrementalStrategy, stagingDataset string, primaryKeys []string, incrementalKey string, lines ...string) error {
 				t.Helper()
 				source := filepath.Join(t.TempDir(), "rows.jsonl")
 				require.NoError(t, os.WriteFile(source, []byte(strings.Join(lines, "\n")+"\n"), 0o600))
 				return pipeline.New(&config.IngestConfig{
 					SourceURI:           "jsonl://" + source,
 					SourceTable:         "rows",
-					DestURI:             fmt.Sprintf("trino://test@%s:%s/%s/default", host, port.Port(), catalog),
+					DestURI:             fmt.Sprintf("trino://test@%s/%s/default", address, catalog),
 					DestTable:           table,
 					IncrementalStrategy: strategy,
 					StagingDataset:      stagingDataset,
+					PrimaryKeys:         primaryKeys,
+					IncrementalKey:      incrementalKey,
+					SchemaNaming:        "direct",
 					NoLoadTimestamp:     true,
 					NoRunID:             true,
 				}).Run(ctx)
+			}
+			load := func(t *testing.T, table string, strategy config.IncrementalStrategy, stagingDataset string, lines ...string) error {
+				t.Helper()
+				return loadKeyed(t, table, strategy, stagingDataset, nil, "", lines...)
 			}
 			rows := func(t *testing.T, table string) []string {
 				t.Helper()
@@ -167,6 +198,45 @@ connection-password=testpass
 				})
 			}
 
+			t.Run("primary key", func(t *testing.T) {
+				// 150 filler rows put the duplicates of a key in different INSERT statements.
+				filler := func(first int) (lines []string) {
+					for i := range 150 {
+						lines = append(lines, fmt.Sprintf(`{"tenant":9,"id":%d,"ver":1,"val":"filler"}`, first+i))
+					}
+					return lines
+				}
+				batch := append([]string{
+					`{"tenant":1,"id":1,"ver":3,"val":"latest"}`,
+					`{"tenant":1,"id":2,"ver":null,"val":"null"}`,
+					`{"tenant":2,"id":1,"ver":1,"val":"other tenant"}`,
+					`{"tenant":null,"id":1,"ver":1,"val":"old null tenant"}`,
+				}, filler(100)...)
+				batch = append(batch,
+					`{"tenant":1,"id":1,"ver":2,"val":"stale"}`,
+					`{"tenant":1,"id":2,"ver":-1,"val":"set"}`,
+					`{"tenant":null,"id":1,"ver":2,"val":"new null tenant"}`,
+				)
+				want := []string{"1|1|3|latest", "1|2|-1|set", "2|1|1|other tenant", "NULL|1|2|new null tenant"}
+				got := func(table string) []string {
+					return query(t, fmt.Sprintf(`SELECT concat_ws('|', coalesce(CAST(tenant AS VARCHAR), 'NULL'), CAST(id AS VARCHAR), CAST(ver AS VARCHAR), val)
+FROM %s.%s WHERE val <> 'filler' ORDER BY tenant, id`, catalog, table))
+				}
+
+				exec(t, fmt.Sprintf("DROP TABLE IF EXISTS %s.shop.orders", catalog))
+				for range 2 {
+					require.NoError(t, loadKeyed(t, "shop.orders", config.StrategyReplace, "", []string{"tenant", "id"}, "ver", batch...))
+					require.Equal(t, want, got("shop.orders"))
+					require.Equal(t, []string{"154"}, query(t, fmt.Sprintf("SELECT CAST(count(*) AS VARCHAR) FROM %s.shop.orders", catalog)))
+					require.Equal(t, []string{"orders"}, tables(t, "shop"))
+				}
+
+				exec(t, fmt.Sprintf("DROP TABLE %s.shop.orders", catalog))
+				require.NoError(t, loadKeyed(t, "shop.orders", config.StrategyReplace, "", []string{"id"}, "",
+					`{"id":1,"__bruin_dedup_rn":7}`, `{"id":1,"__bruin_dedup_rn":7}`, `{"id":2,"__bruin_dedup_rn":8}`))
+				require.Equal(t, []string{`{"__bruin_dedup_rn":7,"id":1}`, `{"__bruin_dedup_rn":8,"id":2}`}, rows(t, "shop.orders"))
+			})
+
 			t.Run("interrupted swap", func(t *testing.T) {
 				interrupt := func() {
 					exec(t, fmt.Sprintf("DROP TABLE IF EXISTS %s.shop.orders", catalog))
@@ -187,6 +257,23 @@ connection-password=testpass
 		})
 	}
 
+	t.Run("PostgreSQL merge after replace", func(t *testing.T) {
+		load := func(strategy config.IncrementalStrategy, line string) error {
+			source := filepath.Join(t.TempDir(), "rows.jsonl")
+			require.NoError(t, os.WriteFile(source, []byte(line+"\n"), 0o600))
+			return pipeline.New(&config.IngestConfig{
+				SourceURI: "jsonl://" + source, SourceTable: "rows",
+				DestURI: fmt.Sprintf("trino://test@%s/pg/default", address), DestTable: "shop.keyed",
+				IncrementalStrategy: strategy, PrimaryKeys: []string{"id"}, NoLoadTimestamp: true, NoRunID: true,
+			}).Run(ctx)
+		}
+		require.NoError(t, load(config.StrategyReplace, `{"id":1,"val":"a"}`))
+		require.ErrorContains(t, load(config.StrategyMerge, `{"id":1,"val":"b"}`), `add a primary key on ("id") to "pg"."shop"."keyed"`)
+		exec(t, `CALL pg.system.execute(query => 'ALTER TABLE shop.keyed ADD PRIMARY KEY (id)')`)
+		require.NoError(t, load(config.StrategyMerge, `{"id":1,"val":"b"}`))
+		require.Equal(t, []string{"1 b"}, query(t, "SELECT concat_ws(' ', CAST(id AS VARCHAR), val) FROM pg.shop.keyed"))
+	})
+
 	t.Run("PostgreSQL view on the target", func(t *testing.T) {
 		exec(t, "CREATE TABLE pg.shop.viewed AS SELECT BIGINT '1' AS id")
 		psql := func(statement string) {
@@ -200,7 +287,7 @@ connection-password=testpass
 		require.NoError(t, os.WriteFile(source, []byte(`{"id":2}`+"\n"), 0o600))
 		cfg := &config.IngestConfig{
 			SourceURI: "jsonl://" + source, SourceTable: "rows",
-			DestURI: fmt.Sprintf("trino://test@%s:%s/pg/default", host, port.Port()), DestTable: "shop.viewed",
+			DestURI: fmt.Sprintf("trino://test@%s/pg/default", address), DestTable: "shop.viewed",
 			IncrementalStrategy: config.StrategyReplace, NoLoadTimestamp: true, NoRunID: true,
 		}
 		for range 2 {

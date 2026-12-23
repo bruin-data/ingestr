@@ -5,15 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
@@ -37,6 +36,10 @@ type TrinoDestination struct {
 	atomicJournalTTL        time.Duration
 	atomicJournalRenewIv    time.Duration
 	atomicOrphanMaxAge      time.Duration
+	maxQueryLength          atomic.Int64
+	insertSlotsOnce         sync.Once
+	insertSlots             chan struct{}
+	connectorNames          sync.Map
 	beforeAtomicPublishStep func(step int, targetTable string) error
 }
 
@@ -223,10 +226,7 @@ func (d *TrinoDestination) WriteParallel(ctx context.Context, records <-chan sou
 	return d.writeBatch(ctx, records, opts)
 }
 
-const (
-	maxRowsPerInsert         = 100
-	trinoMaxDecimalPrecision = 38
-)
+const trinoMaxDecimalPrecision = 38
 
 func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source.RecordBatchResult, opts destination.WriteOptions) error {
 	config.Debug("[TRINO] Starting write to %s", opts.Table)
@@ -263,88 +263,40 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 		return err
 	}
 
-	var totalRows int64
-	batchNum := 0
-
-	for result := range records {
-		batchNum++
-		if result.Err != nil {
-			return result.Err
-		}
-
-		record := result.Batch
-		if record == nil {
-			continue
-		}
-
-		numRows := record.NumRows()
-		numCols := record.NumCols()
-
-		if numRows == 0 {
-			record.Release()
-			continue
-		}
-
-		config.Debug("[TRINO] Batch %d: received %d rows, %d cols", batchNum, numRows, numCols)
-
-		startBatch := time.Now()
-
-		columns := make([]string, numCols)
-		for i := int64(0); i < numCols; i++ {
-			columns[i] = record.ColumnName(int(i))
-		}
-
-		for chunkStart := int64(0); chunkStart < numRows; chunkStart += maxRowsPerInsert {
-			chunkEnd := chunkStart + maxRowsPerInsert
-			if chunkEnd > numRows {
-				chunkEnd = numRows
+	writer := d.newInsertWriter(ctx, catalog, qualifyTrinoTable(catalog, schemaName, tableName), uuidColumns, opts)
+	if guardPred != "" {
+		writer.reserve = insertGuardReserve
+		writer.guard = func(ctx context.Context) (string, error) {
+			// The snapshot is read before the lease check so a successor that commits after this
+			// writer's last check aborts the insert instead of having stale rows appended to it.
+			snapGuard, err := d.trinoSnapshotAbortGuard(ctx, guardMeta)
+			if err != nil {
+				return "", err
 			}
-
-			insertSQL := buildInsertSQLWithValues(catalog, schemaName, tableName, columns, uuidColumns, record, int(chunkStart), int(chunkEnd), d.jsonType)
-			if guardPred != "" {
-				// The snapshot is read before the lease check so a successor that commits after this
-				// writer's last check aborts the insert instead of having stale rows appended to it.
-				chunkPred := guardPred
-				snapGuard, err := d.trinoSnapshotAbortGuard(ctx, guardMeta)
-				if err != nil {
-					record.Release()
-					return err
-				}
-				if snapGuard != "" {
-					chunkPred += " AND " + snapGuard
-				}
-				if err := source.ConnectorLeaseLoss(ctx); err != nil {
-					record.Release()
-					return err
-				}
-				if err := verifyLocks(); err != nil {
-					record.Release()
-					return err
-				}
-				insertSQL = buildGuardedInsertSQLWithValues(catalog, schemaName, tableName, columns, uuidColumns, record, int(chunkStart), int(chunkEnd), d.jsonType, chunkPred)
-				if d.beforeGuardedAppend != nil {
-					d.beforeGuardedAppend()
-				}
+			if err := source.ConnectorLeaseLoss(ctx); err != nil {
+				return "", err
 			}
-
-			if _, err := d.db.ExecContext(ctx, insertSQL); err != nil {
-				config.LogFailedQuery(insertSQL, err)
-				record.Release()
-				if guardPred != "" && strings.Contains(err.Error(), trinoCDCIncarnationGuardSentinel) {
-					if incErr := d.checkCDCIncarnation(ctx, opts.Table, opts.CDCExpectedIncarnation); incErr != nil {
-						return incErr
-					}
-					return fmt.Errorf("trino CDC target %q snapshot changed concurrently before append: %w", opts.Table, err)
-				}
-				return fmt.Errorf("failed to insert batch %d chunk %d-%d: %w", batchNum, chunkStart, chunkEnd, err)
+			if err := verifyLocks(); err != nil {
+				return "", err
 			}
+			if d.beforeGuardedAppend != nil {
+				d.beforeGuardedAppend()
+			}
+			if snapGuard == "" {
+				return guardPred, nil
+			}
+			return guardPred + " AND " + snapGuard, nil
 		}
-
-		record.Release()
-		totalRows += numRows
-
-		rate := float64(numRows) / time.Since(startBatch).Seconds()
-		config.Debug("[TRINO] Batch %d: %d rows in %v (%.0f rows/sec)", batchNum, numRows, time.Since(startBatch), rate)
+	}
+	totalRows, err := writer.write(records)
+	if err != nil {
+		if guardPred != "" && strings.Contains(err.Error(), trinoCDCIncarnationGuardSentinel) {
+			if incErr := d.checkCDCIncarnation(ctx, opts.Table, opts.CDCExpectedIncarnation); incErr != nil {
+				return incErr
+			}
+			return fmt.Errorf("trino CDC target %q snapshot changed concurrently before append: %w", opts.Table, err)
+		}
+		return err
 	}
 
 	if guardPred != "" && totalRows > 0 {
@@ -1215,6 +1167,9 @@ func (d *TrinoDestination) MergeTable(ctx context.Context, opts destination.Merg
 		return d.mergeCDC(ctx, opts)
 	}
 	if opts.CDCExpectedIncarnation == "" {
+		if opts.TargetEmpty {
+			return d.insertDeduplicated(ctx, opts)
+		}
 		return d.mergeTableLocked(ctx, opts, "", nil)
 	}
 
@@ -1290,24 +1245,6 @@ func (d *TrinoDestination) mergeTableLocked(
 		insertVals = append(insertVals, fmt.Sprintf("s.%s", quoteIdentifier(col)))
 	}
 
-	quotedPKsForPartition := make([]string, len(opts.PrimaryKeys))
-	for i, pk := range opts.PrimaryKeys {
-		quotedPKsForPartition[i] = quoteIdentifier(pk)
-	}
-	dedupWhere := "__bruin_dedup_rn = 1"
-	if incarnationPred != "" {
-		dedupWhere += " AND " + incarnationPred
-	}
-	dedupSource := fmt.Sprintf(
-		`(SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s%s) AS __bruin_dedup_rn FROM %s) AS _numbered WHERE %s)`,
-		strings.Join(insertCols, ", "),
-		strings.Join(insertCols, ", "),
-		strings.Join(quotedPKsForPartition, ", "),
-		mergeDedupOrderBy(opts, d.jsonType),
-		stagingFQN,
-		dedupWhere,
-	)
-
 	mergeSQL := fmt.Sprintf(
 		`MERGE INTO %s AS t
 USING %s AS s
@@ -1315,7 +1252,7 @@ ON %s
 WHEN MATCHED THEN UPDATE SET %s
 WHEN NOT MATCHED THEN INSERT (%s) VALUES (%s)`,
 		targetFQN,
-		dedupSource,
+		"("+buildDedupSelect(opts, d.jsonType, stagingFQN, incarnationPred)+")",
 		destination.MergeJoinCondition(strings.Join(onConditions, " AND "), opts.IncrementalPredicate),
 		strings.Join(updateSets, ", "),
 		strings.Join(insertCols, ", "),
@@ -1326,6 +1263,9 @@ WHEN NOT MATCHED THEN INSERT (%s) VALUES (%s)`,
 
 	if _, err := d.db.ExecContext(ctx, mergeSQL); err != nil {
 		config.LogFailedQuery(mergeSQL, err)
+		if strings.Contains(err.Error(), "without primary keys") {
+			return fmt.Errorf("failed to merge tables: %w; add a primary key on (%s) to %s in its database and rerun, since tables created by ingestr through Trino, including by replace, have none", err, strings.Join(quoteColumns(opts.PrimaryKeys), ", "), targetFQN)
+		}
 		return fmt.Errorf("failed to merge tables: %w", err)
 	}
 	if verifyLocks != nil {
@@ -1370,6 +1310,41 @@ func mergeKeyCondition(quotedKey string, nullable bool) string {
 	return fmt.Sprintf(
 		"IF(t.%[1]s IS NULL, ARRAY[], ARRAY[t.%[1]s]) = IF(s.%[1]s IS NULL, ARRAY[], ARRAY[s.%[1]s]) AND t.%[1]s IS NOT DISTINCT FROM s.%[1]s",
 		quotedKey,
+	)
+}
+
+// insertDeduplicated fills an empty target. Many connectors can't MERGE, or only into some tables.
+func (d *TrinoDestination) insertDeduplicated(ctx context.Context, opts destination.MergeOptions) error {
+	start := time.Now()
+	insertSQL := fmt.Sprintf(
+		"INSERT INTO %s (%s)\n%s",
+		qualifyTrinoTable(d.parseTableName(opts.TargetTable)),
+		strings.Join(quoteColumns(opts.Columns), ", "),
+		buildDedupSelect(opts, d.jsonType, qualifyTrinoTable(d.parseTableName(opts.StagingTable)), ""),
+	)
+	config.Debug("[TRINO DEDUP] Executing: %s", insertSQL)
+	if _, err := d.db.ExecContext(ctx, insertSQL); err != nil {
+		config.LogFailedQuery(insertSQL, err)
+		return fmt.Errorf("failed to insert deduplicated rows: %w", err)
+	}
+	config.Debug("[TRINO DEDUP] Insert completed in %v", time.Since(start))
+	return nil
+}
+
+// buildDedupSelect keeps one staged row per primary key.
+func buildDedupSelect(opts destination.MergeOptions, jsonType jsonTypeMode, stagingFQN, extraPred string) string {
+	rank := "__bruin_dedup_rn"
+	for i := 1; slices.ContainsFunc(opts.Columns, func(col string) bool { return strings.EqualFold(col, rank) }); i++ {
+		rank = fmt.Sprintf("__bruin_dedup_rn_%d", i)
+	}
+	where := rank + " = 1"
+	if extraPred != "" {
+		where += " AND " + extraPred
+	}
+	cols := strings.Join(quoteColumns(opts.Columns), ", ")
+	return fmt.Sprintf(
+		"SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s%s) AS %s FROM %s) AS _numbered WHERE %s",
+		cols, cols, strings.Join(quoteColumns(opts.PrimaryKeys), ", "), mergeDedupOrderBy(opts, jsonType), rank, stagingFQN, where,
 	)
 }
 
@@ -1828,52 +1803,6 @@ func buildCreateTableSQLWithOptions(catalog, schemaName, table string, columns [
 	return sqlStr
 }
 
-func buildInsertSQLWithValues(catalog, schemaName, table string, columns []string, uuidColumns map[string]bool, record arrow.RecordBatch, startRow, endRow int, jsonType jsonTypeMode) string {
-	quotedCols := make([]string, len(columns))
-	for i, col := range columns {
-		quotedCols[i] = quoteIdentifier(col)
-	}
-
-	var rows []string
-	for rowIdx := startRow; rowIdx < endRow; rowIdx++ {
-		var values []string
-		for colIdx := 0; colIdx < len(columns); colIdx++ {
-			values = append(values, formatValueForSQL(record.Column(colIdx), rowIdx, jsonType, uuidColumns[strings.ToLower(columns[colIdx])]))
-		}
-		rows = append(rows, "("+strings.Join(values, ", ")+")")
-	}
-
-	return fmt.Sprintf("INSERT INTO %s.%s.%s (%s) VALUES %s",
-		quoteIdentifier(catalog), quoteIdentifier(schemaName), quoteIdentifier(table),
-		strings.Join(quotedCols, ", "),
-		strings.Join(rows, ", "))
-}
-
-// buildGuardedInsertSQLWithValues appends rows only while guardPred holds; otherwise the statement
-// aborts with the incarnation guard sentinel instead of writing into a replaced table.
-func buildGuardedInsertSQLWithValues(catalog, schemaName, table string, columns []string, uuidColumns map[string]bool, record arrow.RecordBatch, startRow, endRow int, jsonType jsonTypeMode, guardPred string) string {
-	quotedCols := quoteColumns(columns)
-	rows := make([]string, 0, endRow-startRow)
-	for rowIdx := startRow; rowIdx < endRow; rowIdx++ {
-		values := make([]string, len(columns))
-		for colIdx := range columns {
-			values[colIdx] = formatValueForSQL(record.Column(colIdx), rowIdx, jsonType, uuidColumns[strings.ToLower(columns[colIdx])])
-		}
-		rows = append(rows, "("+strings.Join(values, ", ")+")")
-	}
-	colList := strings.Join(quotedCols, ", ")
-	return fmt.Sprintf(
-		"INSERT INTO %s (%s)\nSELECT %s FROM (VALUES %s) AS __ingestr_rows (%s)\nWHERE CASE WHEN %s THEN TRUE ELSE %s END",
-		qualifyTrinoTable(catalog, schemaName, table),
-		colList,
-		colList,
-		strings.Join(rows, ", "),
-		colList,
-		guardPred,
-		trinoInlineGuardAbortExpr(),
-	)
-}
-
 // uuidTargetColumns returns the lowercased names of the UUID source columns whose target column is
 // UUID or ARRAY(UUID). UUIDs travel as Arrow strings, so the type has to come from the schemas; the
 // target is checked because an existing table may store them as VARCHAR.
@@ -1905,165 +1834,6 @@ func (d *TrinoDestination) uuidTargetColumns(ctx context.Context, catalog, schem
 
 func isUUIDColumn(col schema.Column) bool {
 	return col.DataType == schema.TypeUUID || (col.DataType == schema.TypeArray && col.ArrayType == schema.TypeUUID)
-}
-
-func formatValueForSQL(arr arrow.Array, idx int, jsonType jsonTypeMode, isUUID bool) string {
-	if arr.IsNull(idx) {
-		return castNull(arr.DataType(), jsonType, isUUID)
-	}
-
-	switch a := arr.(type) {
-	case *array.Boolean:
-		if a.Value(idx) {
-			return "TRUE"
-		}
-		return "FALSE"
-	case *array.Int8:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Int16:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Int32:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Int64:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Uint8:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Uint16:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Uint32:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Uint64:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Float32:
-		return formatFloat(float64(a.Value(idx)), 32)
-	case *array.Float64:
-		return formatFloat(a.Value(idx), 64)
-	case *array.String:
-		return formatString(a.Value(idx), isUUID)
-	case *array.LargeString:
-		return formatString(a.Value(idx), isUUID)
-	case *array.Binary:
-		return fmt.Sprintf("X'%x'", a.Value(idx))
-	case *array.Date32:
-		return fmt.Sprintf("DATE '%s'", a.Value(idx).ToTime().Format("2006-01-02"))
-	case *array.Date64:
-		return fmt.Sprintf("DATE '%s'", a.Value(idx).ToTime().Format("2006-01-02"))
-	case *array.Time64:
-		micros := int64(a.Value(idx))
-		t := time.Duration(micros) * time.Microsecond
-		hours := int(t.Hours())
-		minutes := int(t.Minutes()) % 60
-		seconds := int(t.Seconds()) % 60
-		microseconds := micros % 1000000
-		return fmt.Sprintf("TIME '%02d:%02d:%02d.%06d'", hours, minutes, seconds, microseconds)
-	case *array.Timestamp:
-		ts := a.Value(idx)
-		t := ts.ToTime(arrow.Microsecond)
-		if a.DataType().(*arrow.TimestampType).TimeZone != "" {
-			return fmt.Sprintf("TIMESTAMP '%s'", t.UTC().Format("2006-01-02 15:04:05.000000 UTC"))
-		}
-		return fmt.Sprintf("TIMESTAMP '%s'", t.Format("2006-01-02 15:04:05.000000"))
-	case *array.Decimal128:
-		v := a.Value(idx)
-		dt := a.DataType().(*arrow.Decimal128Type)
-		return fmt.Sprintf("DECIMAL '%s'", v.ToString(dt.Scale))
-	case *array.Decimal256:
-		v := a.Value(idx)
-		dt := a.DataType().(*arrow.Decimal256Type)
-		return fmt.Sprintf("DECIMAL '%s'", v.ToString(dt.Scale))
-	case array.ExtensionArray:
-		extType := a.ExtensionType()
-		if extType.ExtensionName() == "json" {
-			storage := a.Storage()
-			if strArr, ok := storage.(*array.String); ok {
-				value := escapeString(strArr.Value(idx))
-				if jsonType.normalized() == jsonTypeVariant {
-					return fmt.Sprintf("CAST(JSON %s AS VARIANT)", value)
-				}
-				return value
-			}
-		}
-		storage := a.Storage()
-		return formatValueForSQL(storage, idx, jsonType, isUUID)
-	case *array.List:
-		start, end := a.ValueOffsets(idx)
-		listValues := a.ListValues()
-		var elements []string
-		for i := int(start); i < int(end); i++ {
-			elements = append(elements, formatValueForSQL(listValues, i, jsonType, isUUID))
-		}
-		return "ARRAY[" + strings.Join(elements, ", ") + "]"
-	default:
-		return escapeString(fmt.Sprintf("%v", arr))
-	}
-}
-
-func formatFloat(v float64, bitSize int) string {
-	switch {
-	case math.IsNaN(v):
-		return "nan()"
-	case math.IsInf(v, 1):
-		return "infinity()"
-	case math.IsInf(v, -1):
-		return "-infinity()"
-	default:
-		return strconv.FormatFloat(v, 'g', -1, bitSize)
-	}
-}
-
-func formatString(v string, isUUID bool) string {
-	if isUUID {
-		return "UUID " + escapeString(v)
-	}
-	return escapeString(v)
-}
-
-func castNull(dt arrow.DataType, jsonType jsonTypeMode, isUUID bool) string {
-	return fmt.Sprintf("CAST(NULL AS %s)", literalType(dt, jsonType, isUUID))
-}
-
-// literalType returns the Trino type of the literals formatValueForSQL emits for dt, so that NULLs
-// share a type with the other rows in a VALUES list.
-func literalType(dt arrow.DataType, jsonType jsonTypeMode, isUUID bool) string {
-	switch t := dt.(type) {
-	case *arrow.ListType:
-		return fmt.Sprintf("ARRAY(%s)", literalType(t.Elem(), jsonType, isUUID))
-	case arrow.DecimalType:
-		return fmt.Sprintf("DECIMAL(%d,%d)", min(t.GetPrecision(), trinoMaxDecimalPrecision), t.GetScale())
-	case *arrow.TimestampType:
-		if t.TimeZone != "" {
-			return "TIMESTAMP(6) WITH TIME ZONE"
-		}
-		return "TIMESTAMP"
-	case arrow.ExtensionType:
-		if t.ExtensionName() != schema.JSONExtensionName {
-			return literalType(t.StorageType(), jsonType, isUUID)
-		}
-		if jsonType.normalized() == jsonTypeVariant {
-			return "VARIANT"
-		}
-		return "VARCHAR"
-	}
-
-	switch dt.ID() {
-	case arrow.INT8, arrow.INT16, arrow.INT32, arrow.INT64, arrow.UINT8, arrow.UINT16, arrow.UINT32, arrow.UINT64:
-		return "BIGINT"
-	case arrow.FLOAT32, arrow.FLOAT64:
-		return "DOUBLE"
-	case arrow.BOOL:
-		return "BOOLEAN"
-	case arrow.DATE32, arrow.DATE64:
-		return "DATE"
-	case arrow.TIME64:
-		return "TIME"
-	case arrow.BINARY:
-		return "VARBINARY"
-	default:
-		if isUUID {
-			return "UUID"
-		}
-		return "VARCHAR"
-	}
 }
 
 func escapeString(s string) string {

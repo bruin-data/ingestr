@@ -3,10 +3,11 @@ package trino
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/base64"
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -422,7 +423,7 @@ func rowsToArrowRecordBatch(rows *sql.Rows, arrowSchema *arrow.Schema, columns [
 				for _, b := range builders {
 					b.Release()
 				}
-				return nil, 0, fmt.Errorf("failed to read column %s: %w", columns[i].Name, err)
+				return nil, 0, fmt.Errorf("failed to convert column %q: %w", columns[i].Name, err)
 			}
 			arrowconv.AppendValue(builders[i], converted)
 			if maxBatchBytes > 0 {
@@ -439,18 +440,20 @@ func rowsToArrowRecordBatch(rows *sql.Rows, arrowSchema *arrow.Schema, columns [
 		}
 	}
 
-	if rowCount == 0 {
-		for _, b := range builders {
-			b.Release()
-		}
-		return nil, 0, nil
-	}
-
+	// Next also returns false on a read error, so check Err before treating an
+	// empty batch as the end of the data.
 	if err := rows.Err(); err != nil {
 		for _, b := range builders {
 			b.Release()
 		}
 		return nil, 0, fmt.Errorf("error iterating rows: %w", err)
+	}
+
+	if rowCount == 0 {
+		for _, b := range builders {
+			b.Release()
+		}
+		return nil, 0, nil
 	}
 
 	arrays := make([]arrow.Array, len(builders))
@@ -490,78 +493,84 @@ func convertValue(val interface{}, col schema.Column) (interface{}, error) {
 		}
 		return v, nil
 	case []interface{}:
-		return convertSlice(v, col.ArrayType), nil
+		// ROW values are slices too, but they load as JSON text.
+		if col.DataType != schema.TypeArray {
+			return v, nil
+		}
+		return convertSlice(v, col.ArrayType)
 	default:
 		return val, nil
 	}
 }
 
-// convertSlice converts []interface{} from the Trino driver to a typed Go slice.
-// Null elements become zero values (false/0/0.0/"") since arrowconv's typed-slice
-// paths do not support per-element nullability.
-func convertSlice(vs []interface{}, elemType schema.DataType) interface{} {
+// convertSlice converts the elements of a Trino array for arrowconv. The driver
+// converts scalar columns itself but returns array elements as raw JSON values,
+// so types whose JSON form is ambiguous are decoded here. NULL elements stay nil.
+func convertSlice(vs []interface{}, elemType schema.DataType) ([]interface{}, error) {
+	var decode func(string) (interface{}, error)
 	switch elemType {
-	case schema.TypeBoolean:
-		out := make([]bool, len(vs))
-		for i, v := range vs {
-			if v == nil {
-				continue
-			}
-			if b, ok := v.(bool); ok {
-				out[i] = b
-			}
-		}
-		return out
-	case schema.TypeInt16, schema.TypeInt32, schema.TypeInt64:
-		out := make([]int64, len(vs))
-		for i, v := range vs {
-			if v == nil {
-				continue
-			}
-			switch x := v.(type) {
-			case float64:
-				out[i] = int64(x)
-			case int64:
-				out[i] = x
-			case int:
-				out[i] = int64(x)
-			case json.Number:
-				if n, err := x.Int64(); err == nil {
-					out[i] = n
-				}
-			}
-		}
-		return out
-	case schema.TypeFloat32, schema.TypeFloat64:
-		out := make([]float64, len(vs))
-		for i, v := range vs {
-			if v == nil {
-				continue
-			}
-			switch x := v.(type) {
-			case float64:
-				out[i] = x
-			case json.Number:
-				if f, err := x.Float64(); err == nil {
-					out[i] = f
-				}
-			}
-		}
-		return out
+	case schema.TypeBinary:
+		decode = func(s string) (interface{}, error) { return base64.StdEncoding.DecodeString(s) }
+	case schema.TypeDate, schema.TypeTime, schema.TypeTimestamp, schema.TypeTimestampTZ:
+		decode = func(s string) (interface{}, error) { return parseTemporal(s, elemType) }
 	default:
-		out := make([]string, len(vs))
-		for i, v := range vs {
-			if v == nil {
-				continue
-			}
-			if s, ok := v.(string); ok {
-				out[i] = s
-			} else {
-				out[i] = fmt.Sprintf("%v", v)
-			}
-		}
-		return out
+		return vs, nil
 	}
+
+	out := make([]interface{}, len(vs))
+	for i, v := range vs {
+		s, ok := v.(string)
+		if !ok {
+			out[i] = v
+			continue
+		}
+		decoded, err := decode(s)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode array element %q: %w", s, err)
+		}
+		out[i] = decoded
+	}
+	return out, nil
+}
+
+func parseTemporal(s string, dataType schema.DataType) (time.Time, error) {
+	switch dataType {
+	case schema.TypeDate:
+		return time.Parse("2006-01-02", s)
+	case schema.TypeTime:
+		if t, err := time.Parse("15:04:05", s); err == nil {
+			return t, nil
+		}
+		return time.Parse("15:04:05-07:00", s)
+	case schema.TypeTimestampTZ:
+		// The zone is either an offset ("+05:30") or a region ("Europe/Berlin").
+		idx := strings.LastIndexByte(s, ' ')
+		if idx >= 0 && !strings.HasPrefix(s[idx+1:], "+") && !strings.HasPrefix(s[idx+1:], "-") {
+			loc, err := loadLocation(s[idx+1:])
+			if err != nil {
+				return time.Time{}, err
+			}
+			return time.ParseInLocation("2006-01-02 15:04:05", s[:idx], loc)
+		}
+		return time.Parse("2006-01-02 15:04:05 -07:00", s)
+	default:
+		return time.Parse("2006-01-02 15:04:05", s)
+	}
+}
+
+// locations caches time.LoadLocation, which reads the zone file on every call.
+var locations sync.Map
+
+func loadLocation(name string) (*time.Location, error) {
+	if loc, ok := locations.Load(name); ok {
+		return loc.(*time.Location), nil
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, err
+	}
+	locations.Store(name, loc)
+	return loc, nil
 }
 
 func parseTrinoURI(uri string) (dsn, catalog, schemaName string, err error) {

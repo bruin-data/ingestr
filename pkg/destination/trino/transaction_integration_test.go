@@ -97,7 +97,7 @@ func TestDeleteInsertStrategyHiveTransaction(t *testing.T) {
 	trinoContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:        "trinodb/trino:483",
-			Env:          map[string]string{"TZ": "America/New_York"},
+			Env:          map[string]string{"TZ": "America/New_York", "JAVA_TOOL_OPTIONS": TrinoJavaOptions},
 			ExposedPorts: []string{"8080/tcp"},
 			Networks:     []string{testNetwork.Name},
 			Files: []testcontainers.ContainerFile{
@@ -249,6 +249,8 @@ func TestDeleteInsertStrategyHiveTransaction(t *testing.T) {
 	require.NoError(t, err)
 	_, err = sourceDB.ExecContext(ctx, "INSERT INTO events VALUES (30, 'materialized', 2)")
 	require.NoError(t, err)
+	_, err = sourceDB.ExecContext(ctx, "CREATE TABLE versions AS SELECT * FROM (VALUES (1::BIGINT, 'latest', 3::BIGINT), (1, 'stale', 2), (2, 'only', 1), (1, 'unknown', NULL)) AS v (id, value, partition_id)")
+	require.NoError(t, err)
 	require.NoError(t, sourceDB.Close())
 
 	require.NoError(t, dest.Exec(ctx, "CREATE TABLE hive.ingestr_it.materialized_target (id BIGINT, value VARCHAR, partition_id BIGINT) WITH (format = 'ORC', partitioned_by = ARRAY['partition_id'])"))
@@ -297,6 +299,24 @@ func TestDeleteInsertStrategyHiveTransaction(t *testing.T) {
 		  AND table_name LIKE 'ingestr_it__materialized_target_di_%'
 	`).Scan(&stagingTableCount))
 	require.Zero(t, stagingTableCount)
+
+	replaceCfg := *cfg
+	replaceCfg.SourceTable, replaceCfg.DestTable = "versions", "ingestr_it.replace_keyed"
+	replaceCfg.IncrementalStrategy = config.StrategyReplace
+	sourceTable, err = sourceConnector.GetTable(ctx, source.TableRequest{
+		Name: replaceCfg.SourceTable, Strategy: replaceCfg.IncrementalStrategy,
+		IncrementalKey: replaceCfg.IncrementalKey, PrimaryKeys: replaceCfg.PrimaryKeys,
+	})
+	require.NoError(t, err)
+	for range 2 {
+		require.NoError(t, (&strategy.ReplaceStrategy{}).Execute(ctx, &strategy.IngestionJob{
+			Config: &replaceCfg, Table: sourceTable, Destination: dest, Schema: sourceSchema, SourceSchema: sourceSchema,
+		}))
+		require.Equal(t, []hiveTransactionTestRow{
+			{id: 2, value: "only", partitionID: 1},
+			{id: 1, value: "latest", partitionID: 3},
+		}, readHiveTransactionTestTableRows(t, ctx, dest, "replace_keyed"))
+	}
 }
 
 func readHiveTransactionTestRows(t *testing.T, ctx context.Context, dest *TrinoDestination) []hiveTransactionTestRow {

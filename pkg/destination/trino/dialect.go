@@ -24,11 +24,14 @@ func (d *Dialect) AddColumnSQL(table string, col schema.Column) string {
 }
 
 func (d *Dialect) AlterColumnTypeSQL(table, colName string, newType schema.Column) string {
-	return ""
+	return fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET DATA TYPE %s",
+		table,
+		d.QuoteIdentifier(colName),
+		d.TypeName(newType))
 }
 
 func (d *Dialect) SupportsAlterType() bool {
-	return false
+	return true
 }
 
 func (d *Dialect) TypeName(col schema.Column) string {

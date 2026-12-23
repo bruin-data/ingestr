@@ -42,7 +42,7 @@ func TestBuildCreateTableSQLJSONTypes(t *testing.T) {
 	require.Contains(t, variantSQL, "WITH (format_version = 3)")
 }
 
-func TestFormatJSONValueForSQL(t *testing.T) {
+func TestInsertJSONValue(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	defer mem.AssertSize(t, 0)
 
@@ -53,13 +53,15 @@ func TestFormatJSONValueForSQL(t *testing.T) {
 	builder.Release()
 	defer values.Release()
 
-	require.Equal(t, `'{"owner":"O''Reilly"}'`, formatValueForSQL(values, 0, jsonTypeVarchar, false))
-	require.Equal(t, `CAST(JSON '{"owner":"O''Reilly"}' AS VARIANT)`, formatValueForSQL(values, 0, jsonTypeVariant, false))
-	require.Equal(t, "CAST(NULL AS VARCHAR)", formatValueForSQL(values, 1, jsonTypeVarchar, false))
-	require.Equal(t, "CAST(NULL AS VARIANT)", formatValueForSQL(values, 1, jsonTypeVariant, false))
+	require.Equal(t, []string{`"{\"owner\":\"O''Reilly\"}"`, "null"}, jsonValues(values))
+	for mode, want := range map[jsonTypeMode]string{jsonTypeVarchar: "%s", jsonTypeVariant: "CAST(json_parse(%s) AS VARIANT)"} {
+		wireType, decode := insertColumnType(values.DataType(), mode, false)
+		require.Equal(t, "VARCHAR", wireType)
+		require.Equal(t, want, decode)
+	}
 }
 
-func TestFormatJSONArrayForVariant(t *testing.T) {
+func TestInsertJSONArrayAsVariant(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	defer mem.AssertSize(t, 0)
 
@@ -72,7 +74,10 @@ func TestFormatJSONArrayForVariant(t *testing.T) {
 	builder.Release()
 	defer values.Release()
 
-	require.Equal(t, `ARRAY[CAST(JSON '{"id":1}' AS VARIANT)]`, formatValueForSQL(values, 0, jsonTypeVariant, false))
+	require.Equal(t, []string{`["{\"id\":1}"]`}, jsonValues(values))
+	wireType, decode := insertColumnType(values.DataType(), jsonTypeVariant, false)
+	require.Equal(t, "ARRAY(VARCHAR)", wireType)
+	require.Equal(t, "transform(%s, e0 -> CAST(json_parse(e0) AS VARIANT))", decode)
 }
 
 func TestValidateExistingVariantTable(t *testing.T) {
