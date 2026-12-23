@@ -188,6 +188,10 @@ func (d *TrinoDestination) settleTarget(ctx context.Context, target, next, previ
 func (d *TrinoDestination) restoreInterruptedReplace(ctx context.Context, target trinoTable) (bool, error) {
 	previous := target.swapBackup()
 	found, err := d.existingTables(ctx, target, previous)
+	if isTrinoAccessDenied(err) {
+		// Replace needs this lookup too, so a user without it has left no backup.
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("could not check for a backup of %s: %w", target.fqn(), err)
 	}

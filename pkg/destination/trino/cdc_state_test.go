@@ -38,6 +38,24 @@ func TestGetTableSchema(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
+	t.Run("missing table without access to information_schema.tables returns nil", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+
+		mock.ExpectQuery(`FROM "iceberg".information_schema.columns`).
+			WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}))
+		mock.ExpectQuery(`SELECT table_name FROM "iceberg".information_schema.tables .*__ingestr_backup`).
+			WillReturnError(errors.New("Access Denied: Cannot select from table information_schema.tables"))
+
+		got, err := d.GetTableSchema(t.Context(), "missing_table")
+		require.NoError(t, err)
+		require.Nil(t, got)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
 	t.Run("maps all Trino column types", func(t *testing.T) {
 		t.Parallel()
 		db, mock, err := sqlmock.New()
