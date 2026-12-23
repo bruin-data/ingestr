@@ -34,7 +34,7 @@ A `numeric` column without a precision, and a computed numeric expression, is lo
 
 Some destinations have a lower maximum precision than PostgreSQL. DuckDB, for example, stops at 38 digits and rejects a `numeric(40,2)` column. Set a type it accepts, such as `--columns 'v:decimal(38,2)'`; the load fails if a value does not fit.
 
-Use `--columns` to keep such values. It is applied while reading, so nothing is lost first:
+Use `--columns` to keep such values. It is applied while reading, so nothing is lost first. A wider decimal is usually the better choice, because the column stays numeric:
 
 ```bash
 ingestr ingest \
@@ -42,12 +42,17 @@ ingestr ingest \
    --source-table 'public.measurements' \
    --dest-uri 'duckdb:///warehouse.db' \
    --dest-table 'main.measurements' \
-   --columns 'reading:string,ratio:decimal(38,18)'
+   --columns 'ratio:decimal(38,18),reading:string'
 ```
 
-`string` keeps every value, including `NaN` and the infinities, and is the only choice for `numeric[]`. `double` also holds `NaN` and the infinities, but only about 15 significant digits. `decimal(38,18)` keeps 18 decimals but holds only 20 digits before the decimal point.
+| Type | Use it for | Result for `0.1234567890123` |
+| --- | --- | --- |
+| `decimal(38,18)` | Values with up to 20 digits before the decimal point and 18 after it | `0.123456789012300000`, numeric |
+| `string` | Everything else: longer values, `NaN` and the infinities | `0.1234567890123`, text |
 
-If the destination table already exists with a narrower decimal column that cannot be widened, values are rounded to that column's scale and ingestr warns about it. Rebuild the table with `--full-refresh` to keep every decimal. Values that an earlier run already rounded are not repaired until the table is reloaded.
+Values with more than 18 decimals are still rounded in a `decimal(38,18)` column, with a warning, and values with more than 20 digits before the decimal point fail the load. On `numeric[]` columns, `decimal(38,18)` sets the type of the elements. `double` also holds `NaN` and the infinities, but only about 15 significant digits.
+
+If the destination table already exists with a narrower decimal column that cannot be widened, values are rounded to that column's scale and ingestr warns about it. For example, DuckDB keeps an existing `DECIMAL(38,9)` column when you add `--columns 'ratio:decimal(38,18)'`, while PostgreSQL widens it. Rebuild the table with `--full-refresh` to keep every decimal. Values that an earlier run already rounded are not repaired until the table is reloaded.
 
 In CDC, a value that cannot be stored stops the run before its position is confirmed. Run it again with `--columns 'column:string'` to continue from the same change, or use `--full-refresh` if the destination cannot change the column to text. When several tables are replicated, a `--columns` entry applies to that column name in every table.
 

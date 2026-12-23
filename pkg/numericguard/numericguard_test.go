@@ -255,8 +255,16 @@ func TestStreamLossWarnsImmediatelyAndOnce(t *testing.T) {
 	loss.Add("public.u", "v", 38, 9, false, 1)
 	loss.Report()
 	assert.Equal(t, 2, strings.Count(out.String(), "Warning:"), out.String())
+	wider, text := strings.Index(out.String(), `--columns "v:decimal(38,18)"`), strings.Index(out.String(), `--columns "v:string"`)
+	assert.Positive(t, wider)
+	assert.Greater(t, text, wider, "a wider decimal is suggested before text")
 	assert.Contains(t, out.String(), `table "public.t", column "v"`)
 	assert.Contains(t, out.String(), `--columns "v:string"`)
+
+	out.Reset()
+	loss.Add("public.t", "w", 38, 18, false, 1)
+	assert.NotContains(t, out.String(), "decimal(38,18)", "the column already has that type")
+	assert.Contains(t, out.String(), `--columns "w:string"`)
 }
 
 func BenchmarkParse128(b *testing.B) {

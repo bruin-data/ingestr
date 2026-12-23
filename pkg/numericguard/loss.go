@@ -110,10 +110,11 @@ func (l *Loss) message(key lossKey, count int64) string {
 		return fmt.Sprintf("Warning: %s: %s cut to %d decimals (rounded) because the destination column is DECIMAL(%d,%d). To keep every decimal, widen the destination column or rebuild the table with --full-refresh.\n",
 			subject, values, key.scale, key.precision, key.scale)
 	}
-	hint := fmt.Sprintf("--columns %q", key.column+":string")
-	if !key.array && key.scale < 18 {
-		hint += fmt.Sprintf(", or keep more of them with a wider type such as --columns %q", key.column+":decimal(38,18)")
+	hint := fmt.Sprintf("To keep every value exactly, load it as text with --columns %q.", key.column+":string")
+	if key.scale < 18 {
+		hint = fmt.Sprintf("To keep more decimals, use a wider type such as --columns %q, which holds 20 digits before the decimal point and 18 after. If that is not enough, load it as text with --columns %q.",
+			key.column+":decimal(38,18)", key.column+":string")
 	}
-	return fmt.Sprintf("Warning: %s: %s cut to %d decimals (rounded) to fit DECIMAL(%d,%d). To keep every decimal, use %s.\n",
+	return fmt.Sprintf("Warning: %s: %s cut to %d decimals (rounded) to fit DECIMAL(%d,%d). %s\n",
 		subject, values, key.scale, key.precision, key.scale, hint)
 }

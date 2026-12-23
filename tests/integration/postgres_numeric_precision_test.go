@@ -13,6 +13,7 @@ import (
 
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/pipeline"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -113,6 +114,96 @@ func TestPostgresNumericPrecision(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "out.duckdb")
 		require.NoError(t, load(t, path, "query:SELECT id, v FROM exact WHERE id < 3", "v:decimal(38,18)", nil))
 		assert.Equal(t, []string{"0.123456789012300000", "-0.123456789999900000"}, duckDBTextRows(t, path, `SELECT v::VARCHAR FROM out ORDER BY id`))
+	})
+
+	t.Run("decimal(38,18) override", func(t *testing.T) {
+		const wide = "v:decimal(38,18),a:decimal(38,18)"
+		exec(t, `CREATE TABLE precise (id int PRIMARY KEY, v numeric, a numeric[]);
+			INSERT INTO precise VALUES (1, 0.1234567890123, '{0.1234567890123,NULL}'), (2, 1.123456789012345678, '{1.123456789012345678}');
+			CREATE TABLE precise_more (id int PRIMARY KEY, v numeric, a numeric[]);
+			INSERT INTO precise_more VALUES (1, 0.12345678901234567890, '{0.12345678901234567890}');
+			CREATE TABLE precise_nan (id int PRIMARY KEY, v numeric, a numeric[]);
+			INSERT INTO precise_nan VALUES (1, 1, '{NaN}');
+			CREATE TABLE precise_nan_scalar (id int PRIMARY KEY, v numeric);
+			INSERT INTO precise_nan_scalar VALUES (1, 'NaN');
+			CREATE PUBLICATION precise_pub FOR TABLE precise;`)
+		const values = `SELECT concat_ws(' ', v::VARCHAR, typeof(v), a::VARCHAR, typeof(a)) FROM out ORDER BY id`
+		exact := []string{
+			"0.123456789012300000 DECIMAL(38,18) [0.123456789012300000, NULL] DECIMAL(38,18)[]",
+			"1.123456789012345678 DECIMAL(38,18) [1.123456789012345678] DECIMAL(38,18)[]",
+		}
+		pgRows := func(table string) []string {
+			rows, err := pool.Query(ctx, fmt.Sprintf(`SELECT concat_ws(' ', v, a, (SELECT string_agg(format_type(atttypid, atttypmod), ' ' ORDER BY attname DESC) FROM pg_attribute WHERE attrelid = '%[1]s'::regclass AND attname IN ('v', 'a'))) FROM %[1]s ORDER BY id`, table))
+			require.NoError(t, err)
+			got, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			require.NoError(t, err)
+			return got
+		}
+		toPostgres := func(table string, strategy config.IncrementalStrategy) func(*config.IngestConfig) {
+			return func(cfg *config.IngestConfig) {
+				cfg.DestURI, cfg.DestTable = sourceURI, table
+				cfg.IncrementalStrategy, cfg.PrimaryKeys = strategy, []string{"id"}
+			}
+		}
+
+		for name, prefix := range map[string]string{"table": "public.", "query": "query:SELECT * FROM "} {
+			path := filepath.Join(t.TempDir(), "out.duckdb")
+			require.NoError(t, load(t, path, prefix+"precise", wide, nil))
+			assert.Equal(t, exact, duckDBTextRows(t, path, values), name)
+
+			require.NoError(t, load(t, path, prefix+"precise", wide, toPostgres("public.wide_"+name, config.StrategyReplace)))
+			assert.Equal(t, []string{
+				"0.123456789012300000 {0.123456789012300000,NULL} numeric(38,18) numeric(38,18)[]",
+				"1.123456789012345678 {1.123456789012345678} numeric(38,18) numeric(38,18)[]",
+			}, pgRows("public.wide_"+name))
+
+			require.NoError(t, load(t, path, prefix+"precise_more", wide, nil))
+			assert.Equal(t, []string{"0.123456789012345679 DECIMAL(38,18) [0.123456789012345679] DECIMAL(38,18)[]"}, duckDBTextRows(t, path, values))
+			require.ErrorContains(t, load(t, path, prefix+"precise_nan", wide, nil), `column "a": NaN cannot be stored as DECIMAL(38,18)`)
+			require.ErrorContains(t, load(t, path, prefix+"precise_nan_scalar", "v:decimal(38,18)", nil), `column "v": NaN cannot be stored as DECIMAL(38,18)`)
+		}
+
+		for _, strategy := range []config.IncrementalStrategy{config.StrategyAppend, config.StrategyMerge} {
+			old := "query:SELECT 0 AS id, 1.5::numeric AS v, '{1.5}'::numeric[] AS a"
+			path := filepath.Join(t.TempDir(), "old.duckdb")
+			require.NoError(t, load(t, path, old, "", nil))
+			require.NoError(t, load(t, path, "public.precise", wide, func(cfg *config.IngestConfig) {
+				cfg.IncrementalStrategy, cfg.PrimaryKeys = strategy, []string{"id"}
+			}))
+			assert.Equal(t, []string{
+				"1.500000000 DECIMAL(38,9) [1.500000000] DECIMAL(38,9)[]",
+				"0.123456789 DECIMAL(38,9) [0.123456789, NULL] DECIMAL(38,9)[]",
+				"1.123456789 DECIMAL(38,9) [1.123456789] DECIMAL(38,9)[]",
+			}, duckDBTextRows(t, path, values), "DuckDB cannot widen the column")
+
+			table := "public.old_" + string(strategy)
+			require.NoError(t, load(t, path, old, "", toPostgres(table, config.StrategyReplace)))
+			require.NoError(t, load(t, path, "public.precise", wide, toPostgres(table, strategy)))
+			assert.Equal(t, []string{
+				"1.500000000000000000 {1.500000000000000000} numeric(47,18) numeric(47,18)[]",
+				"0.123456789012300000 {0.123456789012300000,NULL} numeric(47,18) numeric(47,18)[]",
+				"1.123456789012345678 {1.123456789012345678} numeric(47,18) numeric(47,18)[]",
+			}, pgRows(table), "Postgres widens the column")
+		}
+
+		for _, option := range []string{"", "&binary=true"} {
+			exec(t, `DELETE FROM precise WHERE id > 2`)
+			path := filepath.Join(t.TempDir(), "cdc.duckdb")
+			run := func() error {
+				return load(t, path, "public.precise", wide, func(cfg *config.IngestConfig) {
+					cfg.SourceURI = "postgres+cdc://" + strings.TrimPrefix(sourceURI, "postgres://") + "&publication=precise_pub" + option
+					cfg.IncrementalStrategy = config.StrategyMerge
+				})
+			}
+			require.NoError(t, run())
+			assert.Equal(t, exact, duckDBTextRows(t, path, values), "snapshot")
+			exec(t, `INSERT INTO precise VALUES (3, 1.123456789012345678, '{1.123456789012345678}')`)
+			require.NoError(t, run())
+			assert.Equal(t, append(exact[:2:2], exact[1]), duckDBTextRows(t, path, values), "changes")
+			exec(t, `INSERT INTO precise VALUES (4, 12345678901234567890123456789, NULL)`)
+			require.ErrorContains(t, run(), "29 digits before the decimal point exceeds DECIMAL(38,18)")
+			exec(t, `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE NOT active`)
+		}
 	})
 
 	t.Run("unstorable values fail", func(t *testing.T) {

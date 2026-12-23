@@ -124,7 +124,9 @@ func applyNumericOverride(col *schema.Column, override schemaevolution.ColumnOve
 	switch override.DataType {
 	case schema.TypeString:
 		setNumericText(col, override.MaxLength)
-	case schema.TypeDecimal, schema.TypeFloat32, schema.TypeFloat64:
+	case schema.TypeDecimal:
+		*col = override.ApplyToColumn(*col)
+	case schema.TypeFloat32, schema.TypeFloat64:
 		if col.DataType == schema.TypeArray {
 			return
 		}

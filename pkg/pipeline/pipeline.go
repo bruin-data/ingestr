@@ -1521,6 +1521,14 @@ func (p *Pipeline) inferSchemaFromData(
 	}
 
 	p.droppedColumns = inferrer.DroppedColumns()
+	if overrider, ok := p.src.(source.ColumnOverrider); ok {
+		for i := range tableSchema.Columns {
+			col := &tableSchema.Columns[i]
+			if col.DataType == schema.TypeArray && col.ArrayType == schema.TypeDecimal && overrider.ChecksQueryDecimal(col.Name) {
+				col.NumericCheck = schema.NumericChecked
+			}
+		}
+	}
 
 	// Snapshot the raw names before --columns renames merge colliding columns;
 	// the buffer keeps every raw column, so replay must reference them all.
