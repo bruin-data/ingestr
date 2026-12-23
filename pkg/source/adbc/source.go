@@ -353,8 +353,7 @@ func (s *ADBCSource) fetchPrimaryKeys(ctx context.Context, catalog, schemaName, 
 
 	rows, err := s.db.QueryContext(ctx, pkSQL, args...)
 	if err != nil {
-		source.WarnPrimaryKeyLookup(tableName, err)
-		return nil, nil
+		return nil, fmt.Errorf("failed to query primary key: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 

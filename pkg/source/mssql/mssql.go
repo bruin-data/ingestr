@@ -368,16 +368,15 @@ func (s *MSSQLSource) getSchema(ctx context.Context, table string) (*schema.Tabl
 		return nil, fmt.Errorf("table %s not found or has no columns", table)
 	}
 
-	var primaryKeys []string
 	pkRows, err := s.db.QueryContext(ctx, pkQuery, schemaName, tableName)
 	if err != nil {
-		source.WarnPrimaryKeyLookup(table, err)
-	} else {
-		defer func() { _ = pkRows.Close() }()
-		primaryKeys, err = source.ReadPrimaryKeys(pkRows)
-		if err != nil {
-			return nil, err
-		}
+		return nil, fmt.Errorf("failed to query primary key: %w", err)
+	}
+	defer func() { _ = pkRows.Close() }()
+
+	primaryKeys, err := source.ReadPrimaryKeys(pkRows)
+	if err != nil {
+		return nil, err
 	}
 
 	for i := range columns {

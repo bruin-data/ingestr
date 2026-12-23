@@ -2,14 +2,12 @@
 package pktest
 
 import (
-	"bytes"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/bruin-data/ingestr/internal/output"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/stretchr/testify/require"
 )
@@ -31,30 +29,24 @@ func Run(t *testing.T, column func(name string) []driver.Value, key func(name an
 	}
 
 	tests := []struct {
-		name     string
-		expect   func(query *sqlmock.ExpectedQuery)
-		wantKey  []string
-		wantErr  string
-		wantWarn bool
+		name    string
+		expect  func(query *sqlmock.ExpectedQuery)
+		wantKey []string
+		wantErr string
 	}{
-		{"composite key", func(q *sqlmock.ExpectedQuery) { q.WillReturnRows(keyRows("id", "tenant")) }, []string{"id", "tenant"}, "", false},
-		{"no key", func(q *sqlmock.ExpectedQuery) { q.WillReturnRows(keyRows()) }, nil, "", false},
-		{"query fails", func(q *sqlmock.ExpectedQuery) { q.WillReturnError(errLookup) }, nil, "", true},
+		{"composite key", func(q *sqlmock.ExpectedQuery) { q.WillReturnRows(keyRows("id", "tenant")) }, []string{"id", "tenant"}, ""},
+		{"no key", func(q *sqlmock.ExpectedQuery) { q.WillReturnRows(keyRows()) }, nil, ""},
+		{"query fails", func(q *sqlmock.ExpectedQuery) { q.WillReturnError(errLookup) }, nil, errLookup.Error()},
 		{"read fails after the first column", func(q *sqlmock.ExpectedQuery) {
 			q.WillReturnRows(keyRows("id", "tenant").RowError(1, errLookup))
-		}, nil, errLookup.Error(), false},
-		{scanFails, func(q *sqlmock.ExpectedQuery) { q.WillReturnRows(keyRows("id", nil)) }, nil, "failed to read primary key", false},
+		}, nil, errLookup.Error()},
+		{scanFails, func(q *sqlmock.ExpectedQuery) { q.WillReturnRows(keyRows("id", nil)) }, nil, "failed to read primary key"},
 	}
 	for _, tt := range tests {
 		if tt.name == scanFails && key(nil) == nil {
 			continue
 		}
 		t.Run(tt.name, func(t *testing.T) {
-			var printed bytes.Buffer
-			stdout, stderr, mode := output.Current()
-			output.Init(&printed, &printed, output.ModeText)
-			defer output.Init(stdout, stderr, mode)
-
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
 			defer func() { _ = db.Close() }()
@@ -71,11 +63,6 @@ func Run(t *testing.T, column func(name string) []driver.Value, key func(name an
 			require.NoError(t, err)
 			require.Len(t, got.Columns, 2)
 			require.Equal(t, tt.wantKey, got.PrimaryKeys)
-			if tt.wantWarn {
-				require.Contains(t, printed.String(), errLookup.Error())
-			} else {
-				require.Empty(t, printed.String())
-			}
 		})
 	}
 }

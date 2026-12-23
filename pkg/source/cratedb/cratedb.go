@@ -172,16 +172,15 @@ func (s *CrateDBSource) getSchema(ctx context.Context, table string) (*schema.Ta
 		ORDER BY ordinal_position
 	`
 
-	var primaryKeys []string
 	pkRows, err := s.pool.Query(ctx, pkQuery, schemaName, tableName)
 	if err != nil {
-		source.WarnPrimaryKeyLookup(table, err)
-	} else {
-		defer pkRows.Close()
-		primaryKeys, err = source.ReadPrimaryKeys(pkRows)
-		if err != nil {
-			return nil, err
-		}
+		return nil, fmt.Errorf("failed to query primary key: %w", err)
+	}
+	defer pkRows.Close()
+
+	primaryKeys, err := source.ReadPrimaryKeys(pkRows)
+	if err != nil {
+		return nil, err
 	}
 
 	for i := range columns {

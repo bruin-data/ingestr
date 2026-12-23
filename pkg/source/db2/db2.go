@@ -170,14 +170,13 @@ func (s *Db2Source) getSchema(ctx context.Context, table string) (*schema.TableS
 	pkQuery := db2PrimaryKeysQuery(platform, schemaName, tableName)
 
 	pkRows, err := s.client.Query(ctx, pkQuery)
-	var primaryKeys []string
 	if err != nil {
-		source.WarnPrimaryKeyLookup(table, err)
-	} else {
-		for _, row := range pkRows.Rows {
-			if len(row) > 0 {
-				primaryKeys = append(primaryKeys, asString(row[0]))
-			}
+		return nil, fmt.Errorf("failed to query primary key: %w", err)
+	}
+	var primaryKeys []string
+	for _, row := range pkRows.Rows {
+		if len(row) > 0 {
+			primaryKeys = append(primaryKeys, asString(row[0]))
 		}
 	}
 
