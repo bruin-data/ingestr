@@ -223,7 +223,9 @@ func (d *TrinoDestination) WriteParallel(ctx context.Context, records <-chan sou
 }
 
 const (
-	maxRowsPerInsert         = 100
+	maxRowsPerInsert = 100
+	// Trino rejects longer statements by default (query.max-length).
+	maxInsertSQLLength       = 1_000_000
 	trinoMaxDecimalPrecision = 38
 )
 
@@ -293,13 +295,12 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 			columns[i] = record.ColumnName(int(i))
 		}
 
-		for chunkStart := int64(0); chunkStart < numRows; chunkStart += maxRowsPerInsert {
-			chunkEnd := chunkStart + maxRowsPerInsert
-			if chunkEnd > numRows {
-				chunkEnd = numRows
-			}
+		for chunkStart, chunkEnd := int64(0), int64(0); chunkStart < numRows; chunkStart = chunkEnd {
+			chunkEnd = min(chunkStart+maxRowsPerInsert, numRows)
 
-			insertSQL := buildInsertSQLWithValues(catalog, schemaName, tableName, columns, uuidColumns, record, int(chunkStart), int(chunkEnd), d.jsonType)
+			buildSQL := func() string {
+				return buildInsertSQLWithValues(catalog, schemaName, tableName, columns, uuidColumns, record, int(chunkStart), int(chunkEnd), d.jsonType)
+			}
 			if guardPred != "" {
 				// The snapshot is read before the lease check so a successor that commits after this
 				// writer's last check aborts the insert instead of having stale rows appended to it.
@@ -320,10 +321,19 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 					record.Release()
 					return err
 				}
-				insertSQL = buildGuardedInsertSQLWithValues(catalog, schemaName, tableName, columns, uuidColumns, record, int(chunkStart), int(chunkEnd), d.jsonType, chunkPred)
-				if d.beforeGuardedAppend != nil {
-					d.beforeGuardedAppend()
+				buildSQL = func() string {
+					return buildGuardedInsertSQLWithValues(catalog, schemaName, tableName, columns, uuidColumns, record, int(chunkStart), int(chunkEnd), d.jsonType, chunkPred)
 				}
+			}
+
+			insertSQL := buildSQL()
+			// Halve wide chunks until the statement fits; a single oversized row is left to Trino to reject.
+			for len(insertSQL) > maxInsertSQLLength && chunkEnd-chunkStart > 1 {
+				chunkEnd = chunkStart + (chunkEnd-chunkStart)/2
+				insertSQL = buildSQL()
+			}
+			if guardPred != "" && d.beforeGuardedAppend != nil {
+				d.beforeGuardedAppend()
 			}
 
 			if _, err := d.db.ExecContext(ctx, insertSQL); err != nil {
