@@ -2208,7 +2208,7 @@ func (p *Pipeline) evolveSchemaIfNeeded(ctx context.Context, destTable string, s
 			Comparison: p.filteredSchemaComparison,
 			Contract:   contract.Mode,
 			Strategy:   strategy,
-			CDC:        destination.HasCDCDeletedColumn(sourceSchema.ColumnNames()),
+			CDC:        isManagedChangeSource(p.config.SourceURI),
 		}); err != nil {
 			return nil, err
 		}

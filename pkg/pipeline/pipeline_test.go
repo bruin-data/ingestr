@@ -2397,24 +2397,37 @@ func (d *checkingSchemaEvolutionDestination) CheckSchemaEvolution(_ context.Cont
 }
 
 func TestEvolveSchemaIfNeededChecksWithTheDestination(t *testing.T) {
-	for _, cdc := range []bool{false, true} {
-		sourceSchema := tschema("events", tcol("id", schema.TypeInt64), tcol("age", schema.TypeInt64))
-		destSchema := tschema("events", tcol("id", schema.TypeInt64), tcol("age", schema.TypeInt32))
-		if cdc {
-			sourceSchema.Columns = append(sourceSchema.Columns, tcol(destination.CDCDeletedColumn, schema.TypeBoolean))
-		}
-		dest := &checkingSchemaEvolutionDestination{mockSchemaEvolutionDestination: &mockSchemaEvolutionDestination{
-			mockDestination: mockDestination{tableSchema: destSchema, scheme: "checking"},
-		}}
-		p := &Pipeline{config: &config.IngestConfig{DestTable: "events", SchemaContract: "discard_row"}, dest: dest}
+	for _, tt := range []struct {
+		name          string
+		sourceURI     string
+		deletedColumn bool
+		cdc           bool
+	}{
+		{name: "table", sourceURI: "postgres://localhost/db"},
+		{name: "copy of a CDC table", sourceURI: "postgres://localhost/db", deletedColumn: true},
+		{name: "CDC", sourceURI: "postgres+cdc://localhost/db", deletedColumn: true, cdc: true},
+		{name: "CDC without the deleted column", sourceURI: "postgres+cdc://localhost/db", cdc: true},
+		{name: "change tracking without the deleted column", sourceURI: "mssql+ct://localhost/db", cdc: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sourceSchema := tschema("events", tcol("id", schema.TypeInt64), tcol("age", schema.TypeInt64))
+			destSchema := tschema("events", tcol("id", schema.TypeInt64), tcol("age", schema.TypeInt32))
+			if tt.deletedColumn {
+				sourceSchema.Columns = append(sourceSchema.Columns, tcol(destination.CDCDeletedColumn, schema.TypeBoolean))
+			}
+			dest := &checkingSchemaEvolutionDestination{mockSchemaEvolutionDestination: &mockSchemaEvolutionDestination{
+				mockDestination: mockDestination{tableSchema: destSchema, scheme: "checking"},
+			}}
+			p := &Pipeline{config: &config.IngestConfig{SourceURI: tt.sourceURI, DestTable: "events", SchemaContract: "discard_row"}, dest: dest}
 
-		_, err := p.evolveSchemaIfNeeded(t.Context(), "events", sourceSchema, config.StrategyMerge)
-		require.EqualError(t, err, "refused")
-		require.Equal(t, "events", dest.load.Table)
-		require.Equal(t, schemaevolution.ContractDiscardRow, dest.load.Contract)
-		require.Equal(t, config.StrategyMerge, dest.load.Strategy)
-		require.Equal(t, cdc, dest.load.CDC)
-		require.True(t, dest.load.Comparison.HasChanges)
+			_, err := p.evolveSchemaIfNeeded(t.Context(), "events", sourceSchema, config.StrategyMerge)
+			require.EqualError(t, err, "refused")
+			require.Equal(t, "events", dest.load.Table)
+			require.Equal(t, schemaevolution.ContractDiscardRow, dest.load.Contract)
+			require.Equal(t, config.StrategyMerge, dest.load.Strategy)
+			require.Equal(t, tt.cdc, dest.load.CDC)
+			require.True(t, dest.load.Comparison.HasChanges)
+		})
 	}
 }
 
