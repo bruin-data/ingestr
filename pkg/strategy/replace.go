@@ -280,6 +280,7 @@ func deduplicateStaging(ctx context.Context, dest destination.Destination, rawTa
 		StagingTable:   rawTable,
 		TargetTable:    normalised,
 		PrimaryKeys:    primaryKeys,
+		TargetEmpty:    true,
 		Columns:        tableSchema.ColumnNames(),
 		IncrementalKey: incrementalKey,
 		Schema:         tableSchema,

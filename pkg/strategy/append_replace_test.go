@@ -397,6 +397,9 @@ func TestReplaceStrategy_Execute_HappyPath(t *testing.T) {
 	if dest.mergeCalls[0].IncrementalKey != job.Config.IncrementalKey {
 		t.Fatalf("MergeTable.IncrementalKey = %q, want %q", dest.mergeCalls[0].IncrementalKey, job.Config.IncrementalKey)
 	}
+	if !dest.mergeCalls[0].TargetEmpty {
+		t.Fatal("MergeTable.TargetEmpty = false, want true for the just created table")
+	}
 
 	if len(dest.swapCalls) != 1 {
 		t.Fatalf("expected 1 SwapTable call, got %d", len(dest.swapCalls))

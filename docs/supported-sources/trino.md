@@ -119,6 +119,16 @@ The Iceberg connector does **not** support multi-statement writes in current Tri
 
 Outside CDC, `merge` treats NULL as a key value: a row whose primary key, or part of a composite key, is NULL updates the existing row with the same key instead of being inserted again. If the target already holds several rows for such a key, all of them are updated and none are removed.
 
+On catalogs backed by a database such as PostgreSQL, Trino only runs `MERGE` on a target that has a primary key. Tables that ingestr creates through Trino have none, so add one before the first `merge` and again after every `replace`. For a PostgreSQL catalog named `pg`, this can be done through Trino:
+
+```sql
+CALL pg.system.execute(query => 'ALTER TABLE shop.orders ADD PRIMARY KEY (id)')
+```
+
+### Duplicate keys in `replace`
+
+Outside CDC, `replace` with `--primary-key` works on every catalog, including those without `MERGE`. It keeps one row per key: the one with the greatest `--incremental-key`, where NULL counts as lowest, or any of them without an incremental key. NULL counts as a key value here too.
+
 ### How `replace` swaps the table
 
 A failed or killed `replace` always leaves the complete previous table or the complete new rows behind. How the new table goes live depends on the catalog:
@@ -138,7 +148,7 @@ For the last case, ingestr:
 
 Long table names are shortened to make room for the suffix. If a step fails, ingestr puts the previous table back. If it can't, the error names the tables that hold the previous and the new rows. The next ingestr load of the same table restores the backup if the target is missing, and the next successful `replace` removes what is left. Don't use these names for your own tables.
 
-- **The table is created anew.** The renames don't carry over partitioning, table properties, comments, grants, primary keys or indexes. A PostgreSQL table needs its primary key added again before the next `merge`.
+- **The table is created anew.** The renames don't carry over partitioning, table properties, comments, grants, primary keys or indexes. A PostgreSQL table needs its primary key [added again](#supported-write-dispositions) before the next `merge`.
 - **Hive commits aren't atomic across partitions.** If Trino itself stops during the commit, a partitioned table can hold a mix of old and new partitions. ingestr keeps all new rows in `<table>__ingestr_new` or in the staging table, and the error names it. Run the `replace` again to fix the table.
 - **PostgreSQL views.** A table that a view depends on can't be dropped. `replace` then fails, keeps the previous table under its name so the view still works, and leaves the new rows in `<table>__ingestr_new`.
 - **Connectors that can't rename tables at all.** ingestr copies the tables instead of renaming them. The table is then missing for as long as the copy takes, and the previous one is kept as the backup until the copy is complete.

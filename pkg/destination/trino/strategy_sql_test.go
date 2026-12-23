@@ -1,6 +1,7 @@
 package trino
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -82,6 +83,35 @@ WHEN NOT MATCHED THEN INSERT ("id", "updated""at") VALUES (s."id", s."updated""a
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+func TestMergeIntoEmptyTargetInserts(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	d := &TrinoDestination{db: db, catalog: "memory", schema: "shop"}
+	mock.ExpectExec(`INSERT INTO "memory"."shop"."orders_normalised" ("tenant", "key""id", "__BRUIN_DEDUP_RN", "ver")
+SELECT "tenant", "key""id", "__BRUIN_DEDUP_RN", "ver" FROM (SELECT "tenant", "key""id", "__BRUIN_DEDUP_RN", "ver", ROW_NUMBER() OVER (PARTITION BY "tenant", "key""id" ORDER BY "ver" DESC NULLS LAST) AS __bruin_dedup_rn_1 FROM "landing"."raw"."stage") AS _numbered WHERE __bruin_dedup_rn_1 = 1`).WillReturnResult(sqlmock.NewResult(0, 2))
+	require.NoError(t, d.MergeTable(t.Context(), destination.MergeOptions{
+		TargetTable: "orders_normalised", StagingTable: "landing.raw.stage", TargetEmpty: true,
+		Columns: []string{"tenant", `key"id`, "__BRUIN_DEDUP_RN", "ver"}, PrimaryKeys: []string{"tenant", `key"id`}, IncrementalKey: "ver",
+	}))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestMergeWithoutTargetPrimaryKeyExplainsFix(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	d := &TrinoDestination{db: db, catalog: "pg", schema: "shop"}
+	expectStagedNullKeyCheck(mock)
+	refused := errors.New("The connector can not perform merge on the target table without primary keys")
+	mock.ExpectExec("MERGE INTO").WillReturnError(refused)
+	err = d.MergeTable(t.Context(), destination.MergeOptions{
+		TargetTable: "orders", StagingTable: "stage", Columns: []string{"id", "val"}, PrimaryKeys: []string{"id"},
+	})
+	require.ErrorIs(t, err, refused)
+	require.ErrorContains(t, err, `add a primary key on ("id") to "pg"."shop"."orders"`)
 }
 
 func TestSCD2ChangeConditions(t *testing.T) {
