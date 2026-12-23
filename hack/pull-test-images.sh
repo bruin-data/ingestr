@@ -34,7 +34,6 @@ images=(
 	eclipse-mosquitto:2.0
 	trinodb/trino:483
 	ghcr.io/trinodb/testing/hive3.1:129
-	ghcr.io/projectnessie/nessie:0.104.5
 )
 
 for img in "${images[@]}"; do

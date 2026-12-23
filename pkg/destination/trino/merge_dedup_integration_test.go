@@ -91,7 +91,7 @@ func TestTrinoMergeAndReplaceDuplicateKeys(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
-	destURI, trinoDB := startTrinoIcebergContainer(t, ctx, "dedup")
+	destURI, trinoDB := openIcebergSchema(t, ctx, "dedup")
 
 	first := map[int64][]any{
 		1: {50, 40, 30, 20, 10},     // newest first
@@ -162,7 +162,7 @@ func TestTrinoMergeVariantIncrementalKey(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	destURI, trinoDB := startTrinoIcebergContainer(t, ctx, "dedup")
+	destURI, trinoDB := openIcebergSchema(t, ctx, "dedup")
 	path := filepath.Join(t.TempDir(), "rows.jsonl")
 	require.NoError(t, os.WriteFile(path, []byte(`{"id":1,"k":{"n":1},"val":"old"}
 {"id":1,"k":{"n":3},"val":"latest"}
@@ -192,7 +192,7 @@ func TestTrinoMergeVariantIncrementalKey(t *testing.T) {
 	}
 }
 
-func writeDedupJSONL(t *testing.T, rows []dedupRow) string {
+func writeDedupJSONL[T any](t *testing.T, rows []T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "rows.jsonl")
 	file, err := os.Create(path)

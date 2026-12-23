@@ -131,6 +131,21 @@ func TestFlushLoopRefreshHonorsFreezeContract(t *testing.T) {
 	assert.Empty(t, dest.execCalls)
 }
 
+// The checks for discard_row at startup rely on a running stream never changing a column's type.
+func TestEvolveDestinationTableDiscardRowKeepsColumnTypes(t *testing.T) {
+	dest := &fakeDestination{tableSchemas: map[string]*schema.TableSchema{"dest_items": {
+		Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt32}},
+	}}}
+	sourceSchema := &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}}
+
+	for contract, wantStatements := range map[string]int{"discard_row": 0, "evolve": 1} {
+		dest.execCalls = nil
+		err := evolveDestinationTable(t.Context(), dest, "dest_items", sourceSchema, &config.IngestConfig{SchemaContract: contract})
+		require.NoError(t, err, contract)
+		require.Len(t, dest.execCalls, wantStatements, contract)
+	}
+}
+
 func TestEvolveDestinationTableDoesNotRelaxPrimaryKeyNullability(t *testing.T) {
 	dest := &fakeDestination{tableSchemas: map[string]*schema.TableSchema{"dest_items": {Columns: []schema.Column{{
 		Name: "ID", DataType: schema.TypeInt64, Nullable: false,

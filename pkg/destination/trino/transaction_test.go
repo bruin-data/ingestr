@@ -20,6 +20,7 @@ type recordedTrinoRequest struct {
 	method        string
 	path          string
 	transactionID string
+	timeZone      string
 	body          string
 }
 
@@ -77,6 +78,7 @@ func TestDeleteInsertTransactional(t *testing.T) {
 					method:        r.Method,
 					path:          r.URL.Path,
 					transactionID: r.Header.Get(transactionIDHeader),
+					timeZone:      r.Header.Get(timeZoneHeader),
 					body:          string(body),
 				})
 				mu.Unlock()
@@ -122,7 +124,7 @@ func TestDeleteInsertTransactional(t *testing.T) {
 				t.Fatal(err)
 			}
 			dest := NewTrinoDestination()
-			uri := fmt.Sprintf("trino://user@%s/hive/default?explicitPrepare=false", serverURL.Host)
+			uri := fmt.Sprintf("trino://user@%s/hive/default?explicitPrepare=false&http_headers=%s", serverURL.Host, url.QueryEscape(`{"X-Trino-Time-Zone":"Asia/Tokyo"}`))
 			if err := dest.Connect(t.Context(), uri); err != nil {
 				t.Fatalf("Connect() error = %v", err)
 			}
@@ -178,6 +180,11 @@ func TestDeleteInsertTransactional(t *testing.T) {
 				}
 				if request.transactionID != wantTransactionID {
 					t.Errorf("request %d transaction ID = %q, want %q", i, request.transactionID, wantTransactionID)
+				}
+			}
+			for i, request := range got {
+				if request.timeZone != "UTC" {
+					t.Errorf("request %d time zone = %q, want UTC", i, request.timeZone)
 				}
 			}
 			if got[0].method != http.MethodPost || got[0].body != "START TRANSACTION READ WRITE" {

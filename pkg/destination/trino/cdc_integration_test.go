@@ -20,61 +20,12 @@ import (
 	"github.com/bruin-data/ingestr/pkg/schemaevolution"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/require"
-	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/network"
-	"github.com/testcontainers/testcontainers-go/wait"
 )
 
-func startTrinoIcebergForCDC(t *testing.T, ctx context.Context, defaultSchema string) (*TrinoDestination, string) {
+func connectIcebergForCDC(t *testing.T, ctx context.Context, defaultSchema string) (*TrinoDestination, string) {
 	t.Helper()
 
-	testNetwork, err := network.New(ctx)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = testNetwork.Remove(context.Background()) })
-
-	nessie, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:          "ghcr.io/projectnessie/nessie:0.104.5",
-			ExposedPorts:   []string{"19120/tcp"},
-			Networks:       []string{testNetwork.Name},
-			NetworkAliases: map[string][]string{testNetwork.Name: {"nessie"}},
-			Env:            map[string]string{"NESSIE_VERSION_STORE_TYPE": "IN_MEMORY"},
-			WaitingFor:     wait.ForHTTP("/api/v2/config").WithPort("19120/tcp").WithStartupTimeout(2 * time.Minute),
-		},
-		Started: true,
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = nessie.Terminate(context.Background()) })
-
-	trinoContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        "trinodb/trino:483",
-			ExposedPorts: []string{"8080/tcp"},
-			Networks:     []string{testNetwork.Name},
-			Files: []testcontainers.ContainerFile{{
-				Reader: strings.NewReader(`connector.name=iceberg
-iceberg.catalog.type=nessie
-iceberg.nessie-catalog.uri=http://nessie:19120/api/v2
-iceberg.nessie-catalog.default-warehouse-dir=local:///warehouse
-fs.local.enabled=true
-local.location=/tmp
-`),
-				ContainerFilePath: "/etc/trino/catalog/iceberg.properties",
-				FileMode:          0o644,
-			}},
-			WaitingFor: wait.ForLog("======== SERVER STARTED ========").WithStartupTimeout(2 * time.Minute),
-		},
-		Started: true,
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = trinoContainer.Terminate(context.Background()) })
-
-	host, err := trinoContainer.Host(ctx)
-	require.NoError(t, err)
-	port, err := trinoContainer.MappedPort(ctx, "8080/tcp")
-	require.NoError(t, err)
-
-	uri := fmt.Sprintf("trino://test@%s:%s/iceberg/%s", host, port.Port(), defaultSchema)
+	uri := fmt.Sprintf("trino://test@%s/iceberg/%s", SharedIcebergAddress(t, defaultSchema), defaultSchema)
 	dest := NewTrinoDestination()
 	require.NoError(t, dest.Connect(ctx, uri))
 	t.Cleanup(func() { _ = dest.Close(context.Background()) })
@@ -91,7 +42,7 @@ func TestTrinoCDCIntegration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
 
-	dest, uri := startTrinoIcebergForCDC(t, ctx, "cdc_it")
+	dest, uri := connectIcebergForCDC(t, ctx, "cdc_it")
 
 	t.Run("repeat replace on a connector without REPLACE or DELETE support", func(t *testing.T) {
 		var memoryCatalogs int
@@ -772,6 +723,40 @@ func TestTrinoCDCIntegration(t *testing.T) {
 		_, staleTargetExists, err := dest.CDCTargetIncarnation(ctx, staleAbsentTarget)
 		require.NoError(t, err)
 		require.False(t, staleTargetExists)
+	})
+
+	t.Run("schema evolution leaves a replaced target alone", func(t *testing.T) {
+		const table = "cdc_it.evolve_target"
+		column := func(dataType schema.DataType) schema.Column {
+			return schema.Column{Name: "v", DataType: dataType, Nullable: true}
+		}
+		require.NoError(t, dest.PrepareTable(ctx, destination.PrepareOptions{Table: table, DropFirst: true, Schema: &schema.TableSchema{Columns: []schema.Column{
+			column(schema.TypeInt32), {Name: destination.CDCLSNColumn, DataType: schema.TypeString},
+		}}}))
+		incarnation, _, err := dest.EnsureCDCTargetIncarnation(ctx, table)
+		require.NoError(t, err)
+		requireColumns := func(want string) {
+			t.Helper()
+			var got string
+			require.NoError(t, dest.db.QueryRowContext(ctx, `SELECT array_join(array_agg(column_name || ' ' || data_type ORDER BY ordinal_position), ', ') FROM iceberg.information_schema.columns WHERE table_schema = 'cdc_it' AND table_name = 'evolve_target'`).Scan(&got))
+			require.Equal(t, want, got)
+		}
+		old := column(schema.TypeInt32)
+		comparison := &schemaevolution.SchemaComparison{HasChanges: true, Changes: []schemaevolution.SchemaChange{
+			{Type: schemaevolution.ChangeWidenType, ColumnName: "v", OldColumn: &old, NewColumn: column(schema.TypeInt64)},
+			{Type: schemaevolution.ChangeAddColumn, ColumnName: "note", NewColumn: schema.Column{Name: "note", DataType: schema.TypeString, Nullable: true}},
+		}}
+
+		_, result, err := dest.ApplySchemaEvolutionIfIncarnation(ctx, table, comparison, incarnation)
+		require.NoError(t, err)
+		require.Equal(t, incarnation, result)
+		requireColumns("v bigint, _cdc_lsn varchar, note varchar")
+		require.NoError(t, dest.checkCDCIncarnation(ctx, table, incarnation))
+
+		require.NoError(t, dest.Exec(ctx, `CREATE OR REPLACE TABLE iceberg.cdc_it.evolve_target (v INTEGER, "_cdc_lsn" VARCHAR)`))
+		_, _, err = dest.ApplySchemaEvolutionIfIncarnation(ctx, table, comparison, incarnation)
+		require.ErrorContains(t, err, "physical incarnation changed")
+		requireColumns("v integer, _cdc_lsn varchar")
 	})
 
 	t.Run("outside replacement protection for swap/merge/truncate, continuous swap visibility, and JSON freeze resume", func(t *testing.T) {

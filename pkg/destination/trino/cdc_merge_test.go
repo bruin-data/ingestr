@@ -206,6 +206,7 @@ func TestMergeTable_FencedNonCDC(t *testing.T) {
 	expectTargetLockAcquire(mock, "iceberg", "analytics", "orders", "locktok-noncdc")
 	expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
 	expectNoSnapshotRefs(mock, "iceberg", "analytics", "orders")
+	expectStagedNullKeyCheck(mock)
 	mock.ExpectExec("MERGE INTO .* " + regexp.QuoteMeta("WHERE __bruin_dedup_rn = 1 AND "+expectedGuard)).
 		WillReturnResult(sqlmock.NewResult(0, 2))
 	expectIncarnationLookup(mock, "iceberg", "analytics", "orders", true, trinoIncarnationCommentPrefix+marker)
