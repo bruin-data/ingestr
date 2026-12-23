@@ -288,7 +288,10 @@ func (s *ADBCSource) getSchema(ctx context.Context, table string) (*schema.Table
 	}
 
 	// Get primary keys using dialect's SQL template
-	primaryKeys := s.fetchPrimaryKeys(ctx, catalog, schemaName, tableName)
+	primaryKeys, err := s.fetchPrimaryKeys(ctx, catalog, schemaName, tableName)
+	if err != nil {
+		return nil, nil, err
+	}
 	config.Debug("[%s] Detected primary keys: %v", s.dialect.Name(), primaryKeys)
 
 	// Mark primary key columns
@@ -330,7 +333,7 @@ func isCatalogSQL(d Dialect) bool {
 }
 
 // fetchPrimaryKeys executes the PK query and parses results via dialect.
-func (s *ADBCSource) fetchPrimaryKeys(ctx context.Context, catalog, schemaName, tableName string) []string {
+func (s *ADBCSource) fetchPrimaryKeys(ctx context.Context, catalog, schemaName, tableName string) ([]string, error) {
 	var pkSQL string
 	var args []any
 	switch {
@@ -345,26 +348,32 @@ func (s *ADBCSource) fetchPrimaryKeys(ctx context.Context, catalog, schemaName, 
 		args = []any{schemaName, tableName}
 	}
 	if pkSQL == "" {
-		return nil
+		return nil, nil
 	}
 
 	rows, err := s.db.QueryContext(ctx, pkSQL, args...)
 	if err != nil {
-		config.Debug("[%s] Failed to query primary keys: %v", s.dialect.Name(), err)
-		return nil
+		source.WarnPrimaryKeyLookup(tableName, err)
+		return nil, nil
 	}
 	defer func() { _ = rows.Close() }()
 
 	var primaryKeys []string
 	for rows.Next() {
 		var rawValue interface{}
-		if err := rows.Scan(&rawValue); err == nil && rawValue != nil {
+		if err := rows.Scan(&rawValue); err != nil {
+			return nil, fmt.Errorf("failed to read primary key: %w", err)
+		}
+		if rawValue != nil {
 			pks := s.dialect.ParsePrimaryKeyResult(CopyValue(rawValue))
 			primaryKeys = append(primaryKeys, pks...)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read primary key: %w", err)
+	}
 
-	return primaryKeys
+	return primaryKeys, nil
 }
 
 func (s *ADBCSource) ExecuteCustomQuery(ctx context.Context, query string, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {

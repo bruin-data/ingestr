@@ -171,7 +171,9 @@ func (s *Db2Source) getSchema(ctx context.Context, table string) (*schema.TableS
 
 	pkRows, err := s.client.Query(ctx, pkQuery)
 	var primaryKeys []string
-	if err == nil {
+	if err != nil {
+		source.WarnPrimaryKeyLookup(table, err)
+	} else {
 		for _, row := range pkRows.Rows {
 			if len(row) > 0 {
 				primaryKeys = append(primaryKeys, asString(row[0]))

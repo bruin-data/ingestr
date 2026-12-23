@@ -348,13 +348,13 @@ func getMySQLSchema(ctx context.Context, db rowQuerier, database string, table s
 
 	var primaryKeys []string
 	pkRows, err := db.QueryContext(ctx, pkQuery, schemaName, tableName)
-	if err == nil {
+	if err != nil {
+		source.WarnPrimaryKeyLookup(table, err)
+	} else {
 		defer func() { _ = pkRows.Close() }()
-		for pkRows.Next() {
-			var pkName string
-			if err := pkRows.Scan(&pkName); err == nil {
-				primaryKeys = append(primaryKeys, pkName)
-			}
+		primaryKeys, err = source.ReadPrimaryKeys(pkRows)
+		if err != nil {
+			return nil, err
 		}
 	}
 

@@ -370,13 +370,13 @@ func (s *MSSQLSource) getSchema(ctx context.Context, table string) (*schema.Tabl
 
 	var primaryKeys []string
 	pkRows, err := s.db.QueryContext(ctx, pkQuery, schemaName, tableName)
-	if err == nil {
+	if err != nil {
+		source.WarnPrimaryKeyLookup(table, err)
+	} else {
 		defer func() { _ = pkRows.Close() }()
-		for pkRows.Next() {
-			var pkName string
-			if err := pkRows.Scan(&pkName); err == nil {
-				primaryKeys = append(primaryKeys, pkName)
-			}
+		primaryKeys, err = source.ReadPrimaryKeys(pkRows)
+		if err != nil {
+			return nil, err
 		}
 	}
 

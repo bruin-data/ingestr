@@ -174,13 +174,13 @@ func (s *CrateDBSource) getSchema(ctx context.Context, table string) (*schema.Ta
 
 	var primaryKeys []string
 	pkRows, err := s.pool.Query(ctx, pkQuery, schemaName, tableName)
-	if err == nil {
+	if err != nil {
+		source.WarnPrimaryKeyLookup(table, err)
+	} else {
 		defer pkRows.Close()
-		for pkRows.Next() {
-			var pkName string
-			if err := pkRows.Scan(&pkName); err == nil {
-				primaryKeys = append(primaryKeys, pkName)
-			}
+		primaryKeys, err = source.ReadPrimaryKeys(pkRows)
+		if err != nil {
+			return nil, err
 		}
 	}
 
