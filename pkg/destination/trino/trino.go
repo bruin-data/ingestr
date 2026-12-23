@@ -1293,9 +1293,13 @@ func (d *TrinoDestination) mergeTableLocked(
 	stagingFQN := qualifyTrinoTable(stagingCatalog, stagingSchema, stagingName)
 	targetFQN := qualifyTrinoTable(targetCatalog, targetSchema, targetName)
 
-	var onConditions []string
-	for _, pk := range opts.PrimaryKeys {
-		onConditions = append(onConditions, fmt.Sprintf("t.%s = s.%s", quoteIdentifier(pk), quoteIdentifier(pk)))
+	stagedNullKeys, err := d.stagedNullKeys(ctx, stagingFQN, opts.PrimaryKeys)
+	if err != nil {
+		return err
+	}
+	onConditions := make([]string, len(opts.PrimaryKeys))
+	for i, pk := range opts.PrimaryKeys {
+		onConditions[i] = mergeKeyCondition(quoteIdentifier(pk), stagedNullKeys[i])
 	}
 
 	var updateSets []string
@@ -1358,6 +1362,36 @@ WHEN NOT MATCHED THEN INSERT (%s) VALUES (%s)`,
 
 	config.Debug("[TRINO MERGE] Merge completed in %v", time.Since(startMerge))
 	return nil
+}
+
+// stagedNullKeys reports, for each primary key, whether any staged row has it NULL.
+func (d *TrinoDestination) stagedNullKeys(ctx context.Context, stagingFQN string, primaryKeys []string) ([]bool, error) {
+	counts := make([]string, len(primaryKeys))
+	hasNull := make([]bool, len(primaryKeys))
+	dest := make([]any, len(primaryKeys))
+	for i, pk := range primaryKeys {
+		counts[i] = fmt.Sprintf("count_if(%s IS NULL) > 0", quoteIdentifier(pk))
+		dest[i] = &hasNull[i]
+	}
+	query := fmt.Sprintf("SELECT %s FROM %s", strings.Join(counts, ", "), stagingFQN)
+	if err := d.db.QueryRowContext(ctx, query).Scan(dest...); err != nil {
+		config.LogFailedQuery(query, err)
+		return nil, fmt.Errorf("failed to check staged primary keys for NULLs: %w", err)
+	}
+	return hasNull, nil
+}
+
+// mergeKeyCondition matches a key between target t and source s. "=" never matches
+// NULL, and IS NOT DISTINCT FROM alone makes Trino compare every pair of rows. The
+// array equality restores the hash join; IS NOT DISTINCT FROM still prunes the scan.
+func mergeKeyCondition(quotedKey string, nullable bool) string {
+	if !nullable {
+		return fmt.Sprintf("t.%[1]s = s.%[1]s", quotedKey)
+	}
+	return fmt.Sprintf(
+		"IF(t.%[1]s IS NULL, ARRAY[], ARRAY[t.%[1]s]) = IF(s.%[1]s IS NULL, ARRAY[], ARRAY[s.%[1]s]) AND t.%[1]s IS NOT DISTINCT FROM s.%[1]s",
+		quotedKey,
+	)
 }
 
 // mergeDedupOrderBy makes the greatest incremental key win among duplicates. It
