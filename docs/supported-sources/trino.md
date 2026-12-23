@@ -119,7 +119,29 @@ The Iceberg connector does **not** support multi-statement writes in current Tri
 
 Outside CDC, `merge` treats NULL as a key value: a row whose primary key, or part of a composite key, is NULL updates the existing row with the same key instead of being inserted again. If the target already holds several rows for such a key, all of them are updated and none are removed.
 
-`replace` uses `CREATE OR REPLACE TABLE`. On catalogs that don't support it, ingestr first tries a `DELETE` and `INSERT` in one transaction, which keeps the existing table and its schema. If the existing table's columns or types differ from the replacement, or the catalog doesn't support transactions or `DELETE`, ingestr instead drops the existing table and renames the staging table into place. That fallback is not atomic: readers can briefly see no table. If the rename fails, the target stays missing and ingestr drops the staging table, so rerun the load from the source.
+### How `replace` swaps the table
+
+A failed or killed `replace` always leaves the complete previous table or the complete new rows behind. How the new table goes live depends on the catalog:
+
+| Catalog | Swap | What readers see |
+|---|---|---|
+| Supports `CREATE OR REPLACE TABLE`, such as Iceberg | One atomic statement | The old or the new table |
+| Hive, partitioned table, same columns | `DELETE` and `INSERT` in one transaction, which keeps the table and its partitioning | The old or the new rows. While Hive commits, a query can see a mix of old and new partitions, or fail |
+| Everything else, such as PostgreSQL, memory, unpartitioned Hive tables, or changed columns | Renames | The old or the new table. Between the two renames, and for queries already running on Hive, a query can fail |
+
+For the last case, ingestr:
+
+1. Puts the new rows in `<table>__ingestr_new`, in the target's schema. It renames the staging table where the connector allows that. PostgreSQL can't rename across schemas and no connector can across catalogs, so there it copies the rows inside Trino. To avoid the copy, pass the target's schema as `--staging-dataset`.
+2. Renames the target to `<table>__ingestr_backup`.
+3. Renames `<table>__ingestr_new` to the target.
+4. Drops the backup.
+
+Long table names are shortened to make room for the suffix. If a step fails, ingestr puts the previous table back. If it can't, the error names the tables that hold the previous and the new rows. The next ingestr load of the same table restores the backup if the target is missing, and the next successful `replace` removes what is left. Don't use these names for your own tables.
+
+- **The table is created anew.** The renames don't carry over partitioning, table properties, comments, grants, primary keys or indexes. A PostgreSQL table needs its primary key added again before the next `merge`.
+- **Hive commits aren't atomic across partitions.** If Trino itself stops during the commit, a partitioned table can hold a mix of old and new partitions. ingestr keeps all new rows in `<table>__ingestr_new` or in the staging table, and the error names it. Run the `replace` again to fix the table.
+- **PostgreSQL views.** A table that a view depends on can't be dropped. `replace` then fails, keeps the previous table under its name so the view still works, and leaves the new rows in `<table>__ingestr_new`.
+- **Connectors that can't rename tables at all.** ingestr copies the tables instead of renaming them. The table is then missing for as long as the copy takes, and the previous one is kept as the backup until the copy is complete.
 
 ## CDC destination notes
 

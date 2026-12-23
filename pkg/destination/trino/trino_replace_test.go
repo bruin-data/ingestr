@@ -2,7 +2,6 @@ package trino
 
 import (
 	"errors"
-	"regexp"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -201,38 +200,6 @@ func TestWriteBatch_FencesAppendsToExpectedIncarnation(t *testing.T) {
 		require.ErrorContains(t, err, "snapshot changed concurrently before append")
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
-}
-
-func TestSwapTableWithoutReplaceSupport_FallsBackToDropAndRename(t *testing.T) {
-	t.Parallel()
-
-	sameCols := func() *sqlmock.Rows {
-		return sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}).AddRow("id", "bigint", "YES")
-	}
-	replacement := &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}}
-	exists := `SELECT 1 FROM "memory".information_schema.tables`
-	drop := regexp.QuoteMeta(`DROP TABLE IF EXISTS "memory"."default"."tgt"`)
-	rename := regexp.QuoteMeta(`ALTER TABLE "memory"."_bruin_staging"."stg" RENAME TO "memory"."default"."tgt"`)
-
-	t.Run("schema mismatch replaces by drop and rename", func(t *testing.T) {
-		t.Parallel()
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer func() { _ = db.Close() }()
-		d := &TrinoDestination{db: db, catalog: "memory", schema: "default"}
-
-		mock.ExpectQuery(exists).WillReturnRows(sqlmock.NewRows([]string{"one"}).AddRow(1))
-		mock.ExpectQuery(`information_schema.columns`).WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}).AddRow("id", "bigint", "YES").AddRow("old", "varchar", "YES"))
-		mock.ExpectQuery(`information_schema.columns`).WillReturnRows(sameCols())
-		mock.ExpectExec(drop).WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectExec(rename).WillReturnResult(sqlmock.NewResult(0, 0))
-
-		require.NoError(t, d.swapTableWithoutReplaceSupport(t.Context(), "memory", "default", "tgt", "memory", "_bruin_staging", "stg", replacement))
-		require.NoError(t, mock.ExpectationsWereMet())
-	})
-
-	require.True(t, isTrinoOperationUnsupported(errors.New("NOT_SUPPORTED: This connector does not support modifying table rows")))
-	require.False(t, isTrinoOperationUnsupported(errors.New("Error reading response: connection reset by peer")))
 }
 
 func TestIsTrinoCommitConflict_RecognizesIcebergValidationConflicts(t *testing.T) {
