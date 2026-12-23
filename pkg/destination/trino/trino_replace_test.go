@@ -3,6 +3,8 @@ package trino
 import (
 	"errors"
 	"regexp"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -102,6 +104,60 @@ func TestMapTrinoTypeToColumn_PreservesStringLengths(t *testing.T) {
 		{"array(varchar)", schema.Column{DataType: schema.TypeArray, ArrayType: schema.TypeString}},
 	} {
 		require.Equal(t, tc.want, mapTrinoTypeToColumn(tc.dataType), tc.dataType)
+	}
+}
+
+func TestWriteBatch_KeepsInsertsBelowTrinoQueryLimit(t *testing.T) {
+	t.Parallel()
+
+	const trinoDefaultQueryMaxLength = 1_000_000
+	wide := strings.Repeat("x", 20_000)
+
+	for _, tc := range []struct {
+		name  string
+		rows  []string
+		sizes []int
+	}{
+		{name: "narrow rows keep the row limit", rows: slices.Repeat([]string{"a"}, 250), sizes: []int{100, 100, 50}},
+		{name: "wide rows are split", rows: slices.Repeat([]string{wide}, 100), sizes: []int{25, 37, 38}},
+		{name: "one oversized row is sent alone", rows: []string{"a", strings.Repeat("x", maxInsertSQLLength), "b"}, sizes: []int{1, 1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var sizes []int
+			var written []string
+			value := regexp.MustCompile(`\('([^']*)'\)`)
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherFunc(func(_, actual string) error {
+				rows := value.FindAllStringSubmatch(actual, -1)
+				if len(rows) > 1 && len(actual) > trinoDefaultQueryMaxLength {
+					return errors.New("QUERY_TEXT_TOO_LARGE")
+				}
+				sizes = append(sizes, len(rows))
+				for _, row := range rows {
+					written = append(written, row[1])
+				}
+				return nil
+			})))
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			for range tc.sizes {
+				mock.ExpectExec("").WillReturnResult(sqlmock.NewResult(0, 0))
+			}
+
+			b := array.NewRecordBuilder(memory.DefaultAllocator, arrow.NewSchema([]arrow.Field{{Name: "v", Type: arrow.BinaryTypes.String}}, nil))
+			defer b.Release()
+			b.Field(0).(*array.StringBuilder).AppendValues(tc.rows, nil)
+			records := make(chan source.RecordBatchResult, 1)
+			records <- source.RecordBatchResult{Batch: b.NewRecordBatch()}
+			close(records)
+
+			d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+			require.NoError(t, d.Write(t.Context(), records, destination.WriteOptions{Table: "analytics.events"}))
+			require.Equal(t, tc.sizes, sizes)
+			require.Equal(t, tc.rows, written)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
 	}
 }
 
