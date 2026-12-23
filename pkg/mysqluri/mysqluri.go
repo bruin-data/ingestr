@@ -6,6 +6,7 @@ package mysqluri
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 )
@@ -76,7 +77,7 @@ func ToDSN(uri string) (string, string, error) {
 		}
 		dsn += "@"
 	}
-	dsn += fmt.Sprintf("tcp(%s:%s)/%s", host, port, database)
+	dsn += fmt.Sprintf("tcp(%s)/%s", net.JoinHostPort(host, port), database)
 
 	query := u.Query()
 	query.Set("parseTime", "true")
