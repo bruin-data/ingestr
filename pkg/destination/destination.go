@@ -135,6 +135,9 @@ type MergeOptions struct {
 	// may span several statements.
 	CDCRunCertified bool
 	Parallelism     int
+	// TargetEmpty reports that the caller just created the target, so
+	// destinations may insert the deduplicated rows without matching.
+	TargetEmpty bool
 }
 
 // CDCSnapshotRange describes (After, Last] in PrimaryKeys order.

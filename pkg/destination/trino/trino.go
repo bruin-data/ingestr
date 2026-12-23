@@ -1215,6 +1215,9 @@ func (d *TrinoDestination) MergeTable(ctx context.Context, opts destination.Merg
 		return d.mergeCDC(ctx, opts)
 	}
 	if opts.CDCExpectedIncarnation == "" {
+		if opts.TargetEmpty {
+			return d.insertDeduplicated(ctx, opts)
+		}
 		return d.mergeTableLocked(ctx, opts, "", nil)
 	}
 
@@ -1290,24 +1293,6 @@ func (d *TrinoDestination) mergeTableLocked(
 		insertVals = append(insertVals, fmt.Sprintf("s.%s", quoteIdentifier(col)))
 	}
 
-	quotedPKsForPartition := make([]string, len(opts.PrimaryKeys))
-	for i, pk := range opts.PrimaryKeys {
-		quotedPKsForPartition[i] = quoteIdentifier(pk)
-	}
-	dedupWhere := "__bruin_dedup_rn = 1"
-	if incarnationPred != "" {
-		dedupWhere += " AND " + incarnationPred
-	}
-	dedupSource := fmt.Sprintf(
-		`(SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s%s) AS __bruin_dedup_rn FROM %s) AS _numbered WHERE %s)`,
-		strings.Join(insertCols, ", "),
-		strings.Join(insertCols, ", "),
-		strings.Join(quotedPKsForPartition, ", "),
-		mergeDedupOrderBy(opts, d.jsonType),
-		stagingFQN,
-		dedupWhere,
-	)
-
 	mergeSQL := fmt.Sprintf(
 		`MERGE INTO %s AS t
 USING %s AS s
@@ -1315,7 +1300,7 @@ ON %s
 WHEN MATCHED THEN UPDATE SET %s
 WHEN NOT MATCHED THEN INSERT (%s) VALUES (%s)`,
 		targetFQN,
-		dedupSource,
+		"("+buildDedupSelect(opts, d.jsonType, stagingFQN, incarnationPred)+")",
 		destination.MergeJoinCondition(strings.Join(onConditions, " AND "), opts.IncrementalPredicate),
 		strings.Join(updateSets, ", "),
 		strings.Join(insertCols, ", "),
@@ -1326,6 +1311,9 @@ WHEN NOT MATCHED THEN INSERT (%s) VALUES (%s)`,
 
 	if _, err := d.db.ExecContext(ctx, mergeSQL); err != nil {
 		config.LogFailedQuery(mergeSQL, err)
+		if strings.Contains(err.Error(), "without primary keys") {
+			return fmt.Errorf("failed to merge tables: %w; add a primary key on (%s) to %s in its database and rerun, since tables created by ingestr through Trino, including by replace, have none", err, strings.Join(quoteColumns(opts.PrimaryKeys), ", "), targetFQN)
+		}
 		return fmt.Errorf("failed to merge tables: %w", err)
 	}
 	if verifyLocks != nil {
@@ -1370,6 +1358,41 @@ func mergeKeyCondition(quotedKey string, nullable bool) string {
 	return fmt.Sprintf(
 		"IF(t.%[1]s IS NULL, ARRAY[], ARRAY[t.%[1]s]) = IF(s.%[1]s IS NULL, ARRAY[], ARRAY[s.%[1]s]) AND t.%[1]s IS NOT DISTINCT FROM s.%[1]s",
 		quotedKey,
+	)
+}
+
+// insertDeduplicated fills an empty target. Many connectors can't MERGE, or only into some tables.
+func (d *TrinoDestination) insertDeduplicated(ctx context.Context, opts destination.MergeOptions) error {
+	start := time.Now()
+	insertSQL := fmt.Sprintf(
+		"INSERT INTO %s (%s)\n%s",
+		qualifyTrinoTable(d.parseTableName(opts.TargetTable)),
+		strings.Join(quoteColumns(opts.Columns), ", "),
+		buildDedupSelect(opts, d.jsonType, qualifyTrinoTable(d.parseTableName(opts.StagingTable)), ""),
+	)
+	config.Debug("[TRINO DEDUP] Executing: %s", insertSQL)
+	if _, err := d.db.ExecContext(ctx, insertSQL); err != nil {
+		config.LogFailedQuery(insertSQL, err)
+		return fmt.Errorf("failed to insert deduplicated rows: %w", err)
+	}
+	config.Debug("[TRINO DEDUP] Insert completed in %v", time.Since(start))
+	return nil
+}
+
+// buildDedupSelect keeps one staged row per primary key.
+func buildDedupSelect(opts destination.MergeOptions, jsonType jsonTypeMode, stagingFQN, extraPred string) string {
+	rank := "__bruin_dedup_rn"
+	for i := 1; slices.ContainsFunc(opts.Columns, func(col string) bool { return strings.EqualFold(col, rank) }); i++ {
+		rank = fmt.Sprintf("__bruin_dedup_rn_%d", i)
+	}
+	where := rank + " = 1"
+	if extraPred != "" {
+		where += " AND " + extraPred
+	}
+	cols := strings.Join(quoteColumns(opts.Columns), ", ")
+	return fmt.Sprintf(
+		"SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s%s) AS %s FROM %s) AS _numbered WHERE %s",
+		cols, cols, strings.Join(quoteColumns(opts.PrimaryKeys), ", "), mergeDedupOrderBy(opts, jsonType), rank, stagingFQN, where,
 	)
 }
 
