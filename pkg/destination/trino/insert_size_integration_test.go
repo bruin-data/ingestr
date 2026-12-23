@@ -122,12 +122,12 @@ func TestTrinoInsertQueryLength(t *testing.T) {
 		}
 		require.NoError(t, pipeline.New(sizeTestConfig(t, destURI, "sizes.wide", config.StrategyMerge, rows)).Run(ctx))
 
-		sums := make([]string, 500)
+		sums := make([]string, 500) // added up with reduce, because 500 nested additions can overflow Trino's stack
 		for c := range sums {
 			sums[c] = fmt.Sprintf("count_if(c%d = id * 1000 + %d)", c, c)
 		}
 		var total, distinct, matching int
-		require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*), count(DISTINCT id), "+strings.Join(sums, " + ")+" FROM iceberg.sizes.wide").Scan(&total, &distinct, &matching))
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*), count(DISTINCT id), reduce(ARRAY["+strings.Join(sums, ", ")+"], BIGINT '0', (total, n) -> total + n, total -> total) FROM iceberg.sizes.wide").Scan(&total, &distinct, &matching))
 		require.Equal(t, []int{100, 100, 50_000}, []int{total, distinct, matching})
 	})
 }

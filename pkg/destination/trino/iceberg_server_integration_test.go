@@ -4,6 +4,7 @@ package trino
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"strings"
 	"sync"
@@ -36,8 +37,8 @@ func TestMain(m *testing.M) {
 
 // SharedIcebergAddress returns the host and port of a Trino server in UTC with an Iceberg catalog named
 // iceberg. All tests of the package use the same server, because starting one takes longer than most
-// tests, so each needs its own schema.
-func SharedIcebergAddress(t *testing.T) string {
+// tests. The test's schema and the staging schema are dropped when the test ends.
+func SharedIcebergAddress(t *testing.T, schemaName string) string {
 	t.Helper()
 	sharedIceberg.once.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -45,6 +46,15 @@ func SharedIcebergAddress(t *testing.T) string {
 		sharedIceberg.container, sharedIceberg.address, sharedIceberg.err = runIcebergServer(ctx, "UTC")
 	})
 	require.NoError(t, sharedIceberg.err)
+	t.Cleanup(func() {
+		db, err := sql.Open("trino", "http://test@"+sharedIceberg.address)
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		for _, name := range []string{schemaName, "_bruin_staging"} {
+			_, err := db.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS iceberg."+quoteIdentifier(name)+" CASCADE")
+			require.NoError(t, err)
+		}
+	})
 	return sharedIceberg.address
 }
 

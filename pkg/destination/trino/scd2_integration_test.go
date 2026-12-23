@@ -20,7 +20,7 @@ func TestSCD2Iceberg(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 	dest := NewTrinoDestination()
-	require.NoError(t, dest.Connect(ctx, "trino://test@"+SharedIcebergAddress(t)+"/iceberg/scd2"))
+	require.NoError(t, dest.Connect(ctx, "trino://test@"+SharedIcebergAddress(t, "scd2")+"/iceberg/scd2"))
 	defer func() { _ = dest.Close(context.Background()) }()
 	require.NoError(t, dest.Exec(ctx, "CREATE SCHEMA iceberg.scd2"))
 

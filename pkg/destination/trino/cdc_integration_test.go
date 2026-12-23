@@ -25,7 +25,7 @@ import (
 func connectIcebergForCDC(t *testing.T, ctx context.Context, defaultSchema string) (*TrinoDestination, string) {
 	t.Helper()
 
-	uri := fmt.Sprintf("trino://test@%s/iceberg/%s", SharedIcebergAddress(t), defaultSchema)
+	uri := fmt.Sprintf("trino://test@%s/iceberg/%s", SharedIcebergAddress(t, defaultSchema), defaultSchema)
 	dest := NewTrinoDestination()
 	require.NoError(t, dest.Connect(ctx, uri))
 	t.Cleanup(func() { _ = dest.Close(context.Background()) })

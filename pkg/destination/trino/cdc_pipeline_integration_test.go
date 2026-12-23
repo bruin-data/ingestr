@@ -29,7 +29,7 @@ import (
 // openIcebergSchema creates a schema on the shared Trino server.
 func openIcebergSchema(t *testing.T, ctx context.Context, schemaName string) (string, *sql.DB) {
 	t.Helper()
-	return openIcebergSchemaAt(t, ctx, trino.SharedIcebergAddress(t), schemaName)
+	return openIcebergSchemaAt(t, ctx, trino.SharedIcebergAddress(t, schemaName), schemaName)
 }
 
 func openIcebergSchemaAt(t *testing.T, ctx context.Context, address, schemaName string) (string, *sql.DB) {
