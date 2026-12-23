@@ -101,7 +101,7 @@ connection-password=testpass
 
 	for _, catalog := range []string{"pg", "memory"} {
 		t.Run(catalog, func(t *testing.T) {
-			load := func(t *testing.T, table string, strategy config.IncrementalStrategy, stagingDataset string, lines ...string) error {
+			loadKeyed := func(t *testing.T, table string, strategy config.IncrementalStrategy, stagingDataset string, primaryKeys []string, incrementalKey string, lines ...string) error {
 				t.Helper()
 				source := filepath.Join(t.TempDir(), "rows.jsonl")
 				require.NoError(t, os.WriteFile(source, []byte(strings.Join(lines, "\n")+"\n"), 0o600))
@@ -112,9 +112,16 @@ connection-password=testpass
 					DestTable:           table,
 					IncrementalStrategy: strategy,
 					StagingDataset:      stagingDataset,
+					PrimaryKeys:         primaryKeys,
+					IncrementalKey:      incrementalKey,
+					SchemaNaming:        "direct",
 					NoLoadTimestamp:     true,
 					NoRunID:             true,
 				}).Run(ctx)
+			}
+			load := func(t *testing.T, table string, strategy config.IncrementalStrategy, stagingDataset string, lines ...string) error {
+				t.Helper()
+				return loadKeyed(t, table, strategy, stagingDataset, nil, "", lines...)
 			}
 			rows := func(t *testing.T, table string) []string {
 				t.Helper()
@@ -167,6 +174,45 @@ connection-password=testpass
 				})
 			}
 
+			t.Run("primary key", func(t *testing.T) {
+				// 150 filler rows put the duplicates of a key in different INSERT statements.
+				filler := func(first int) (lines []string) {
+					for i := range 150 {
+						lines = append(lines, fmt.Sprintf(`{"tenant":9,"id":%d,"ver":1,"val":"filler"}`, first+i))
+					}
+					return lines
+				}
+				batch := append([]string{
+					`{"tenant":1,"id":1,"ver":3,"val":"latest"}`,
+					`{"tenant":1,"id":2,"ver":null,"val":"null"}`,
+					`{"tenant":2,"id":1,"ver":1,"val":"other tenant"}`,
+					`{"tenant":null,"id":1,"ver":1,"val":"old null tenant"}`,
+				}, filler(100)...)
+				batch = append(batch,
+					`{"tenant":1,"id":1,"ver":2,"val":"stale"}`,
+					`{"tenant":1,"id":2,"ver":-1,"val":"set"}`,
+					`{"tenant":null,"id":1,"ver":2,"val":"new null tenant"}`,
+				)
+				want := []string{"1|1|3|latest", "1|2|-1|set", "2|1|1|other tenant", "NULL|1|2|new null tenant"}
+				got := func(table string) []string {
+					return query(t, fmt.Sprintf(`SELECT concat_ws('|', coalesce(CAST(tenant AS VARCHAR), 'NULL'), CAST(id AS VARCHAR), CAST(ver AS VARCHAR), val)
+FROM %s.%s WHERE val <> 'filler' ORDER BY tenant, id`, catalog, table))
+				}
+
+				exec(t, fmt.Sprintf("DROP TABLE IF EXISTS %s.shop.orders", catalog))
+				for range 2 {
+					require.NoError(t, loadKeyed(t, "shop.orders", config.StrategyReplace, "", []string{"tenant", "id"}, "ver", batch...))
+					require.Equal(t, want, got("shop.orders"))
+					require.Equal(t, []string{"154"}, query(t, fmt.Sprintf("SELECT CAST(count(*) AS VARCHAR) FROM %s.shop.orders", catalog)))
+					require.Equal(t, []string{"orders"}, tables(t, "shop"))
+				}
+
+				exec(t, fmt.Sprintf("DROP TABLE %s.shop.orders", catalog))
+				require.NoError(t, loadKeyed(t, "shop.orders", config.StrategyReplace, "", []string{"id"}, "",
+					`{"id":1,"__bruin_dedup_rn":7}`, `{"id":1,"__bruin_dedup_rn":7}`, `{"id":2,"__bruin_dedup_rn":8}`))
+				require.Equal(t, []string{`{"__bruin_dedup_rn":7,"id":1}`, `{"__bruin_dedup_rn":8,"id":2}`}, rows(t, "shop.orders"))
+			})
+
 			t.Run("interrupted swap", func(t *testing.T) {
 				interrupt := func() {
 					exec(t, fmt.Sprintf("DROP TABLE IF EXISTS %s.shop.orders", catalog))
@@ -186,6 +232,23 @@ connection-password=testpass
 			})
 		})
 	}
+
+	t.Run("PostgreSQL merge after replace", func(t *testing.T) {
+		load := func(strategy config.IncrementalStrategy, line string) error {
+			source := filepath.Join(t.TempDir(), "rows.jsonl")
+			require.NoError(t, os.WriteFile(source, []byte(line+"\n"), 0o600))
+			return pipeline.New(&config.IngestConfig{
+				SourceURI: "jsonl://" + source, SourceTable: "rows",
+				DestURI: fmt.Sprintf("trino://test@%s:%s/pg/default", host, port.Port()), DestTable: "shop.keyed",
+				IncrementalStrategy: strategy, PrimaryKeys: []string{"id"}, NoLoadTimestamp: true, NoRunID: true,
+			}).Run(ctx)
+		}
+		require.NoError(t, load(config.StrategyReplace, `{"id":1,"val":"a"}`))
+		require.ErrorContains(t, load(config.StrategyMerge, `{"id":1,"val":"b"}`), `add a primary key on ("id") to "pg"."shop"."keyed"`)
+		exec(t, `CALL pg.system.execute(query => 'ALTER TABLE shop.keyed ADD PRIMARY KEY (id)')`)
+		require.NoError(t, load(config.StrategyMerge, `{"id":1,"val":"b"}`))
+		require.Equal(t, []string{"1 b"}, query(t, "SELECT concat_ws(' ', CAST(id AS VARCHAR), val) FROM pg.shop.keyed"))
+	})
 
 	t.Run("PostgreSQL view on the target", func(t *testing.T) {
 		exec(t, "CREATE TABLE pg.shop.viewed AS SELECT BIGINT '1' AS id")
