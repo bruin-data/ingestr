@@ -133,6 +133,12 @@ func TestDialectColumnExpression(t *testing.T) {
 	cases := map[string]string{
 		"INTERVAL":                      `CAST("c" AS VARCHAR)`,
 		"TIME WITH TIME ZONE":           `CAST("c" AS VARCHAR)`,
+		"INTERVAL[]":                    `CAST("c" AS VARCHAR[])`,
+		"INTERVAL[][]":                  `CAST("c" AS VARCHAR[][])`,
+		"INTERVAL[2]":                   `CAST("c" AS VARCHAR)`,
+		"INTERVAL[2][]":                 `CAST("c" AS VARCHAR[])`,
+		"INTERVAL[][12]":                `CAST("c" AS VARCHAR)`,
+		"TIME WITH TIME ZONE[]":         `CAST("c" AS VARCHAR[])`,
 		"STRUCT(a INTEGER, b VARCHAR)":  `CAST(to_json("c") AS VARCHAR)`,
 		"MAP(VARCHAR, INTEGER)":         `CAST(to_json("c") AS VARCHAR)`,
 		"STRUCT(x INTEGER)[]":           `CAST(to_json("c") AS VARCHAR)`,
@@ -142,6 +148,8 @@ func TestDialectColumnExpression(t *testing.T) {
 		"HUGEINT":                       "",
 		"VARCHAR":                       "",
 		"INTEGER[]":                     "",
+		"INTEGER[2]":                    "",
+		"TIME[]":                        "",
 		"TIME":                          "",
 		"UNION(num INTEGER, s VARCHAR)": "",
 	}
