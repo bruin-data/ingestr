@@ -99,7 +99,8 @@ func TestColumnValueRepairsDuckDBJSON(t *testing.T) {
 		`["a\`:    `["a\`,
 		``:        ``,
 	} {
-		assert.Equal(t, want, columnValue(in, list))
-		assert.Equal(t, in, columnValue(in, arrow.BinaryTypes.String))
+		assert.Equal(t, want, columnValue(in, list, false))
+		assert.Equal(t, want, columnValue(in, arrow.BinaryTypes.String, true))
+		assert.Equal(t, in, columnValue(in, arrow.BinaryTypes.String, false))
 	}
 }

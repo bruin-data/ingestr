@@ -106,11 +106,12 @@ func nestedValue(rv reflect.Value) interface{} {
 	}
 }
 
-// columnValue prepares a driver value for a builder of type dt.
-func columnValue(v interface{}, dt arrow.DataType) interface{} {
+// columnValue prepares a driver value for a builder of type dt. isJSON tells that
+// the column was selected as JSON text.
+func columnValue(v interface{}, dt arrow.DataType, isJSON bool) interface{} {
 	switch val := v.(type) {
 	case string:
-		if dt.ID() == arrow.LIST {
+		if isJSON || dt.ID() == arrow.LIST {
 			return repairJSON(val)
 		}
 		return v
@@ -167,10 +168,10 @@ func repairJSON(s string) string {
 			}
 		case c == '.' && (i == 0 || s[i-1] < '0' || s[i-1] > '9'):
 			replace(i, i, "0")
-		case strings.HasPrefix(s[i:], "NaN"):
+		case c == 'N' && strings.HasPrefix(s[i:], "NaN"):
 			replace(i, i+3, `"NaN"`)
 			i += 2
-		case strings.HasPrefix(s[i:], "Infinity"):
+		case c == 'I' && strings.HasPrefix(s[i:], "Infinity"):
 			if i > 0 && s[i-1] == '-' {
 				replace(i-1, i+8, `"-Inf"`)
 			} else {
@@ -194,13 +195,21 @@ func CopyString(s string) string {
 // RowsToArrowBatch converts up to batchSize SQL rows to Arrow, stopping when
 // maxBatchBytes is reached. A zero limit disables the respective bound.
 func RowsToArrowBatch(rows *sql.Rows, arrowSchema *arrow.Schema, batchSize int, maxBatchBytes int64) (arrow.RecordBatch, int64, error) {
+	return rowsToArrowBatch(rows, arrowSchema, nil, batchSize, maxBatchBytes)
+}
+
+// rowsToArrowBatch is RowsToArrowBatch for rows where the columns in jsonColumns
+// were selected as JSON text.
+func rowsToArrowBatch(rows *sql.Rows, arrowSchema *arrow.Schema, jsonColumns map[string]bool, batchSize int, maxBatchBytes int64) (arrow.RecordBatch, int64, error) {
 	mem := memory.NewGoAllocator()
 	numFields := arrowSchema.NumFields()
 	builders := make([]array.Builder, numFields)
 	values := make([]any, numFields)
 	scanDest := make([]any, numFields)
 
+	isJSON := make([]bool, numFields)
 	for i, field := range arrowSchema.Fields() {
+		isJSON[i] = jsonColumns[field.Name]
 		builders[i] = array.NewBuilder(mem, field.Type)
 		scanDest[i] = &values[i]
 	}
@@ -220,7 +229,7 @@ func RowsToArrowBatch(rows *sql.Rows, arrowSchema *arrow.Schema, batchSize int, 
 				val = nil
 			}
 			// Builders copy variable-length data before the next rows.Next call.
-			val = columnValue(val, arrowSchema.Field(i).Type)
+			val = columnValue(val, arrowSchema.Field(i).Type, isJSON[i])
 			arrowconv.AppendValue(builders[i], val)
 			if maxBatchBytes > 0 {
 				accBytes += arrowconv.ValueBytes(val)

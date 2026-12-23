@@ -67,6 +67,12 @@ func TestDuckDBSourceNestedValues(t *testing.T) {
 		{"rejected by JSON/table", false, []duckDBArrayColumn{
 			{"struct_list", "[{'a': 'NaN', 'b': 'NaN'}, {'a': '-infinity', 'b': NULL}, {'a': 'infinity', 'b': NULL}]::STRUCT(a DOUBLE, b VARCHAR)[]", "VARCHAR[]", `['{"a":"NaN","b":"NaN"}', '{"a":"-Inf","b":null}', '{"a":"+Inf","b":null}']`},
 			{"deep_list", "[[['NaN'::DOUBLE, 1.5]]]", "VARCHAR[][]", `[['["NaN",1.5]']]`},
+			{"fixed_struct", "[{'a': '-0.5'}]::STRUCT(a DECIMAL(18,18))[1]", "VARCHAR", `'[{"a":-0.500000000000000000}]'`},
+			{"fixed_map", "[MAP {'k': 0.5}]::MAP(VARCHAR, DECIMAL(18,18))[1]", "VARCHAR", `'[{"k":0.500000000000000000}]'`},
+			{"struct", "{'a': '-0.5'::DECIMAL(18,18), 'b': 'NaN'::DOUBLE, 'c': 'NaN .5'}", "VARCHAR", `'{"a":-0.500000000000000000,"b":"NaN","c":"NaN .5"}'`},
+			{"map", "MAP {'k': '-infinity'::DOUBLE}", "VARCHAR", `'{"k":"-Inf"}'`},
+			{"text", "'-.5 NaN Infinity'", "VARCHAR", "'-.5 NaN Infinity'"},
+			{"duration", "INTERVAL '-0.5 seconds'", "INTERVAL", "'-00:00:00.5'"},
 		}},
 		{"rejected by JSON/query", true, []duckDBArrayColumn{
 			{"floats", "{'a': 'NaN'::DOUBLE, 'b': 'infinity'::DOUBLE, 'c': '-infinity'::FLOAT, 'd': 1.5::DOUBLE}", "VARCHAR", `'{"a":"NaN","b":"+Inf","c":"-Inf","d":1.5}'`},

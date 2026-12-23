@@ -280,15 +280,15 @@ func (d *Dialect) ParsePrimaryKeyResult(rawValue interface{}) []string {
 
 // ColumnExpression reads types the ADBC conversion loses through DuckDB itself:
 // INTERVAL and TIMETZ as text, nested values (and lists of them) as JSON.
-func (d *Dialect) ColumnExpression(nativeType, quotedColumn string) string {
+func (d *Dialect) ColumnExpression(nativeType, quotedColumn string) (string, bool) {
 	t := strings.ToUpper(strings.TrimSpace(nativeType))
 	switch {
 	case t == "INTERVAL", t == "TIME WITH TIME ZONE", t == "TIMETZ":
-		return "CAST(" + quotedColumn + " AS VARCHAR)"
+		return "CAST(" + quotedColumn + " AS VARCHAR)", false
 	case isNestedDuckDBType(strings.TrimRight(t, "[]")):
-		return "CAST(to_json(" + quotedColumn + ") AS VARCHAR)"
+		return "CAST(to_json(" + quotedColumn + ") AS VARCHAR)", true
 	default:
-		return ""
+		return "", false
 	}
 }
 

@@ -1,6 +1,7 @@
 package duckdb
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/bruin-data/ingestr/pkg/source/adbc"
@@ -136,14 +137,19 @@ func TestDialectColumnExpression(t *testing.T) {
 		"STRUCT(a INTEGER, b VARCHAR)":  `CAST(to_json("c") AS VARCHAR)`,
 		"MAP(VARCHAR, INTEGER)":         `CAST(to_json("c") AS VARCHAR)`,
 		"STRUCT(x INTEGER)[]":           `CAST(to_json("c") AS VARCHAR)`,
+		"STRUCT(x INTEGER)[2]":          `CAST(to_json("c") AS VARCHAR)`,
 		"VARCHAR":                       "",
 		"INTEGER[]":                     "",
 		"TIME":                          "",
 		"UNION(num INTEGER, s VARCHAR)": "",
 	}
 	for nativeType, want := range cases {
-		if got := provider.ColumnExpression(nativeType, `"c"`); got != want {
+		got, isJSON := provider.ColumnExpression(nativeType, `"c"`)
+		if got != want {
 			t.Errorf("ColumnExpression(%q) = %q, want %q", nativeType, got, want)
+		}
+		if wantJSON := strings.Contains(want, "to_json"); isJSON != wantJSON {
+			t.Errorf("ColumnExpression(%q) isJSON = %t, want %t", nativeType, isJSON, wantJSON)
 		}
 	}
 }

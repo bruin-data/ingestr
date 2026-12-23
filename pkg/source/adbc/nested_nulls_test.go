@@ -300,7 +300,7 @@ func TestColumnValueKeepsValuesJSONRejects(t *testing.T) {
 	text := func(v any) string {
 		b := array.NewStringBuilder(memory.DefaultAllocator)
 		defer b.Release()
-		arrowconv.AppendValue(b, columnValue(v, arrow.BinaryTypes.String))
+		arrowconv.AppendValue(b, columnValue(v, arrow.BinaryTypes.String, false))
 		arr := b.NewStringArray()
 		defer arr.Release()
 		require.False(t, arr.IsNull(0))
