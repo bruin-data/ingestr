@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -184,6 +185,10 @@ type DeleteInsertOptions struct {
 	// it; the target is aliased like the merge target (t or target).
 	IncrementalPredicate string
 }
+
+// ErrStagingRetained marks a SwapTable error after which the staging table may hold the only complete
+// copy of the new rows. The error names the table, and the caller must not drop it.
+var ErrStagingRetained = errors.New("staging table retained")
 
 type SwapOptions struct {
 	StagingTable                  string

@@ -1068,34 +1068,22 @@ func (d *TrinoDestination) swapTableWithoutReplaceSupport(
 	targetCatalog, targetSchema, targetName, stagingCatalog, stagingSchema, stagingName string,
 	tableSchema *schema.TableSchema,
 ) error {
-	targetFQN := qualifyTrinoTable(targetCatalog, targetSchema, targetName)
-	stagingFQN := qualifyTrinoTable(stagingCatalog, stagingSchema, stagingName)
-	existsSQL := fmt.Sprintf(
-		`SELECT 1 FROM %s.information_schema.tables
-		WHERE lower(table_schema) = lower(%s) AND lower(table_name) = lower(%s) AND table_type = 'BASE TABLE'`,
-		quoteIdentifier(targetCatalog),
-		escapeString(targetSchema),
-		escapeString(targetName),
-	)
-	var one int
-	err := d.db.QueryRowContext(ctx, existsSQL).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) || isTrinoMissingObject(err) {
-		renameSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", stagingFQN, targetFQN)
-		if _, renameErr := d.db.ExecContext(ctx, renameSQL); renameErr != nil {
-			config.LogFailedQuery(renameSQL, renameErr)
-			return fmt.Errorf("failed to move staging table to absent target %s: %w", targetFQN, renameErr)
-		}
-		return nil
-	}
+	target := trinoTable{targetCatalog, targetSchema, targetName}
+	staging := trinoTable{stagingCatalog, stagingSchema, stagingName}
+	previous := target.swapBackup()
+	targetFQN, stagingFQN := target.fqn(), staging.fqn()
+	found, err := d.existingTables(ctx, target, previous)
 	if err != nil {
-		config.LogFailedQuery(existsSQL, err)
 		return fmt.Errorf("failed to inspect target table %s before swap: %w", targetFQN, err)
+	}
+	if !found[target] {
+		return d.replaceTableByRename(ctx, target, staging)
 	}
 
 	insertCols, err := d.replacementInsertColumns(ctx, targetCatalog, targetSchema, targetName, stagingCatalog, stagingSchema, stagingName, tableSchema)
 	if errors.Is(err, errTrinoReplacementSchemaMismatch) {
-		config.Debug("[TRINO] %v; replacing %s by drop and rename", err, targetFQN)
-		return d.replaceTableByDropAndRename(ctx, targetFQN, stagingFQN)
+		config.Debug("[TRINO] %v; replacing %s by rename", err, targetFQN)
+		return d.replaceTableByRename(ctx, target, staging)
 	}
 	if err != nil {
 		return err
@@ -1105,7 +1093,7 @@ func (d *TrinoDestination) swapTableWithoutReplaceSupport(
 	tx, err := d.BeginTransaction(ctx)
 	if err != nil {
 		if isTrinoOperationUnsupported(err) {
-			return d.replaceTableByDropAndRename(ctx, targetFQN, stagingFQN)
+			return d.replaceTableByRename(ctx, target, staging)
 		}
 		return fmt.Errorf("failed to start transactional swap for %s: %w", targetFQN, err)
 	}
@@ -1125,50 +1113,41 @@ func (d *TrinoDestination) swapTableWithoutReplaceSupport(
 		if isTrinoOperationUnsupported(err) {
 			rollback()
 			committed = true
-			return d.replaceTableByDropAndRename(ctx, targetFQN, stagingFQN)
+			return d.replaceTableByRename(ctx, target, staging)
 		}
 		return fmt.Errorf("failed to clear target table %s during transactional swap: %w", targetFQN, err)
 	}
 	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) SELECT %s FROM %s", targetFQN, colList, colList, stagingFQN)
 	if err := tx.Exec(ctx, insertSQL); err != nil {
+		if isTrinoOperationUnsupported(err) {
+			rollback()
+			committed = true
+			return d.replaceTableByRename(ctx, target, staging)
+		}
 		return fmt.Errorf("failed to populate target table %s during transactional swap: %w", targetFQN, err)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("failed to commit transactional swap for %s: %w", targetFQN, err)
-	}
+	swapCtx, release := source.WithoutCancelWithConnectorLease(ctx)
+	defer release()
 	committed = true
-	_, _ = d.db.ExecContext(context.WithoutCancel(ctx), "DROP TABLE IF EXISTS "+stagingFQN)
+	if err := tx.Commit(swapCtx); err != nil {
+		// The commit may have been applied, in part or in full, so keep the new rows where the
+		// caller's staging cleanup can't reach them.
+		err = fmt.Errorf("failed to commit transactional swap for %s: %w", targetFQN, err)
+		next := target.swapNew(time.Now())
+		if _, keepErr := d.placeTable(swapCtx, staging, next); keepErr != nil {
+			return fmt.Errorf("%w; %w: the new rows are kept in %s or %s", err, destination.ErrStagingRetained, stagingFQN, next.fqn())
+		}
+		return fmt.Errorf("%w; the new rows are kept in %s", err, next.fqn())
+	}
+	_ = d.dropSwapTable(swapCtx, staging)
+	if found[previous] {
+		_ = d.dropSwapTable(swapCtx, previous)
+	}
+	d.dropOldSwapTables(swapCtx, target)
 	return nil
 }
 
 var errTrinoReplacementSchemaMismatch = errors.New("existing table's columns differ from the replacement's")
-
-// replaceTableByDropAndRename is the replace path for catalogs that support neither CREATE OR REPLACE
-// nor a transactional DELETE+INSERT, or whose existing table has a different schema. It is not atomic:
-// readers can briefly see no table, as with the plain drop-and-create replace.
-func (d *TrinoDestination) replaceTableByDropAndRename(ctx context.Context, targetFQN, stagingFQN string) error {
-	dropSQL := "DROP TABLE IF EXISTS " + targetFQN
-	if _, err := d.db.ExecContext(ctx, dropSQL); err != nil {
-		config.LogFailedQuery(dropSQL, err)
-		return fmt.Errorf("failed to drop target table %s before replacing it: %w", targetFQN, err)
-	}
-	renameSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", stagingFQN, targetFQN)
-	if _, err := d.db.ExecContext(context.WithoutCancel(ctx), renameSQL); err != nil {
-		config.LogFailedQuery(renameSQL, err)
-		return fmt.Errorf("failed to move staging table %s to %s (the replacement rows remain in the staging table): %w", stagingFQN, targetFQN, err)
-	}
-	return nil
-}
-
-func isTrinoOperationUnsupported(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "not support") ||
-		strings.Contains(msg, "not_supported") ||
-		strings.Contains(msg, "did not return a transaction id")
-}
 
 // replacementInsertColumns returns the replacement's columns, matched to the existing target by name,
 // for catalogs that cannot replace a table. DELETE+INSERT keeps the target's schema, so any column or
@@ -1601,6 +1580,18 @@ func (d *TrinoDestination) GetTableSchema(ctx context.Context, table string) (*s
 		return nil, err
 	}
 
+	found, err := d.readTableSchema(ctx, table, catalog, schemaName, tableName)
+	if err != nil || found != nil {
+		return found, err
+	}
+	restored, err := d.restoreInterruptedReplace(ctx, trinoTable{catalog, schemaName, tableName})
+	if err != nil || !restored {
+		return nil, err
+	}
+	return d.readTableSchema(ctx, table, catalog, schemaName, tableName)
+}
+
+func (d *TrinoDestination) readTableSchema(ctx context.Context, table, catalog, schemaName, tableName string) (*schema.TableSchema, error) {
 	query := fmt.Sprintf(
 		`SELECT column_name, data_type, is_nullable
 		FROM %s.information_schema.columns
