@@ -401,7 +401,7 @@ func (r *CDCReader) resnapshotTable(ctx context.Context, slotName string, table 
 	if err := sendResult(ctx, results, source.RecordBatchResult{TableName: table.Name, TableInfo: &table}); err != nil {
 		return 0, err
 	}
-	snapshot := &Snapshot{source: r.source, tableName: table.Name, tableSchema: table.Schema, cdcConfig: r.cdcConfig}
+	snapshot := &Snapshot{source: r.source, loss: r.source.loss, tableName: table.Name, tableSchema: table.Schema, cdcConfig: r.cdcConfig}
 	tableResults := make(chan source.RecordBatchResult, 8)
 	go func() {
 		defer close(tableResults)

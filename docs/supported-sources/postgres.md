@@ -21,6 +21,34 @@ URI parameters:
 
 The same URI structure can be used both for sources and destinations. You can read more about SQLAlchemy's Postgres dialect [here](https://docs.sqlalchemy.org/en/14/dialects/postgresql.html).
 
+## Numeric columns
+
+Columns declared as `numeric(p,s)` keep their precision and scale. This also applies to the columns of a `query:` read, as long as PostgreSQL reports a precision for them: plain columns do, computed expressions such as `a / 3` do not.
+
+A `numeric` column without a precision, and a computed numeric expression, is loaded as `DECIMAL(38,9)`: 29 digits before the decimal point and 9 after it. The same rules apply to table reads, `query:` reads, `numeric[]` elements and CDC:
+
+- **Values with more than 9 decimals are rounded** to 9, half away from zero. The load succeeds, and ingestr prints one warning per column. Trailing zeros are not a loss, so `1.500000000000` does not trigger it.
+- **Values that cannot be stored fail the load**: numbers with more than 29 digits before the decimal point, `NaN`, `Infinity` and `-Infinity`. The error names the column.
+
+Use `--columns` to keep such values. It is applied while reading, so nothing is lost first:
+
+```bash
+ingestr ingest \
+   --source-uri 'postgresql://user:pass@localhost/app?sslmode=disable' \
+   --source-table 'public.measurements' \
+   --dest-uri 'duckdb:///warehouse.db' \
+   --dest-table 'main.measurements' \
+   --columns 'reading:string,ratio:decimal(38,18)'
+```
+
+`string` keeps every value exactly, including `NaN` and the infinities, and is the only choice for `numeric[]`. `decimal(38,18)` keeps 18 decimals but holds only 20 digits before the decimal point.
+
+If the destination table already exists with a narrower decimal column that cannot be widened, values are rounded to that column's scale and ingestr warns about it. Rebuild the table with `--full-refresh` to keep every decimal. Values that an earlier run already rounded are not repaired until the table is reloaded.
+
+In CDC, a value that cannot be stored stops the run before its position is confirmed. Run it again with `--columns 'column:string'` to continue from the same change, or use `--full-refresh` if the destination cannot change the column to text. When several tables are replicated, a `--columns` entry applies to that column name in every table.
+
+`NaN` in a column declared as `numeric(p,s)` is still loaded as `NULL` by table reads and CDC streaming.
+
 ## Change Data Capture (postgres+cdc)
 
 The `postgres+cdc://` scheme reads changes through PostgreSQL logical replication instead of querying tables: an initial snapshot of each table followed by every insert, update, and delete, applied to the destination with the `merge` strategy. It requires `wal_level=logical` on the source and a user with the `REPLICATION` privilege.

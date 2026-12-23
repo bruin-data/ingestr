@@ -7,12 +7,14 @@ import (
 	"math/big"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/jackc/pgx/v5"
@@ -31,14 +33,45 @@ type PostgresSource struct {
 	uri        string
 	snapshot   string
 	schemaFunc SchemaFunc
+	overrides  ColumnOverrides
+	loss       *numericguard.Loss
+	// queryDecimals holds the names of numeric columns seen in custom queries.
+	queryDecimals sync.Map
 }
 
 func NewPostgresSource() *PostgresSource {
-	return &PostgresSource{}
+	return &PostgresSource{loss: numericguard.NewLoss()}
 }
 
 func NewPostgresSourceWithSchemaFunc(fn SchemaFunc) *PostgresSource {
-	return &PostgresSource{schemaFunc: fn}
+	return &PostgresSource{schemaFunc: fn, loss: numericguard.NewLoss()}
+}
+
+// SetColumnOverrides implements source.ColumnOverrider.
+func (s *PostgresSource) SetColumnOverrides(columns, schemaNaming string) error {
+	overrides, err := ParseColumnOverrides(columns, schemaNaming)
+	if err != nil {
+		return err
+	}
+	s.overrides = overrides
+	return nil
+}
+
+// ChecksQueryDecimal implements source.ColumnOverrider.
+func (s *PostgresSource) ChecksQueryDecimal(column string) bool {
+	_, ok := s.queryDecimals.Load(column)
+	return ok
+}
+
+func (s *PostgresSource) queryColumns(typeMap *pgtype.Map, fields []pgconn.FieldDescription) []schema.Column {
+	columns := make([]schema.Column, len(fields))
+	for i, field := range fields {
+		columns[i] = s.overrides.queryColumn(typeMap, field)
+		if columns[i].NumericCheck != schema.NumericUnchecked {
+			s.queryDecimals.Store(columns[i].Name, struct{}{})
+		}
+	}
+	return columns
 }
 
 func (s *PostgresSource) Schemes() []string {
@@ -85,6 +118,7 @@ func (s *PostgresSource) Connect(ctx context.Context, uri string) error {
 }
 
 func (s *PostgresSource) Close(ctx context.Context) error {
+	s.loss.Report()
 	if s.pool != nil {
 		s.pool.Close()
 	}
@@ -220,9 +254,6 @@ func (s *PostgresSource) getSchema(ctx context.Context, table string) (*schema.T
 		}
 
 		dt, precision, scale, arrayType := MapPostgresToDataType(pgType)
-		if p, sc := NumericTypmodPrecisionScale(typmod); udtName == "_numeric" && p > 0 {
-			precision, scale = p-min(sc, 0), max(sc, 0)
-		}
 
 		col := schema.Column{
 			Name:      columnName,
@@ -250,13 +281,8 @@ func (s *PostgresSource) getSchema(ctx context.Context, table string) (*schema.T
 			col.Scale = scale
 		}
 
-		// Decimals wider than Decimal256 can hold (76 digits) would overflow the
-		// Arrow builder and panic; carry them as exact text instead.
-		if col.DataType == schema.TypeDecimal && col.Precision > maxDecimal256Precision {
-			col.DataType = schema.TypeString
-			col.Precision = 0
-			col.Scale = 0
-		}
+		SetNumericSchema(&col, numericPrecision, numericScale, typmod)
+		s.overrides.ApplyTable(&col)
 
 		if charMaxLen != nil {
 			col.MaxLength = *charMaxLen
@@ -351,7 +377,7 @@ func (s *PostgresSource) readQuery(ctx context.Context, table string, columns []
 
 		for {
 			startBatch := time.Now()
-			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, batchSize, opts.MaxBatchBytes)
+			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, batchSize, opts.MaxBatchBytes, s.loss)
 			if err != nil {
 				source.SendResult(ctx, results, source.RecordBatchResult{Err: err})
 				return
@@ -420,22 +446,7 @@ func (s *PostgresSource) getCustomQuerySchema(ctx context.Context, query string)
 
 	fields := rows.FieldDescriptions()
 	typeMap := conn.Conn().TypeMap()
-	columns := make([]schema.Column, len(fields))
-	for i, fd := range fields {
-		pgTypeName := "text"
-		if t, ok := typeMap.TypeForOID(fd.DataTypeOID); ok {
-			pgTypeName = t.Name
-		}
-		dt, precision, scale, arrayType := MapPostgresToDataType(pgTypeName)
-		columns[i] = schema.Column{
-			Name:      string(fd.Name),
-			DataType:  dt,
-			Nullable:  true,
-			Precision: precision,
-			Scale:     scale,
-			ArrayType: arrayType,
-		}
-	}
+	columns := s.queryColumns(typeMap, fields)
 
 	return &schema.TableSchema{Name: source.CustomQueryTableName, Columns: columns}, nil
 }
@@ -481,7 +492,7 @@ func (s *PostgresSource) ExecuteCustomQuery(ctx context.Context, query string, o
 		var rows pgx.Rows
 		var columns []schema.Column
 		if description, descErr := conn.Conn().PgConn().Prepare(ctx, "", query, nil); descErr == nil {
-			columns = customQueryColumns(typeMap, description.Fields)
+			columns = s.queryColumns(typeMap, description.Fields)
 			rows, err = conn.Query(ctx, query, TextResultFormats(typeMap, description.Fields, columns, postgresTextFormat))
 		} else if conn.Conn().PgConn().TxStatus() != 'I' {
 			err = descErr
@@ -494,12 +505,12 @@ func (s *PostgresSource) ExecuteCustomQuery(ctx context.Context, query string, o
 		}
 		defer rows.Close()
 		if columns == nil {
-			columns = customQueryColumns(typeMap, rows.FieldDescriptions())
+			columns = s.queryColumns(typeMap, rows.FieldDescriptions())
 		}
 		arrowSchema := buildArrowSchema(columns)
 
 		for {
-			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, batchSize, opts.MaxBatchBytes)
+			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, batchSize, opts.MaxBatchBytes, s.loss)
 			if err != nil {
 				source.SendResult(ctx, results, source.RecordBatchResult{Err: err})
 				return
@@ -585,32 +596,12 @@ func TextResultFormats(typeMap *pgtype.Map, fields []pgconn.FieldDescription, co
 	return formats
 }
 
-func customQueryColumns(typeMap *pgtype.Map, fields []pgconn.FieldDescription) []schema.Column {
-	columns := make([]schema.Column, len(fields))
-	for i, fd := range fields {
-		pgTypeName := "text"
-		if t, ok := typeMap.TypeForOID(fd.DataTypeOID); ok {
-			pgTypeName = t.Name
-		}
-		dt, precision, scale, arrayType := MapPostgresToDataType(pgTypeName)
-		columns[i] = schema.Column{
-			Name:      fd.Name,
-			DataType:  dt,
-			Nullable:  true,
-			Precision: precision,
-			Scale:     scale,
-			ArrayType: arrayType,
-		}
-	}
-	return columns
-}
-
 func postgresTextColumn(col schema.Column) bool {
 	return col.DataType == schema.TypeString || col.DataType == schema.TypeInterval
 }
 
 func postgresTextFormat(col schema.Column) bool {
-	return postgresTextColumn(col) || (col.DataType == schema.TypeArray && postgresTextColumn(schema.Column{DataType: col.ArrayType}))
+	return IsCheckedNumeric(col) || postgresTextColumn(col) || (col.DataType == schema.TypeArray && postgresTextColumn(schema.Column{DataType: col.ArrayType}))
 }
 
 func buildArrowSchema(columns []schema.Column) *arrow.Schema {
@@ -650,7 +641,7 @@ func buildSelectQuery(table string, columns []schema.Column, opts source.ReadOpt
 	return query
 }
 
-func rowsToArrowRecordBatch(rows pgx.Rows, arrowSchema *arrow.Schema, columns []schema.Column, batchSize int, maxBatchBytes int64) (arrow.RecordBatch, int64, error) {
+func rowsToArrowRecordBatch(rows pgx.Rows, arrowSchema *arrow.Schema, columns []schema.Column, batchSize int, maxBatchBytes int64, loss *numericguard.Loss) (arrow.RecordBatch, int64, error) {
 	mem := memory.NewGoAllocator()
 	builders := make([]array.Builder, len(columns))
 
@@ -674,7 +665,7 @@ func rowsToArrowRecordBatch(rows pgx.Rows, arrowSchema *arrow.Schema, columns []
 	}
 	appenders := make([]postgresRawAppender, len(builders))
 	for i := range builders {
-		appenders[i] = newPostgresRawAppender(builders[i], fields[i], columns[i], typeMap)
+		appenders[i] = newPostgresRawAppender(builders[i], fields[i], columns[i], typeMap, loss)
 	}
 
 	var rowCount int64
@@ -842,7 +833,10 @@ func convertUUIDValue(val interface{}) interface{} {
 	}
 }
 
-var _ source.Source = (*PostgresSource)(nil)
+var (
+	_ source.Source          = (*PostgresSource)(nil)
+	_ source.ColumnOverrider = (*PostgresSource)(nil)
+)
 
 func postgresColumnIsNonNullable(tableSchema *schema.TableSchema, columnName string) bool {
 	if tableSchema == nil {

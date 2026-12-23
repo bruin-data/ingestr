@@ -11,7 +11,14 @@ func (s *PostgresCDCSource) getTableSchema(ctx context.Context, table string) (*
 	if err := s.validateGeneratedColumns(ctx, table); err != nil {
 		return nil, err
 	}
-	return getTableSchema(ctx, s.queryPool, table)
+	tableSchema, err := getTableSchema(ctx, s.queryPool, table)
+	if err != nil {
+		return nil, err
+	}
+	for i := range tableSchema.Columns {
+		s.overrides.ApplyTable(&tableSchema.Columns[i])
+	}
+	return tableSchema, nil
 }
 
 func (s *PostgresCDCSource) validateGeneratedColumns(ctx context.Context, table string) error {

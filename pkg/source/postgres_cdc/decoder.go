@@ -13,6 +13,7 @@ import (
 
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
+	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source/postgres"
 	"github.com/jackc/pglogrepl"
@@ -68,6 +69,7 @@ type Decoder struct {
 	typeMap          *pgtype.Map
 	allowedUnknown   map[string]struct{}
 	memoryBudget     *byteBudget
+	loss             *numericguard.Loss
 }
 
 func NewDecoder(tableSchema *schema.TableSchema, schemaName, tableName string) *Decoder {
@@ -173,6 +175,7 @@ func (d *Decoder) handleRelation(data []byte) error {
 	if err != nil {
 		return err
 	}
+	rel.loss = d.loss
 
 	isTarget := rel.Namespace == d.targetSchema && rel.Name == d.targetTable
 	if isTarget {
@@ -554,6 +557,12 @@ func convertTextValueWithDelim(text string, col schema.Column, typeMap *pgtype.M
 		}
 		return nil, fmt.Errorf("invalid PostgreSQL time %q", text)
 	case schema.TypeDecimal:
+		if postgres.IsCheckedNumeric(col) {
+			if err := checkNumericText(text, col); err != nil {
+				return nil, err
+			}
+			return text, nil
+		}
 		if err := checkDecimalRange(text, col); err != nil {
 			return nil, err
 		}
@@ -580,7 +589,7 @@ func convertTextValueWithDelim(text string, col schema.Column, typeMap *pgtype.M
 		if !ok {
 			return nil, fmt.Errorf("invalid PostgreSQL array literal %q", text)
 		}
-		elemCol := schema.Column{DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale}
+		elemCol := arrayElementColumn(col)
 		out := make([]interface{}, len(elems))
 		for i, e := range elems {
 			if e.IsNull {

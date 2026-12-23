@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source/postgres"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -85,6 +86,7 @@ type RelationInfo struct {
 	StaleErr error
 	// MissingFromRelation marks schema columns with no value in this relation.
 	MissingFromRelation []bool
+	loss                *numericguard.Loss
 }
 
 type RelationColumn struct {
@@ -355,7 +357,10 @@ func reconcileAllowedRelationColumns(rel *RelationInfo, tableSchema *schema.Tabl
 
 func typmodMatchesColumn(rel RelationColumn, col schema.Column) (bool, bool) {
 	switch rel.DataType {
-	case 1700: // numeric
+	case oidNumeric:
+		if col.NumericCheck == schema.NumericOverridden {
+			return true, true
+		}
 		if rel.TypeMod == -1 {
 			return col.DataType == schema.TypeDecimal && col.Precision == 38 && col.Scale == 9, true
 		}
@@ -364,6 +369,9 @@ func typmodMatchesColumn(rel RelationColumn, col schema.Column) (bool, bool) {
 		scale := int(mod & 0x7ff)
 		if scale&0x400 != 0 {
 			scale |= ^0x7ff
+		}
+		if scale < 0 {
+			precision, scale = precision-scale, 0
 		}
 		return col.DataType == schema.TypeDecimal && col.Precision == precision && col.Scale == scale, true
 	case 1042, 1043: // bpchar, varchar
@@ -388,6 +396,14 @@ func oidMatchesColumn(oid uint32, col schema.Column) (bool, bool) {
 	t, ok := pgtype.NewMap().TypeForOID(oid)
 	if !ok {
 		return false, false
+	}
+	if col.NumericCheck == schema.NumericOverridden {
+		switch oid {
+		case pgtype.NumericOID:
+			return col.DataType != schema.TypeArray, true
+		case pgtype.NumericArrayOID:
+			return col.DataType == schema.TypeArray, true
+		}
 	}
 	dt, _, _, arrayType := postgres.MapPostgresToDataType(t.Name)
 	return dt == col.DataType && arrayType == col.ArrayType, true
@@ -458,6 +474,7 @@ func parseTupleData(data []byte, rel *RelationInfo, tableSchema *schema.TableSch
 					return nil, fmt.Errorf("failed to decode text value for column %q: %w", col.Name, err)
 				}
 				values[schemaIdx] = value
+				recordNumericLoss(rel.loss, rel.Namespace+"."+rel.Name, col, value)
 			}
 		case tupleDataBinary:
 			if len(data) < 4 {
@@ -476,6 +493,7 @@ func parseTupleData(data []byte, rel *RelationInfo, tableSchema *schema.TableSch
 						return nil, err
 					}
 					values[schemaIdx] = v
+					recordNumericLoss(rel.loss, rel.Namespace+"."+rel.Name, tableSchema.Columns[schemaIdx], v)
 				} else {
 					values[schemaIdx] = append([]byte(nil), data[:length]...)
 				}

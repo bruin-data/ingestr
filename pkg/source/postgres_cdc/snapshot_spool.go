@@ -564,7 +564,7 @@ func (r *snapshotSpoolReader) copySnapshot(ctx context.Context, export *snapshot
 		for _, table := range r.tables {
 			g.Go(func() error {
 				p := progress[table.Name]
-				snapshot := &Snapshot{source: r.source, tableName: table.Name, tableSchema: table.Schema, cdcConfig: r.source.cdcConfig, readBudget: budget, progressKeys: resumableSnapshotKeys(table), progress: p, resuming: len(p.Ranges) > 0}
+				snapshot := &Snapshot{source: r.source, loss: r.source.loss, tableName: table.Name, tableSchema: table.Schema, cdcConfig: r.source.cdcConfig, readBudget: budget, progressKeys: resumableSnapshotKeys(table), progress: p, resuming: len(p.Ranges) > 0}
 				opts := r.opts
 				opts.CDCSnapshotReplace = false
 				local := make(chan source.RecordBatchResult, 1)

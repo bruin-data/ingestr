@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"github.com/bruin-data/ingestr/pkg/databuffer"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/naming"
+	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/progress"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/schemaevolution"
@@ -72,6 +74,7 @@ type Pipeline struct {
 	rawInferredSchema        *schema.TableSchema // inferred schema with raw source names, before --columns renames
 	logWriter                io.Writer
 	cdcConnectorID           string
+	decimalLoss              *numericguard.Loss // set for sources that report rounded decimals
 }
 
 func New(cfg *config.IngestConfig) *Pipeline {
@@ -116,6 +119,7 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 			retErr = errors.Join(retErr, fmt.Errorf("failed to close source: %w", err))
 		}
 	}()
+	defer func() { p.decimalLoss.Report() }()
 	// Runs before src.Close: a read abandoned by an early return must see its
 	// context cancelled, or a producer blocked on a send keeps its connection
 	// and Close waits for it forever.
@@ -150,6 +154,13 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 		if err := selector.SelectTables(p.config.SourceTables); err != nil {
 			return err
 		}
+	}
+
+	if overrider, ok := src.(source.ColumnOverrider); ok {
+		if err := overrider.SetColumnOverrides(p.config.Columns, p.config.SchemaNaming); err != nil {
+			return err
+		}
+		p.decimalLoss = numericguard.NewDestinationLoss(usesStreamingExecutor(p.config))
 	}
 
 	if wr, ok := src.(source.WALRetentionReporter); ok {
@@ -841,6 +852,7 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 				preStagedData.Close()
 				preStagedData = nil
 			}
+			inferBuffer.CheckDecimals(p.decimalCaster(nil, false))
 			bufferTarget, jsonText := p.buildBufferReaderTarget(originalSourceSchema, destSchema)
 			bufferedRecords, err = inferBuffer.Reader(ctx, bufferTarget, jsonText)
 			if err != nil {
@@ -925,7 +937,8 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 		runIDTransformer = transformer.NewRunID(runIDColumnForSchema(ingestSchema), runID)
 	}
 
-	schemaAligner := transformer.NewSafeTypeCaster(ingestSchema.ToArrowSchema()).EnableRetarget()
+	schemaAligner := transformer.NewSafeTypeCaster(ingestSchema.ToArrowSchema()).EnableRetarget().
+		CheckDecimals(p.decimalCaster(fullSchema.Columns, true))
 	if table.HasKnownSchema() || p.config.NoInference {
 		schemaAligner.EnableJSONText()
 	}
@@ -1187,6 +1200,55 @@ func applyExtractReadSchemaOverrides(tableSchema *schema.TableSchema, columnsSpe
 	return nil
 }
 
+// warnNarrowDecimalColumns covers multi-table runs, where the destination
+// casts batches itself and rounding cannot be counted.
+func (p *Pipeline) warnNarrowDecimalColumns(table source.SourceTableInfo, final *schema.TableSchema) {
+	if p.decimalLoss == nil || final == nil {
+		return
+	}
+	for _, col := range table.Schema.Columns {
+		if col.NumericCheck == schema.NumericUnchecked || col.DataType != schema.TypeDecimal {
+			continue
+		}
+		for _, existing := range final.Columns {
+			if strings.EqualFold(existing.Name, col.Name) && existing.DataType == schema.TypeDecimal && existing.Scale < col.Scale {
+				output.Warnf("Warning: table %q, column %q: the destination column is DECIMAL(%d,%d), so values with more than %d decimals will be rounded. To keep every decimal, widen the destination column or rebuild the table with --full-refresh.\n",
+					table.Name, col.Name, existing.Precision, existing.Scale, existing.Scale)
+			}
+		}
+	}
+}
+
+// decimalCaster casts the decimals of sources that report rounding. It returns
+// nil for every other source, whose casts stay as they are. renamed says that
+// batches already carry destination column names.
+func (p *Pipeline) decimalCaster(columns []schema.Column, renamed bool) *numericguard.Caster {
+	overrider, ok := p.src.(source.ColumnOverrider)
+	if !ok || p.decimalLoss == nil {
+		return nil
+	}
+	checked := make(map[string]bool)
+	for _, col := range columns {
+		if col.NumericCheck != schema.NumericUnchecked {
+			checked[strings.ToLower(col.Name)] = true
+		}
+	}
+	sourceNames := make(map[string][]string)
+	if renamed && p.columnRenamer != nil {
+		for from, to := range p.columnRenamer.Mapping() {
+			sourceNames[strings.ToLower(to)] = append(sourceNames[strings.ToLower(to)], from)
+		}
+	}
+	return &numericguard.Caster{
+		Loss: p.decimalLoss,
+		Checked: func(column string) bool {
+			key := strings.ToLower(column)
+			return checked[key] || overrider.ChecksQueryDecimal(column) ||
+				slices.ContainsFunc(sourceNames[key], overrider.ChecksQueryDecimal)
+		},
+	}
+}
+
 func (p *Pipeline) buildSourceSchemaCaster(sourceSchema *schema.TableSchema) *transformer.TypeCaster {
 	if sourceSchema == nil {
 		return nil
@@ -1197,7 +1259,7 @@ func (p *Pipeline) buildSourceSchemaCaster(sourceSchema *schema.TableSchema) *tr
 		fields[i] = arrowField(col.Name, col, col.Nullable)
 	}
 
-	return transformer.NewTypeCaster(arrow.NewSchema(fields, nil)).EnableJSONText()
+	return transformer.NewTypeCaster(arrow.NewSchema(fields, nil)).EnableJSONText().CheckDecimals(p.decimalCaster(sourceSchema.Columns, false))
 }
 
 // buildTypeCaster creates a TypeCaster when column type overrides differ from the source types.
@@ -1238,7 +1300,7 @@ func (p *Pipeline) buildTypeCaster(sourceSchema, destSchema *schema.TableSchema)
 		return nil
 	}
 
-	return transformer.NewTypeCaster(arrow.NewSchema(fields, nil)).EnableJSONText()
+	return transformer.NewTypeCaster(arrow.NewSchema(fields, nil)).EnableJSONText().CheckDecimals(p.decimalCaster(sourceSchema.Columns, false))
 }
 
 func (p *Pipeline) createTracker(ctx context.Context) (progress.Tracker, error) {
@@ -1882,6 +1944,7 @@ func (p *Pipeline) runMultiTable(ctx context.Context, src source.MultiTableSourc
 			}
 			if plan != nil {
 				evolutionPlans[table.Name] = plan
+				p.warnNarrowDecimalColumns(table, plan.FinalSchema)
 			}
 		}
 	}

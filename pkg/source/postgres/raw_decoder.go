@@ -10,6 +10,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
+	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -24,7 +25,10 @@ const (
 
 type postgresRawAppender func([]byte) error
 
-func newPostgresRawAppender(builder array.Builder, field pgconn.FieldDescription, column schema.Column, typeMap *pgtype.Map) postgresRawAppender {
+func newPostgresRawAppender(builder array.Builder, field pgconn.FieldDescription, column schema.Column, typeMap *pgtype.Map, loss *numericguard.Loss) postgresRawAppender {
+	if IsCheckedNumeric(column) && (field.DataTypeOID == pgtype.NumericOID || field.DataTypeOID == pgtype.NumericArrayOID) {
+		return checkedNumericAppender(builder, field, column, typeMap, loss)
+	}
 	fallback := func(src []byte) error {
 		value, err := DecodePostgresValue(typeMap, field, src)
 		if err != nil {

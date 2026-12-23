@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/jackc/pglogrepl"
@@ -60,6 +61,7 @@ type MultiTableDecoder struct {
 	msgXid      uint32 // xid carried by the message being decoded
 	walStart    pglogrepl.LSN
 	streamed    map[uint32]*changeSpool[streamedChange]
+	loss        *numericguard.Loss
 	streamedLow map[uint32]pglogrepl.LSN // lowest WAL position buffered per top-level xid
 }
 
@@ -316,6 +318,7 @@ func (d *MultiTableDecoder) handleRelation(data []byte) error {
 	if err != nil {
 		return err
 	}
+	rel.loss = d.loss
 
 	// Check if this is one of our target tables
 	tableName := fmt.Sprintf("%s.%s", rel.Namespace, rel.Name)

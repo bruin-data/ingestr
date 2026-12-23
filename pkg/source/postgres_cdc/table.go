@@ -228,6 +228,11 @@ func getTableSchema(ctx context.Context, pool *pgxpool.Pool, table string) (*sch
 			col.Scale = scale
 		}
 
+		// Wider declarations keep their capped DECIMAL(76,s) type.
+		if numericPrecision == nil || *numericPrecision <= 76 {
+			postgres.SetNumericSchema(&col, numericPrecision, numericScale, -1)
+		}
+
 		if charMaxLen != nil {
 			col.MaxLength = *charMaxLen
 		}
