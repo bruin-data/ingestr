@@ -3,9 +3,11 @@ package postgres
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"strconv"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal256"
 	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/schemaevolution"
@@ -74,9 +76,9 @@ func setNumericText(col *schema.Column, maxLength int) {
 	col.Precision, col.Scale = 0, 0
 }
 
-// ApplyTable applies --columns to the numeric columns of a table read. Columns
-// with an ordinary declared precision are read as declared, which is exact, and
-// only have their later cast to the requested type checked.
+// ApplyTable applies --columns to the numeric columns of a table's schema.
+// Columns with an ordinary declared precision keep their declared type, which
+// extract partitioning relies on; ApplyRead changes how they are read.
 func (o ColumnOverrides) ApplyTable(col *schema.Column) {
 	if !isNumericColumn(*col) {
 		return
@@ -90,6 +92,32 @@ func (o ColumnOverrides) ApplyTable(col *schema.Column) {
 		return
 	}
 	applyNumericOverride(col, override)
+}
+
+// ApplyRead makes declared columns with a text or float override arrive in that
+// type, because DECIMAL has no NaN. Other overrides read the declared type,
+// which is exact, and cast it later.
+func (o ColumnOverrides) ApplyRead(col *schema.Column) {
+	if col.NumericCheck != schema.NumericCastChecked {
+		return
+	}
+	override, ok := o.get(col.Name)
+	if !ok {
+		return
+	}
+	switch override.DataType {
+	case schema.TypeString:
+	case schema.TypeFloat32, schema.TypeFloat64:
+		if col.DataType == schema.TypeArray {
+			return
+		}
+	default:
+		return
+	}
+	precision, scale := col.Precision, col.Scale
+	applyNumericOverride(col, override)
+	col.Precision, col.Scale = precision, scale
+	col.NumericCheck = schema.NumericOverriddenDeclared
 }
 
 func applyNumericOverride(col *schema.Column, override schemaevolution.ColumnOverride) {
@@ -180,6 +208,9 @@ func checkedNumericAppender(builder array.Builder, field pgconn.FieldDescription
 	isArray := column.DataType == schema.TypeArray
 	rounded := loss.Counter("", column.Name, column.Precision, column.Scale, isArray)
 	appendScalar := func(builder array.Builder, text []byte) error {
+		if column.NumericCheck == schema.NumericOverriddenDeclared {
+			return appendDeclaredNumeric(builder, string(text), column)
+		}
 		wasRounded, err := appendNumericText(builder, text, column.Precision, column.Scale)
 		if err != nil {
 			return numericguard.ColumnError(column.Name, err)
@@ -225,6 +256,105 @@ func checkedNumericAppender(builder array.Builder, field pgconn.FieldDescription
 		}
 		return appendScalar(builder, src)
 	}
+}
+
+// declaredDecimal is a finite value of a declared numeric(p,s) column.
+type declaredDecimal interface {
+	ToBigFloat(scale int32) *big.Float
+	ToFloat32(scale int32) float32
+	ToFloat64(scale int32) float64
+}
+
+func parseDeclared(text string, precision, scale int) (declaredDecimal, bool) {
+	switch {
+	case precision <= maxDecimal128Precision && scale <= maxDecimal128Precision:
+		num, _, err := numericguard.Parse128(text, precision, scale)
+		return num, err == nil
+	case scale <= maxDecimal256Precision:
+		num, _, err := numericguard.ParseBig(text, min(precision, maxDecimal256Precision), scale)
+		if err != nil {
+			return nil, false
+		}
+		return decimal256.FromBigInt(num), true
+	}
+	return nil, false
+}
+
+// DeclaredNumericText renders a value as Arrow's cast from DECIMAL(p,s) to text
+// does, without trailing zeros. Values that type cannot hold keep their text.
+func DeclaredNumericText(text string, precision, scale int) string {
+	num, ok := parseDeclared(text, precision, scale)
+	if !ok {
+		return text
+	}
+	return num.ToBigFloat(int32(scale)).Text('g', min(precision, maxDecimal256Precision))
+}
+
+// DeclaredNumericFloat converts a value as Arrow's cast from DECIMAL(p,s) does.
+func DeclaredNumericFloat(text string, precision, scale, bits int) (float64, error) {
+	num, ok := parseDeclared(text, precision, scale)
+	if !ok {
+		return strconv.ParseFloat(text, bits)
+	}
+	if bits == 32 {
+		return float64(num.ToFloat32(int32(scale))), nil
+	}
+	return num.ToFloat64(int32(scale)), nil
+}
+
+func appendDeclaredNumeric(builder array.Builder, text string, column schema.Column) error {
+	switch b := builder.(type) {
+	case *array.StringBuilder:
+		b.Append(DeclaredNumericText(text, column.Precision, column.Scale))
+	case *array.Float32Builder:
+		value, err := DeclaredNumericFloat(text, column.Precision, column.Scale, 32)
+		if err != nil {
+			return numericguard.ColumnError(column.Name, floatError(err, "float32"))
+		}
+		b.Append(float32(value))
+	case *array.Float64Builder:
+		value, err := DeclaredNumericFloat(text, column.Precision, column.Scale, 64)
+		if err != nil {
+			return numericguard.ColumnError(column.Name, floatError(err, "float64"))
+		}
+		b.Append(value)
+	default:
+		return fmt.Errorf("column %q: cannot append a numeric to a %s column", column.Name, builder.Type())
+	}
+	return nil
+}
+
+// CheckFinite fails on a decoded NaN or infinity, alone or in an array, which
+// a decimal column would otherwise store as NULL.
+func CheckFinite(value any, column schema.Column) error {
+	switch v := value.(type) {
+	case []any:
+		for _, element := range v {
+			if err := CheckFinite(element, column); err != nil {
+				return err
+			}
+		}
+	case pgtype.Numeric:
+		if !v.Valid || !v.NaN && v.InfinityModifier == pgtype.Finite {
+			return nil
+		}
+		text, err := NumericText(v)
+		if err != nil {
+			return err
+		}
+		return SpecialNumericError(text, column)
+	}
+	return nil
+}
+
+// SpecialNumericError is the error for a NaN or infinity in a decimal column,
+// and nil for any other text.
+func SpecialNumericError(text string, column schema.Column) error {
+	special, ok := numericguard.Special(text)
+	if !ok {
+		return nil
+	}
+	return numericguard.ColumnError(column.Name, numericguard.NotRepresentable(special, fmt.Sprintf("DECIMAL(%d,%d)", column.Precision, column.Scale)))
 }
 
 func appendNumericText(builder array.Builder, text []byte, precision, scale int) (bool, error) {

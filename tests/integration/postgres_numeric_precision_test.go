@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/pipeline"
@@ -82,7 +83,9 @@ func TestPostgresNumericPrecision(t *testing.T) {
 		if change != nil {
 			change(cfg)
 		}
-		return pipeline.New(cfg).Run(ctx)
+		runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		return pipeline.New(cfg).Run(runCtx)
 	}
 
 	rounded := []string{"0.123456789", "-0.123456790", "1.500000000", "12345678901234567890123456789.000000000"}
@@ -161,6 +164,119 @@ func TestPostgresNumericPrecision(t *testing.T) {
 			assert.Equal(t, []string{"1.500000000", "-1.123456790"}, duckDBTextRows(t, path, `SELECT v::VARCHAR FROM out ORDER BY id`))
 		}
 	})
+
+	t.Run("NaN in declared columns fails", func(t *testing.T) {
+		exec(t, `CREATE TABLE declared_nan (id numeric(10,0) PRIMARY KEY, v numeric(10,2), a numeric(20,12)[]);
+			INSERT INTO declared_nan VALUES (1, 19.90, '{1.5}'), (2, 'NaN', '{1.5}'), (3, 7, '{1.5,NaN}')`)
+		if infinities {
+			_, err := pool.Exec(ctx, `INSERT INTO declared_nan VALUES (4, 'Infinity', NULL)`)
+			require.ErrorContains(t, err, "numeric field overflow", "a declared numeric never holds an infinity")
+		}
+		for name, table := range map[string]string{"table": "public.declared_nan", "query": "query:SELECT * FROM declared_nan"} {
+			path := filepath.Join(t.TempDir(), "out.duckdb")
+			require.ErrorContains(t, load(t, path, table, "a:string", nil), `column "v": NaN cannot be stored as DECIMAL(10,2); load the column as text with --columns "v:string"`)
+			require.ErrorContains(t, load(t, path, table, "v:string", nil), `column "a": NaN cannot be stored as DECIMAL(20,12); load the column as text with --columns "a:string"`)
+			require.NoError(t, load(t, path, table, "v:string,a:string", nil), name)
+			assert.Equal(t, "NaN", duckDBTextRows(t, path, `SELECT v FROM out WHERE id = 2`)[0])
+			assert.Contains(t, duckDBTextRows(t, path, `SELECT a::VARCHAR FROM out WHERE id = 3`)[0], "NaN")
+			require.NoError(t, load(t, path, table, "v:double,a:string", nil), name)
+			assert.Equal(t, []string{"true"}, duckDBTextRows(t, path, `SELECT isnan(v)::VARCHAR FROM out WHERE id = 2`))
+		}
+
+		path := filepath.Join(t.TempDir(), "no-inference.duckdb")
+		require.NoError(t, load(t, path, "public.declared_nan", "v:string,a:string", func(cfg *config.IngestConfig) { cfg.NoInference = true }))
+		assert.Equal(t, []string{"19.9", "NaN", "7"}, duckDBTextRows(t, path, `SELECT v FROM out ORDER BY id`))
+
+		path = filepath.Join(t.TempDir(), "partitioned.duckdb")
+		require.NoError(t, load(t, path, "public.declared_nan", "id:string,v:string,a:string", func(cfg *config.IngestConfig) {
+			cfg.ExtractPartitionBy = "id"
+			cfg.ExtractPartitionNumericInterval = 2
+		}))
+		assert.Equal(t, []string{"1 19.9", "2 NaN", "3 7"}, duckDBTextRows(t, path, `SELECT id || ' ' || v FROM out ORDER BY id`))
+	})
+
+	freeSlots := func(t *testing.T) {
+		t.Cleanup(func() {
+			exec(t, `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE NOT active`)
+		})
+	}
+
+	t.Run("cdc multiple tables", func(t *testing.T) {
+		freeSlots(t)
+		exec(t, `CREATE TABLE multi_a (id int PRIMARY KEY, v numeric(10,2)); INSERT INTO multi_a VALUES (1, 1.5);
+			CREATE TABLE multi_b (id int PRIMARY KEY, v numeric(10,2)); INSERT INTO multi_b VALUES (1, 2.5);
+			CREATE PUBLICATION multi_pub FOR TABLE multi_a, multi_b;`)
+		path := filepath.Join(t.TempDir(), "multi.duckdb")
+		run := func(columns string) error {
+			return load(t, path, "", columns, func(cfg *config.IngestConfig) {
+				cfg.SourceURI = "postgres+cdc://" + strings.TrimPrefix(sourceURI, "postgres://") + "&publication=multi_pub&dest_schema=main"
+				cfg.SourceTables = []string{"public.multi_a", "public.multi_b"}
+				cfg.DestTable = ""
+				cfg.IncrementalStrategy = config.StrategyMerge
+			})
+		}
+		require.NoError(t, run(""))
+		exec(t, `INSERT INTO multi_b VALUES (2, 'NaN')`)
+		exec(t, `INSERT INTO multi_b VALUES (3, 3.5)`)
+		require.ErrorContains(t, run(""), `column "v": NaN cannot be stored as DECIMAL(10,2)`)
+		require.NoError(t, run("v:string"))
+		tables := duckDBTextRows(t, path, `SELECT table_name FROM information_schema.tables WHERE table_name LIKE '%multi_b' AND table_schema = 'main'`)
+		require.Len(t, tables, 1)
+		rows := duckDBTextRows(t, path, `SELECT v FROM main."`+tables[0]+`" ORDER BY id`)
+		assert.Equal(t, "NaN", rows[1])
+		assert.Len(t, rows, 3)
+	})
+
+	t.Run("cdc snapshot of a declared NaN", func(t *testing.T) {
+		freeSlots(t)
+		exec(t, `CREATE TABLE cdc_nan (id int PRIMARY KEY, v numeric(10,2)); INSERT INTO cdc_nan VALUES (1, 'NaN'), (2, 19.90);
+			CREATE PUBLICATION cdc_nan_pub FOR TABLE cdc_nan;`)
+		path := filepath.Join(t.TempDir(), "cdc.duckdb")
+		run := func(columns string) error {
+			return load(t, path, "public.cdc_nan", columns, func(cfg *config.IngestConfig) {
+				cfg.SourceURI = "postgres+cdc://" + strings.TrimPrefix(sourceURI, "postgres://") + "&publication=cdc_nan_pub"
+				cfg.IncrementalStrategy = config.StrategyMerge
+			})
+		}
+		require.ErrorContains(t, run(""), `column "v": NaN cannot be stored as DECIMAL(10,2)`)
+		require.NoError(t, run("v:string"))
+		assert.Equal(t, []string{"NaN", "19.9"}, duckDBTextRows(t, path, `SELECT v FROM out ORDER BY id`))
+	})
+
+	for _, option := range []string{"", "&binary=true"} {
+		t.Run("cdc declared"+strings.TrimPrefix(option, "&"), func(t *testing.T) {
+			freeSlots(t)
+			table := "cdc_declared_text"
+			if option != "" {
+				table = "cdc_declared_binary"
+			}
+			exec(t, fmt.Sprintf(`CREATE TABLE %[1]s (id int PRIMARY KEY, v numeric(10,2), a numeric(10,2)[]);
+				INSERT INTO %[1]s VALUES (1, 19.90, '{1.25}');
+				CREATE PUBLICATION %[1]s_pub FOR TABLE %[1]s;`, table))
+			path := filepath.Join(t.TempDir(), "cdc.duckdb")
+			stream := false
+			run := func(columns string) error {
+				return load(t, path, "public."+table, columns, func(cfg *config.IngestConfig) {
+					cfg.SourceURI = "postgres+cdc://" + strings.TrimPrefix(sourceURI, "postgres://") + "&publication=" + table + "_pub" + option
+					cfg.IncrementalStrategy = config.StrategyMerge
+					cfg.Stream = stream
+					cfg.FlushInterval = time.Second
+				})
+			}
+			require.NoError(t, run(""))
+			exec(t, fmt.Sprintf(`INSERT INTO %s VALUES (2, 'NaN', '{1.25}')`, table))
+			exec(t, fmt.Sprintf(`INSERT INTO %s VALUES (3, 7.25, '{1.25}')`, table))
+			for _, stream = range []bool{true, false} {
+				require.ErrorContains(t, run(""), `column "v": NaN cannot be stored as DECIMAL(10,2); load the column as text with --columns "v:string"`)
+			}
+			assert.Equal(t, []string{"19.90"}, duckDBTextRows(t, path, `SELECT v::VARCHAR FROM out ORDER BY id`), "a failed value must not be skipped")
+			require.NoError(t, run("v:string"))
+			assert.Equal(t, []string{"19.90", "NaN", "7.25"}, duckDBTextRows(t, path, `SELECT v FROM out ORDER BY id`))
+
+			exec(t, fmt.Sprintf(`INSERT INTO %s VALUES (4, 1, '{NaN}')`, table))
+			require.ErrorContains(t, run("v:string"), `column "a": NaN cannot be stored`)
+		})
+	}
 
 	for _, option := range []string{"", "&binary=true"} {
 		t.Run("cdc"+strings.TrimPrefix(option, "&"), func(t *testing.T) {

@@ -437,11 +437,8 @@ func convertValue(val interface{}, col schema.Column) (interface{}, error) {
 		if !v.Valid {
 			return nil, nil
 		}
-		if v.NaN {
-			return nil, fmt.Errorf("PostgreSQL numeric NaN is not representable as %s", col.DataType)
-		}
-		if v.InfinityModifier != pgtype.Finite {
-			return nil, fmt.Errorf("PostgreSQL numeric %s is not representable as %s", v.InfinityModifier, col.DataType)
+		if err := postgres.CheckFinite(v, col); err != nil {
+			return nil, err
 		}
 		if v.Int == nil {
 			return nil, fmt.Errorf("PostgreSQL numeric has no finite coefficient")

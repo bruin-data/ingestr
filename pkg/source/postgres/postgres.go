@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"math/big"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -328,7 +329,10 @@ func (s *PostgresSource) read(ctx context.Context, table string, tableSchema *sc
 		config.Debug("[SOURCE] Using pre-fetched schema (%d columns)", len(schemaToUse.Columns))
 	}
 
-	columns := filterColumns(schemaToUse.Columns, opts.ExcludeColumns)
+	columns := slices.Clone(filterColumns(schemaToUse.Columns, opts.ExcludeColumns))
+	for i := range columns {
+		s.overrides.ApplyRead(&columns[i])
+	}
 	arrowSchema := buildArrowSchema(columns)
 
 	batchSize := opts.PageSize

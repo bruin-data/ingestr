@@ -112,6 +112,10 @@ const (
 	NumericChecked
 	// NumericOverridden is NumericChecked with the type taken from --columns.
 	NumericOverridden
+	// NumericOverriddenDeclared is NumericOverridden for a column with a declared
+	// precision. Precision and Scale keep the declaration, and finite values
+	// convert as a cast from DECIMAL(Precision,Scale) would.
+	NumericOverriddenDeclared
 )
 
 type TableSchema struct {

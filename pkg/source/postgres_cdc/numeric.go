@@ -31,6 +31,20 @@ func checkNumericText(text string, col schema.Column) error {
 	return nil
 }
 
+// convertDeclaredNumeric converts a value of a declared numeric(p,s) column
+// that --columns turned into text or a float. CDC types numeric[] without its
+// declaration, so arrays never get here.
+func convertDeclaredNumeric(text string, col schema.Column) (any, error) {
+	switch col.DataType {
+	case schema.TypeFloat32:
+		value, err := postgres.DeclaredNumericFloat(text, col.Precision, col.Scale, 32)
+		return float32(value), err
+	case schema.TypeFloat64:
+		return postgres.DeclaredNumericFloat(text, col.Precision, col.Scale, 64)
+	}
+	return postgres.DeclaredNumericText(text, col.Precision, col.Scale), nil
+}
+
 func arrayElementColumn(col schema.Column) schema.Column {
 	return schema.Column{Name: col.Name, DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale, NumericCheck: col.NumericCheck}
 }

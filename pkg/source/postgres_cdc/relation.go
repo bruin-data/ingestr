@@ -362,6 +362,9 @@ func typmodMatchesColumn(rel RelationColumn, col schema.Column) (bool, bool) {
 			return true, true
 		}
 		if rel.TypeMod == -1 {
+			if col.NumericCheck == schema.NumericOverriddenDeclared {
+				return false, true
+			}
 			return col.DataType == schema.TypeDecimal && col.Precision == 38 && col.Scale == 9, true
 		}
 		mod := rel.TypeMod - 4
@@ -373,7 +376,8 @@ func typmodMatchesColumn(rel RelationColumn, col schema.Column) (bool, bool) {
 		if scale < 0 {
 			precision, scale = precision-scale, 0
 		}
-		return col.DataType == schema.TypeDecimal && col.Precision == precision && col.Scale == scale, true
+		isNumeric := col.DataType == schema.TypeDecimal || col.NumericCheck == schema.NumericOverriddenDeclared
+		return isNumeric && col.Precision == precision && col.Scale == scale, true
 	case 1042, 1043: // bpchar, varchar
 		length := 0
 		if rel.TypeMod >= 4 {
@@ -397,7 +401,7 @@ func oidMatchesColumn(oid uint32, col schema.Column) (bool, bool) {
 	if !ok {
 		return false, false
 	}
-	if col.NumericCheck == schema.NumericOverridden {
+	if col.NumericCheck >= schema.NumericOverridden {
 		switch oid {
 		case pgtype.NumericOID:
 			return col.DataType != schema.TypeArray, true

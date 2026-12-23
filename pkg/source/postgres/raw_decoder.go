@@ -34,6 +34,11 @@ func newPostgresRawAppender(builder array.Builder, field pgconn.FieldDescription
 		if err != nil {
 			return err
 		}
+		if isNumericColumn(column) {
+			if err := CheckFinite(value, column); err != nil {
+				return err
+			}
+		}
 		arrowconv.AppendValue(builder, convertValue(value, column))
 		return nil
 	}

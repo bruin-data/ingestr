@@ -495,6 +495,9 @@ func convertTextValueWithDelim(text string, col schema.Column, typeMap *pgtype.M
 	if typeMap == nil {
 		typeMap = pgtype.NewMap()
 	}
+	if col.NumericCheck == schema.NumericOverriddenDeclared {
+		return convertDeclaredNumeric(text, col)
+	}
 	switch col.DataType {
 	case schema.TypeBoolean:
 		switch text {
@@ -616,12 +619,13 @@ func decimalPrecision(col schema.Column) int {
 	return min(col.Precision, 76)
 }
 
-// checkDecimalRange rejects finite values that, rounded to the column's scale
+// checkDecimalRange rejects NaN, infinities and values that, rounded to the column's scale
 // as the Arrow layer does, do not fit its DECIMAL(p,s).
 func checkDecimalRange(text string, col schema.Column) error {
 	scaled, ok := arrowconv.ScaledDecimal(text, int32(col.Scale))
 	if !ok {
-		return nil
+		col.Precision = decimalPrecision(col)
+		return postgres.SpecialNumericError(text, col)
 	}
 	limit := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(decimalPrecision(col))), nil)
 	if scaled.Abs(scaled).Cmp(limit) >= 0 {

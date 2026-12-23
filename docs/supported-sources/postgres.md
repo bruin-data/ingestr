@@ -30,6 +30,8 @@ A `numeric` column without a precision, and a computed numeric expression, is lo
 - **Values with more than 9 decimals are rounded** to 9, half away from zero. The load succeeds, and ingestr prints one warning per column. Trailing zeros are not a loss, so `1.500000000000` does not trigger it.
 - **Values that cannot be stored fail the load**: numbers with more than 29 digits before the decimal point, `NaN`, `Infinity` and `-Infinity`. The error names the column.
 
+`NaN` also fails the load in columns declared as `numeric(p,s)` and `numeric(p,s)[]`, because a decimal column cannot hold it. PostgreSQL never stores an infinity in such a column.
+
 Some destinations have a lower maximum precision than PostgreSQL. DuckDB, for example, stops at 38 digits and rejects a `numeric(40,2)` column. Set a type it accepts, such as `--columns 'v:decimal(38,2)'`; the load fails if a value does not fit.
 
 Use `--columns` to keep such values. It is applied while reading, so nothing is lost first:
@@ -43,13 +45,11 @@ ingestr ingest \
    --columns 'reading:string,ratio:decimal(38,18)'
 ```
 
-`string` keeps every value exactly, including `NaN` and the infinities, and is the only choice for `numeric[]`. `decimal(38,18)` keeps 18 decimals but holds only 20 digits before the decimal point.
+`string` keeps every value, including `NaN` and the infinities, and is the only choice for `numeric[]`. `double` also holds `NaN` and the infinities, but only about 15 significant digits. `decimal(38,18)` keeps 18 decimals but holds only 20 digits before the decimal point.
 
 If the destination table already exists with a narrower decimal column that cannot be widened, values are rounded to that column's scale and ingestr warns about it. Rebuild the table with `--full-refresh` to keep every decimal. Values that an earlier run already rounded are not repaired until the table is reloaded.
 
 In CDC, a value that cannot be stored stops the run before its position is confirmed. Run it again with `--columns 'column:string'` to continue from the same change, or use `--full-refresh` if the destination cannot change the column to text. When several tables are replicated, a `--columns` entry applies to that column name in every table.
-
-`NaN` in a column declared as `numeric(p,s)` is still loaded as `NULL` by table reads and CDC streaming.
 
 ## Change Data Capture (postgres+cdc)
 

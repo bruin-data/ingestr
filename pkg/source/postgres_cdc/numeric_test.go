@@ -3,6 +3,7 @@ package postgres_cdc
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"strings"
 	"testing"
 
@@ -55,6 +56,59 @@ func TestCheckedNumericRejectsUnstorableValues(t *testing.T) {
 	}
 }
 
+func TestDeclaredNumericRejectsNaN(t *testing.T) {
+	m := pgtype.NewMap()
+	declared := schema.Column{Name: "v", DataType: schema.TypeDecimal, Precision: 10, Scale: 2}
+	want := `column "v": NaN cannot be stored as DECIMAL(10,2); load the column as text with --columns "v:string"`
+	decoders := map[string]func(string, schema.Column) (any, error){
+		"wal text": func(v string, col schema.Column) (any, error) { return convertTextValueWithDelim(v, col, m, ',') },
+		"wal binary": func(v string, col schema.Column) (any, error) {
+			return convertBinaryValue(numericBinary(t, v), col, oidNumeric, m)
+		},
+		"snapshot": func(v string, col schema.Column) (any, error) {
+			field, raw := pgconn.FieldDescription{DataTypeOID: pgtype.NumericOID, Format: pgtype.BinaryFormatCode}, numericBinary(t, v)
+			if snapshotTextColumn(col) {
+				field.Format, raw = pgtype.TextFormatCode, []byte(v)
+			}
+			value, err := snapshotValue(m, field, raw, col)
+			if err != nil {
+				return nil, err
+			}
+			return convertValue(value, col)
+		},
+	}
+	override := func(columns string) schema.Column {
+		overrides, err := postgres.ParseColumnOverrides(columns, "")
+		require.NoError(t, err)
+		col := declared
+		overrides.ApplyTable(&col)
+		overrides.ApplyRead(&col)
+		return col
+	}
+	for name, decode := range decoders {
+		t.Run(name, func(t *testing.T) {
+			_, err := decode("NaN", declared)
+			require.EqualError(t, err, want)
+			_, err = decode("NaN", override("v:decimal(20,4)"))
+			require.EqualError(t, err, want)
+			_, err = decode("19.90", declared)
+			require.NoError(t, err)
+
+			for value, wantText := range map[string]string{"NaN": "NaN", "19.90": "19.9"} {
+				got, err := decode(value, override("v:string"))
+				require.NoError(t, err)
+				assert.Equal(t, wantText, got)
+			}
+			got, err := decode("19.50", override("v:double"))
+			require.NoError(t, err)
+			assert.Equal(t, 19.5, got)
+			got, err = decode("NaN", override("v:double"))
+			require.NoError(t, err)
+			assert.True(t, math.IsNaN(got.(float64)))
+		})
+	}
+}
+
 func TestDecoderWarnsOnceWhenRoundingNumeric(t *testing.T) {
 	stdout, stderr, mode := output.Current()
 	var out bytes.Buffer
@@ -92,6 +146,8 @@ func TestRelationMatchesNumericColumns(t *testing.T) {
 	precision, scale := 5, 2046
 	postgres.SetNumericSchema(&negative, &precision, &scale, -1)
 
+	declaredText := schema.Column{Name: "v", DataType: schema.TypeString, Precision: 10, Scale: 2, NumericCheck: schema.NumericOverriddenDeclared}
+
 	tests := []struct {
 		name string
 		mod  int32
@@ -102,6 +158,9 @@ func TestRelationMatchesNumericColumns(t *testing.T) {
 		{name: "declared after connect", mod: typmod(10, 2), col: checkedNumeric, want: false},
 		{name: "overridden to text", mod: -1, col: textNumeric, want: true},
 		{name: "negative scale", mod: typmod(5, -2), col: negative, want: true},
+		{name: "declared as text", mod: typmod(10, 2), col: declaredText, want: true},
+		{name: "declared as text, precision changed", mod: typmod(12, 2), col: declaredText, want: false},
+		{name: "declared as text, precision dropped", mod: -1, col: declaredText, want: false},
 		{name: "declared", mod: typmod(10, 2), col: schema.Column{DataType: schema.TypeDecimal, Precision: 10, Scale: 2}, want: true},
 	}
 	for _, tt := range tests {

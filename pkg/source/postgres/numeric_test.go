@@ -2,13 +2,18 @@ package postgres
 
 import (
 	"bytes"
+	"fmt"
 	"math"
+	"math/big"
+	"math/rand"
 	"strings"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/bruin-data/ingestr/internal/output"
+	"github.com/bruin-data/ingestr/pkg/databuffer"
 	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/jackc/pgx/v5"
@@ -119,6 +124,112 @@ func readNumeric(t *testing.T, field pgconn.FieldDescription, col schema.Column,
 		got[i] = record.Column(0).ValueStr(i)
 	}
 	return got, nil
+}
+
+func TestDeclaredNumericRejectsNaN(t *testing.T) {
+	typeMap := pgtype.NewMap()
+	nan := pgtype.Numeric{NaN: true, Valid: true}
+	encode := func(oid uint32, value any) []byte {
+		data, err := typeMap.Encode(oid, pgtype.BinaryFormatCode, value, nil)
+		require.NoError(t, err)
+		return data
+	}
+	for _, precision := range []int{10, 30, 60} {
+		col := schema.Column{Name: "v", DataType: schema.TypeDecimal, Precision: precision, Scale: 2}
+		want := fmt.Sprintf(`column "v": NaN cannot be stored as DECIMAL(%d,2); load the column as text with --columns "v:string"`, precision)
+		field := pgconn.FieldDescription{Name: "v", DataTypeOID: pgtype.NumericOID, Format: pgx.BinaryFormatCode}
+		_, err := readNumeric(t, field, col, nil, encode(pgtype.NumericOID, nan))
+		require.ErrorContains(t, err, want)
+		field.Format = pgx.TextFormatCode
+		_, err = readNumeric(t, field, col, nil, []byte("NaN"))
+		require.ErrorContains(t, err, want)
+
+		array := schema.Column{Name: "v", DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: precision, Scale: 2}
+		field = pgconn.FieldDescription{Name: "v", DataTypeOID: pgtype.NumericArrayOID, Format: pgx.BinaryFormatCode}
+		_, err = readNumeric(t, field, array, nil, encode(pgtype.NumericArrayOID, []pgtype.Numeric{{Int: big.NewInt(1), Valid: true}, nan}))
+		require.ErrorContains(t, err, want)
+		got, err := readNumeric(t, field, array, nil, encode(pgtype.NumericArrayOID, []pgtype.Numeric{{Int: big.NewInt(1), Valid: true}, {}}))
+		require.NoError(t, err)
+		assert.Equal(t, []string{`["1",null]`}, got)
+	}
+}
+
+func TestDeclaredNumericOverrideReadsNaN(t *testing.T) {
+	read := func(columns string, array bool) schema.Column {
+		col := schema.Column{Name: "v", DataType: schema.TypeDecimal, Precision: 20, Scale: 12}
+		if array {
+			col.DataType, col.ArrayType = schema.TypeArray, schema.TypeDecimal
+		}
+		overrides := mustOverrides(t, columns)
+		overrides.ApplyTable(&col)
+		overrides.ApplyRead(&col)
+		return col
+	}
+	field := pgconn.FieldDescription{Name: "v", DataTypeOID: pgtype.NumericOID, Format: pgx.TextFormatCode}
+	got, err := readNumeric(t, field, read("v:string", false), nil, []byte("NaN"), []byte("19.900000000000"), nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"NaN", "19.9", "(null)"}, got)
+	got, err = readNumeric(t, field, read("v:double", false), nil, []byte("NaN"), []byte("19.900000000000"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"NaN", "19.9"}, got)
+
+	assert.Equal(t, schema.TypeDecimal, read("v:decimal(38,18)", false).DataType)
+	assert.Equal(t, schema.TypeDecimal, read("v:bigint", false).DataType)
+
+	field.DataTypeOID = pgtype.NumericArrayOID
+	got, err = readNumeric(t, field, read("v:string", true), nil, []byte("{NaN,19.900000000000,NULL}"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{`["NaN","19.9",null]`}, got)
+}
+
+// A declared column's finite values must look the same whether they are read
+// as decimals and cast later or read as text because of --columns.
+func TestDeclaredNumericMatchesLaterCast(t *testing.T) {
+	rng := rand.New(rand.NewSource(3))
+	for _, typ := range []arrow.DecimalType{
+		&arrow.Decimal128Type{Precision: 10, Scale: 2}, &arrow.Decimal128Type{Precision: 18, Scale: 0},
+		&arrow.Decimal128Type{Precision: 20, Scale: 12}, &arrow.Decimal128Type{Precision: 3, Scale: 5},
+		&arrow.Decimal128Type{Precision: 38, Scale: 18}, &arrow.Decimal256Type{Precision: 60, Scale: 20},
+	} {
+		precision, scale := int(typ.GetPrecision()), int(typ.GetScale())
+		builder := array.NewBuilder(memory.DefaultAllocator, typ)
+		texts := make([]string, 2000)
+		for i := range texts {
+			digits := make([]byte, 1+rng.Intn(precision))
+			for j := range digits {
+				digits[j] = byte('0' + rng.Intn(10))
+			}
+			coefficient, _ := new(big.Int).SetString(string(digits), 10)
+			if rng.Intn(2) == 0 {
+				coefficient.Neg(coefficient)
+			}
+			value, err := pgtype.Numeric{Int: coefficient, Exp: int32(-scale), Valid: true}.Value()
+			require.NoError(t, err)
+			texts[i] = value.(string)
+			_, err = numericguard.AppendText(builder, texts[i], precision, scale)
+			require.NoError(t, err)
+		}
+		decimals := builder.NewArray()
+		builder.Release()
+		record := array.NewRecordBatch(arrow.NewSchema([]arrow.Field{{Name: "v", Type: typ}}, nil), []arrow.Array{decimals}, int64(len(texts)))
+		for _, target := range []arrow.DataType{arrow.BinaryTypes.String, arrow.PrimitiveTypes.Float32, arrow.PrimitiveTypes.Float64} {
+			casted, err := databuffer.CastRecordToSchema(record, arrow.NewSchema([]arrow.Field{{Name: "v", Type: target}}, nil), false)
+			require.NoError(t, err)
+			direct := array.NewBuilder(memory.DefaultAllocator, target)
+			for _, text := range texts {
+				require.NoError(t, appendDeclaredNumeric(direct, text, schema.Column{Name: "v", Precision: precision, Scale: scale}))
+			}
+			got := direct.NewArray()
+			direct.Release()
+			for i := range texts {
+				require.Equal(t, casted.Column(0).ValueStr(i), got.ValueStr(i), "%s as %s to %s", texts[i], typ, target)
+			}
+			got.Release()
+			casted.Release()
+		}
+		record.Release()
+		decimals.Release()
+	}
 }
 
 func TestCheckedNumericRead(t *testing.T) {

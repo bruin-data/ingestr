@@ -167,7 +167,7 @@ func TestDecimalRangeRejectsValuesTheColumnCannotHold(t *testing.T) {
 	unbounded := schema.Column{Name: "n", DataType: schema.TypeDecimal, Scale: 9}
 	require.NoError(t, checkDecimalRange("99999999999999999999999999999.999999999", unbounded))
 	require.NoError(t, checkDecimalRange("-1.5", unbounded))
-	require.NoError(t, checkDecimalRange("NaN", unbounded))
+	require.ErrorContains(t, checkDecimalRange("NaN", unbounded), "NaN cannot be stored as DECIMAL(38,9)")
 	require.ErrorContains(t, checkDecimalRange("100000000000000000000000000000", unbounded), "exceeds DECIMAL(38,9)")
 	require.ErrorContains(t, checkDecimalRange("-1e35", unbounded), "exceeds DECIMAL(38,9)")
 	require.ErrorContains(t, checkDecimalRange("1000", schema.Column{DataType: schema.TypeDecimal, Precision: 5, Scale: 2}), "exceeds DECIMAL(5,2)")

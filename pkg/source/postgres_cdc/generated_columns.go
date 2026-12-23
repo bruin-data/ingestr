@@ -17,6 +17,7 @@ func (s *PostgresCDCSource) getTableSchema(ctx context.Context, table string) (*
 	}
 	for i := range tableSchema.Columns {
 		s.overrides.ApplyTable(&tableSchema.Columns[i])
+		s.overrides.ApplyRead(&tableSchema.Columns[i])
 	}
 	return tableSchema, nil
 }

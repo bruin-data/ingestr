@@ -1256,6 +1256,16 @@ func (p *Pipeline) buildSourceSchemaCaster(sourceSchema *schema.TableSchema) *tr
 
 	fields := make([]arrow.Field, len(sourceSchema.Columns))
 	for i, col := range sourceSchema.Columns {
+		if col.NumericCheck == schema.NumericCastChecked {
+			// The source already reads these in the overridden type, which
+			// keeps a NaN that the declared decimal cannot hold.
+			overrides, _ := schemaevolution.ParseColumnOverrides(p.config.Columns)
+			override, _ := overrides.GetForColumn(col.Name, p.config.SchemaNaming)
+			switch override.DataType {
+			case schema.TypeString, schema.TypeFloat32, schema.TypeFloat64:
+				col = override.ApplyToColumn(col)
+			}
+		}
 		fields[i] = arrowField(col.Name, col, col.Nullable)
 	}
 
