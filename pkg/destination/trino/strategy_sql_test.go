@@ -6,6 +6,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/bruin-data/ingestr/pkg/destination"
+	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/stretchr/testify/require"
 )
 
@@ -25,6 +26,42 @@ WHEN NOT MATCHED THEN INSERT ("tenant", "key""id", "value") VALUES (s."tenant", 
 		IncrementalPredicate: `t."value" > 10 OR t."value" IS NULL`,
 	}))
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestMergeDedupOrder(t *testing.T) {
+	for _, tt := range []struct {
+		name, incrementalKey string
+		keyType              schema.DataType
+		jsonType             jsonTypeMode
+		wantOrder            string
+	}{
+		{"no incremental key", "", schema.TypeInt64, jsonTypeVarchar, ""},
+		{"incremental key", `updated"at`, schema.TypeInt64, jsonTypeVariant, ` ORDER BY "updated""at" DESC NULLS LAST`},
+		{"incremental key in another case", `UPDATED"AT`, schema.TypeInt64, jsonTypeVarchar, ` ORDER BY "UPDATED""AT" DESC NULLS LAST`},
+		{"incremental key is not a staged column", "missing", schema.TypeInt64, jsonTypeVarchar, ""},
+		{"varchar json key", `updated"at`, schema.TypeJSON, jsonTypeVarchar, ` ORDER BY "updated""at" DESC NULLS LAST`},
+		{"variant json key", `updated"at`, schema.TypeJSON, jsonTypeVariant, ` ORDER BY json_format(CAST("updated""at" AS JSON)) DESC NULLS LAST`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics", jsonType: tt.jsonType}
+			mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."orders" AS t
+USING (SELECT "id", "updated""at" FROM (SELECT "id", "updated""at", ROW_NUMBER() OVER (PARTITION BY "id"` + tt.wantOrder + `) AS __bruin_dedup_rn FROM "iceberg"."analytics"."stage") AS _numbered WHERE __bruin_dedup_rn = 1) AS s
+ON t."id" = s."id"
+WHEN MATCHED THEN UPDATE SET "id" = s."id", "updated""at" = s."updated""at"
+WHEN NOT MATCHED THEN INSERT ("id", "updated""at") VALUES (s."id", s."updated""at")`).WillReturnResult(sqlmock.NewResult(0, 1))
+			require.NoError(t, d.MergeTable(t.Context(), destination.MergeOptions{
+				TargetTable: "orders", StagingTable: "stage", PrimaryKeys: []string{"id"},
+				Columns: []string{"id", `updated"at`}, IncrementalKey: tt.incrementalKey,
+				Schema: &schema.TableSchema{Columns: []schema.Column{
+					{Name: "id", DataType: schema.TypeInt64}, {Name: `updated"at`, DataType: tt.keyType},
+				}},
+			}))
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }
 
 func TestSCD2ChangeConditions(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1315,10 +1316,11 @@ func (d *TrinoDestination) mergeTableLocked(
 		dedupWhere += " AND " + incarnationPred
 	}
 	dedupSource := fmt.Sprintf(
-		`(SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s) AS __bruin_dedup_rn FROM %s) AS _numbered WHERE %s)`,
+		`(SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s%s) AS __bruin_dedup_rn FROM %s) AS _numbered WHERE %s)`,
 		strings.Join(insertCols, ", "),
 		strings.Join(insertCols, ", "),
 		strings.Join(quotedPKsForPartition, ", "),
+		mergeDedupOrderBy(opts, d.jsonType),
 		stagingFQN,
 		dedupWhere,
 	)
@@ -1356,6 +1358,25 @@ WHEN NOT MATCHED THEN INSERT (%s) VALUES (%s)`,
 
 	config.Debug("[TRINO MERGE] Merge completed in %v", time.Since(startMerge))
 	return nil
+}
+
+// mergeDedupOrderBy makes the greatest incremental key win among duplicates. It
+// returns "" when the key is not staged: replace passes the configured key as is.
+func mergeDedupOrderBy(opts destination.MergeOptions, jsonType jsonTypeMode) string {
+	if !slices.ContainsFunc(opts.Columns, func(col string) bool { return strings.EqualFold(col, opts.IncrementalKey) }) {
+		return ""
+	}
+	key := quoteIdentifier(opts.IncrementalKey)
+	if opts.Schema != nil {
+		for _, col := range opts.Schema.Columns {
+			// VARIANT is not orderable; compare its text, as json_type=varchar does.
+			if strings.EqualFold(col.Name, opts.IncrementalKey) && strings.Contains(mapDataTypeToTrino(col, jsonType), "VARIANT") {
+				key = fmt.Sprintf("json_format(CAST(%s AS JSON))", key)
+				break
+			}
+		}
+	}
+	return fmt.Sprintf(" ORDER BY %s DESC NULLS LAST", key)
 }
 
 func (d *TrinoDestination) DeleteInsertTable(ctx context.Context, opts destination.DeleteInsertOptions) error {
