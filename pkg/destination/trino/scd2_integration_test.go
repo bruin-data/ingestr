@@ -5,16 +5,12 @@ package trino
 import (
 	"context"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
 	_ "github.com/bruin-data/ingestr/internal/testutil/quiettc"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/stretchr/testify/require"
-	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/network"
-	"github.com/testcontainers/testcontainers-go/wait"
 )
 
 func TestSCD2Iceberg(t *testing.T) {
@@ -23,43 +19,8 @@ func TestSCD2Iceberg(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	testNetwork, err := network.New(ctx)
-	require.NoError(t, err)
-	defer func() { _ = testNetwork.Remove(context.Background()) }()
-	nessie, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image: "ghcr.io/projectnessie/nessie:0.104.5", ExposedPorts: []string{"19120/tcp"},
-			Networks: []string{testNetwork.Name}, NetworkAliases: map[string][]string{testNetwork.Name: {"nessie"}},
-			Env:        map[string]string{"NESSIE_VERSION_STORE_TYPE": "IN_MEMORY"},
-			WaitingFor: wait.ForHTTP("/api/v2/config").WithPort("19120/tcp").WithStartupTimeout(2 * time.Minute),
-		}, Started: true,
-	})
-	require.NoError(t, err)
-	defer func() { _ = nessie.Terminate(context.Background()) }()
-	trinoContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image: "trinodb/trino:483", ExposedPorts: []string{"8080/tcp"}, Networks: []string{testNetwork.Name},
-			Files: []testcontainers.ContainerFile{{
-				Reader: strings.NewReader(`connector.name=iceberg
-iceberg.catalog.type=nessie
-iceberg.nessie-catalog.uri=http://nessie:19120/api/v2
-iceberg.nessie-catalog.default-warehouse-dir=local:///warehouse
-fs.local.enabled=true
-local.location=/tmp
-`),
-				ContainerFilePath: "/etc/trino/catalog/iceberg.properties", FileMode: 0o644,
-			}},
-			WaitingFor: wait.ForLog("======== SERVER STARTED ========").WithStartupTimeout(2 * time.Minute),
-		}, Started: true,
-	})
-	require.NoError(t, err)
-	defer func() { _ = trinoContainer.Terminate(context.Background()) }()
-	host, err := trinoContainer.Host(ctx)
-	require.NoError(t, err)
-	port, err := trinoContainer.MappedPort(ctx, "8080/tcp")
-	require.NoError(t, err)
 	dest := NewTrinoDestination()
-	require.NoError(t, dest.Connect(ctx, fmt.Sprintf("trino://test@%s:%s/iceberg/scd2", host, port.Port())))
+	require.NoError(t, dest.Connect(ctx, "trino://test@"+SharedIcebergAddress(t)+"/iceberg/scd2"))
 	defer func() { _ = dest.Close(context.Background()) }()
 	require.NoError(t, dest.Exec(ctx, "CREATE SCHEMA iceberg.scd2"))
 

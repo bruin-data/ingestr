@@ -20,61 +20,12 @@ import (
 	"github.com/bruin-data/ingestr/pkg/schemaevolution"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/require"
-	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/network"
-	"github.com/testcontainers/testcontainers-go/wait"
 )
 
-func startTrinoIcebergForCDC(t *testing.T, ctx context.Context, defaultSchema string) (*TrinoDestination, string) {
+func connectIcebergForCDC(t *testing.T, ctx context.Context, defaultSchema string) (*TrinoDestination, string) {
 	t.Helper()
 
-	testNetwork, err := network.New(ctx)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = testNetwork.Remove(context.Background()) })
-
-	nessie, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:          "ghcr.io/projectnessie/nessie:0.104.5",
-			ExposedPorts:   []string{"19120/tcp"},
-			Networks:       []string{testNetwork.Name},
-			NetworkAliases: map[string][]string{testNetwork.Name: {"nessie"}},
-			Env:            map[string]string{"NESSIE_VERSION_STORE_TYPE": "IN_MEMORY"},
-			WaitingFor:     wait.ForHTTP("/api/v2/config").WithPort("19120/tcp").WithStartupTimeout(2 * time.Minute),
-		},
-		Started: true,
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = nessie.Terminate(context.Background()) })
-
-	trinoContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        "trinodb/trino:483",
-			ExposedPorts: []string{"8080/tcp"},
-			Networks:     []string{testNetwork.Name},
-			Files: []testcontainers.ContainerFile{{
-				Reader: strings.NewReader(`connector.name=iceberg
-iceberg.catalog.type=nessie
-iceberg.nessie-catalog.uri=http://nessie:19120/api/v2
-iceberg.nessie-catalog.default-warehouse-dir=local:///warehouse
-fs.local.enabled=true
-local.location=/tmp
-`),
-				ContainerFilePath: "/etc/trino/catalog/iceberg.properties",
-				FileMode:          0o644,
-			}},
-			WaitingFor: wait.ForLog("======== SERVER STARTED ========").WithStartupTimeout(2 * time.Minute),
-		},
-		Started: true,
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = trinoContainer.Terminate(context.Background()) })
-
-	host, err := trinoContainer.Host(ctx)
-	require.NoError(t, err)
-	port, err := trinoContainer.MappedPort(ctx, "8080/tcp")
-	require.NoError(t, err)
-
-	uri := fmt.Sprintf("trino://test@%s:%s/iceberg/%s", host, port.Port(), defaultSchema)
+	uri := fmt.Sprintf("trino://test@%s/iceberg/%s", SharedIcebergAddress(t), defaultSchema)
 	dest := NewTrinoDestination()
 	require.NoError(t, dest.Connect(ctx, uri))
 	t.Cleanup(func() { _ = dest.Close(context.Background()) })
@@ -91,7 +42,7 @@ func TestTrinoCDCIntegration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
 
-	dest, uri := startTrinoIcebergForCDC(t, ctx, "cdc_it")
+	dest, uri := connectIcebergForCDC(t, ctx, "cdc_it")
 
 	t.Run("repeat replace on a connector without REPLACE or DELETE support", func(t *testing.T) {
 		var memoryCatalogs int

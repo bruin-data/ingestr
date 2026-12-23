@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/pkg/destination/trino"
 	"github.com/bruin-data/ingestr/pkg/pipeline"
 	_ "github.com/bruin-data/ingestr/pkg/source/jsonl"
 	"github.com/stretchr/testify/require"
@@ -53,6 +54,7 @@ func TestTrinoReplaceWithoutCreateOrReplace(t *testing.T) {
 	trinoContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:        "trinodb/trino:483",
+			Env:          map[string]string{"JAVA_TOOL_OPTIONS": trino.TrinoJavaOptions},
 			ExposedPorts: []string{"8080/tcp"},
 			Networks:     []string{testNetwork.Name},
 			Files: []testcontainers.ContainerFile{{

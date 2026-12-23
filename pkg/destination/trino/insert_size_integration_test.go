@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/pkg/destination/trino"
 	"github.com/bruin-data/ingestr/pkg/pipeline"
 	_ "github.com/bruin-data/ingestr/pkg/source/jsonl"
 	"github.com/stretchr/testify/require"
@@ -80,7 +81,7 @@ func TestTrinoInsertQueryLength(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
-	destURI, db := startTrinoIcebergContainer(t, ctx, "sizes")
+	destURI, db := openIcebergSchema(t, ctx, "sizes")
 
 	longRows := make([]string, 200)
 	for i := range longRows {
@@ -145,7 +146,7 @@ func TestTrinoIcebergFilesPerLoad(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	destURI, db := startTrinoIcebergContainer(t, ctx, "files")
+	destURI, db := openIcebergSchema(t, ctx, "files")
 
 	rows := numberedRows(30_000)
 	for _, strategy := range []config.IncrementalStrategy{config.StrategyAppend, config.StrategyReplace, config.StrategyMerge} {
@@ -171,7 +172,7 @@ func TestTrinoInsertManyPartitions(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	destURI, db := startTrinoIcebergContainer(t, ctx, "partitions")
+	destURI, db := openIcebergSchema(t, ctx, "partitions")
 
 	_, err := db.ExecContext(ctx, "CREATE TABLE iceberg.partitions.many (id BIGINT, payload VARCHAR) WITH (partitioning = ARRAY['payload'])")
 	require.NoError(t, err)
@@ -194,6 +195,7 @@ func TestTrinoInsertLowerServerQueryLength(t *testing.T) {
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:        "trinodb/trino:483",
+			Env:          map[string]string{"JAVA_TOOL_OPTIONS": trino.TrinoJavaOptions},
 			ExposedPorts: []string{"8080/tcp"},
 			Files: []testcontainers.ContainerFile{{
 				Reader: strings.NewReader(`coordinator=true

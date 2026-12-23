@@ -26,7 +26,7 @@ func TestTrinoTypedLiterals(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
 
-	destURI, trinoDB := startTrinoIcebergContainer(t, ctx, "literals")
+	destURI, trinoDB := openIcebergSchema(t, ctx, "literals")
 
 	pgContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{

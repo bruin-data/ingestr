@@ -41,7 +41,7 @@ func TestTrinoMergeNullKeys(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
-	destURI, trinoDB := startTrinoIcebergContainer(t, ctx, "nullkeys")
+	destURI, trinoDB := openIcebergSchema(t, ctx, "nullkeys")
 
 	row := func(region, id any, ver int64, val string) nullKeyRow {
 		r := nullKeyRow{Ver: ver, Val: val}
