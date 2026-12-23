@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -37,6 +38,7 @@ type TrinoDestination struct {
 	atomicJournalTTL        time.Duration
 	atomicJournalRenewIv    time.Duration
 	atomicOrphanMaxAge      time.Duration
+	maxQueryLength          atomic.Int64
 	beforeAtomicPublishStep func(step int, targetTable string) error
 }
 
@@ -223,10 +225,7 @@ func (d *TrinoDestination) WriteParallel(ctx context.Context, records <-chan sou
 	return d.writeBatch(ctx, records, opts)
 }
 
-const (
-	maxRowsPerInsert         = 100
-	trinoMaxDecimalPrecision = 38
-)
+const trinoMaxDecimalPrecision = 38
 
 func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source.RecordBatchResult, opts destination.WriteOptions) error {
 	config.Debug("[TRINO] Starting write to %s", opts.Table)
@@ -294,17 +293,24 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 			columns[i] = record.ColumnName(int(i))
 		}
 
-		for chunkStart := int64(0); chunkStart < numRows; chunkStart += maxRowsPerInsert {
-			chunkEnd := chunkStart + maxRowsPerInsert
-			if chunkEnd > numRows {
-				chunkEnd = numRows
+		uuidFlags := make([]bool, numCols)
+		for i, column := range columns {
+			uuidFlags[i] = uuidColumns[strings.ToLower(column)]
+		}
+
+		var pending []insertRow
+		pendingLength := 0
+		for rowIdx := 0; rowIdx < int(numRows) || len(pending) > 0; {
+			for limits := d.insertLimits(); rowIdx < int(numRows) && !limits.full(pending, pendingLength); rowIdx++ {
+				row := renderInsertRow(record, rowIdx, uuidFlags, d.jsonType)
+				pending = append(pending, row)
+				pendingLength += row.length
 			}
 
-			insertSQL := buildInsertSQLWithValues(catalog, schemaName, tableName, columns, uuidColumns, record, int(chunkStart), int(chunkEnd), d.jsonType)
+			chunkPred := guardPred
 			if guardPred != "" {
 				// The snapshot is read before the lease check so a successor that commits after this
 				// writer's last check aborts the insert instead of having stale rows appended to it.
-				chunkPred := guardPred
 				snapGuard, err := d.trinoSnapshotAbortGuard(ctx, guardMeta)
 				if err != nil {
 					record.Release()
@@ -321,14 +327,14 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 					record.Release()
 					return err
 				}
-				insertSQL = buildGuardedInsertSQLWithValues(catalog, schemaName, tableName, columns, uuidColumns, record, int(chunkStart), int(chunkEnd), d.jsonType, chunkPred)
 				if d.beforeGuardedAppend != nil {
 					d.beforeGuardedAppend()
 				}
 			}
 
-			if _, err := d.db.ExecContext(ctx, insertSQL); err != nil {
-				config.LogFailedQuery(insertSQL, err)
+			stmt := newInsertStatement(qualifyTrinoTable(catalog, schemaName, tableName), columns, chunkPred)
+			sent, err := d.insertRows(ctx, stmt, pending)
+			if err != nil {
 				record.Release()
 				if guardPred != "" && strings.Contains(err.Error(), trinoCDCIncarnationGuardSentinel) {
 					if incErr := d.checkCDCIncarnation(ctx, opts.Table, opts.CDCExpectedIncarnation); incErr != nil {
@@ -336,8 +342,13 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 					}
 					return fmt.Errorf("trino CDC target %q snapshot changed concurrently before append: %w", opts.Table, err)
 				}
-				return fmt.Errorf("failed to insert batch %d chunk %d-%d: %w", batchNum, chunkStart, chunkEnd, err)
+				chunkStart := rowIdx - len(pending)
+				return fmt.Errorf("failed to insert batch %d chunk %d-%d: %w", batchNum, chunkStart, chunkStart+sent, err)
 			}
+			for _, row := range pending[:sent] {
+				pendingLength -= row.length
+			}
+			pending = slices.Delete(pending, 0, sent)
 		}
 
 		record.Release()
@@ -1845,52 +1856,6 @@ func buildCreateTableSQLWithOptions(catalog, schemaName, table string, columns [
 	}
 
 	return sqlStr
-}
-
-func buildInsertSQLWithValues(catalog, schemaName, table string, columns []string, uuidColumns map[string]bool, record arrow.RecordBatch, startRow, endRow int, jsonType jsonTypeMode) string {
-	quotedCols := make([]string, len(columns))
-	for i, col := range columns {
-		quotedCols[i] = quoteIdentifier(col)
-	}
-
-	var rows []string
-	for rowIdx := startRow; rowIdx < endRow; rowIdx++ {
-		var values []string
-		for colIdx := 0; colIdx < len(columns); colIdx++ {
-			values = append(values, formatValueForSQL(record.Column(colIdx), rowIdx, jsonType, uuidColumns[strings.ToLower(columns[colIdx])]))
-		}
-		rows = append(rows, "("+strings.Join(values, ", ")+")")
-	}
-
-	return fmt.Sprintf("INSERT INTO %s.%s.%s (%s) VALUES %s",
-		quoteIdentifier(catalog), quoteIdentifier(schemaName), quoteIdentifier(table),
-		strings.Join(quotedCols, ", "),
-		strings.Join(rows, ", "))
-}
-
-// buildGuardedInsertSQLWithValues appends rows only while guardPred holds; otherwise the statement
-// aborts with the incarnation guard sentinel instead of writing into a replaced table.
-func buildGuardedInsertSQLWithValues(catalog, schemaName, table string, columns []string, uuidColumns map[string]bool, record arrow.RecordBatch, startRow, endRow int, jsonType jsonTypeMode, guardPred string) string {
-	quotedCols := quoteColumns(columns)
-	rows := make([]string, 0, endRow-startRow)
-	for rowIdx := startRow; rowIdx < endRow; rowIdx++ {
-		values := make([]string, len(columns))
-		for colIdx := range columns {
-			values[colIdx] = formatValueForSQL(record.Column(colIdx), rowIdx, jsonType, uuidColumns[strings.ToLower(columns[colIdx])])
-		}
-		rows = append(rows, "("+strings.Join(values, ", ")+")")
-	}
-	colList := strings.Join(quotedCols, ", ")
-	return fmt.Sprintf(
-		"INSERT INTO %s (%s)\nSELECT %s FROM (VALUES %s) AS __ingestr_rows (%s)\nWHERE CASE WHEN %s THEN TRUE ELSE %s END",
-		qualifyTrinoTable(catalog, schemaName, table),
-		colList,
-		colList,
-		strings.Join(rows, ", "),
-		colList,
-		guardPred,
-		trinoInlineGuardAbortExpr(),
-	)
 }
 
 // uuidTargetColumns returns the lowercased names of the UUID source columns whose target column is
