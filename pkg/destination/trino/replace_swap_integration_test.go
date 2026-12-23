@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/pkg/destination/trino"
 	"github.com/bruin-data/ingestr/pkg/pipeline"
 	_ "github.com/bruin-data/ingestr/pkg/source/jsonl"
 	"github.com/stretchr/testify/require"
@@ -53,6 +54,7 @@ func TestTrinoReplaceWithoutCreateOrReplace(t *testing.T) {
 	trinoContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:        "trinodb/trino:483",
+			Env:          map[string]string{"JAVA_TOOL_OPTIONS": trino.TrinoJavaOptions},
 			ExposedPorts: []string{"8080/tcp"},
 			Networks:     []string{testNetwork.Name},
 			Files: []testcontainers.ContainerFile{{
@@ -101,6 +103,18 @@ connection-password=testpass
 
 	for _, catalog := range []string{"pg", "memory"} {
 		t.Run(catalog, func(t *testing.T) {
+			t.Run("parallel inserts", func(t *testing.T) {
+				rows := numberedRows(20_000)
+				for _, primaryKeys := range [][]string{nil, {"id"}} {
+					cfg := sizeTestConfig(t, fmt.Sprintf("trino://test@%s:%s/%s/default", host, port.Port(), catalog), "parallel.rows", config.StrategyReplace, rows)
+					cfg.PrimaryKeys = primaryKeys
+					cfg.DestinationParallelism = 6
+					cfg.LoaderFileSize = 500
+					require.NoError(t, pipeline.New(cfg).Run(ctx))
+					requirePayloads(t, ctx, db, catalog+".parallel.rows", rows)
+				}
+			})
+
 			loadKeyed := func(t *testing.T, table string, strategy config.IncrementalStrategy, stagingDataset string, primaryKeys []string, incrementalKey string, lines ...string) error {
 				t.Helper()
 				source := filepath.Join(t.TempDir(), "rows.jsonl")

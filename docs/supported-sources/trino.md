@@ -154,11 +154,44 @@ Long table names are shortened to make room for the suffix. If a step fails, ing
 - **Two `replace` runs at the same time.** Each run has its own table for its new rows, so the target always ends up with the complete rows of one run. The other run can fail, in which case run it again. Connectors that can't rename tables don't have this protection, so don't overlap runs there.
 - **Connectors that can't rename tables at all.** ingestr copies the tables instead of renaming them. The table is then missing for as long as the copy takes, and the previous one is kept as the backup until the copy is complete.
 
+### How rows are inserted
+
+ingestr writes rows with `INSERT` statements that are as large as the server allows, up to 25,000 rows each. On Iceberg, every statement adds one snapshot and usually one data file. Use `--loader-file-size` to change the number of rows. Fewer rows make more and smaller files.
+
+- **Staging tables on PostgreSQL and memory catalogs** get several `INSERT` statements at once. That covers every strategy except `append`. `--destination-parallelism` sets how many, 5 by default. Each one uses its own PostgreSQL connections, so keep the database's `max_connections` in mind.
+- **Everything else** gets one statement at a time per table. Iceberg and Hive reject concurrent commits to the same table.
+- **Partitioned tables.** By default, Trino's Iceberg and Hive writers each keep at most 100 partitions open per statement. If the rows of an `INSERT` need more, Trino rejects it and ingestr sends the same rows again in smaller statements. Sorting the source by the partition column avoids that.
+
+If an `INSERT` fails for any other reason, ingestr cancels the others, exits with the error and doesn't send any statement again. `append` then leaves [part of the rows](#when-an-append-fails) in the target. The other strategies leave the target unchanged.
+
+**Trino's memory.** Trino keeps the full text of finished statements, and the loaded rows are part of it. They take about 5 bytes of the coordinator's heap per character: roughly 0.7 GB per million rows of five short columns. The heap is freed after 15 minutes, and a load that sends more than the heap can hold in that time can crash a small Trino. To load several million rows through a small coordinator, lower both `query.min-expire-age` (15 minutes by default) and `task.info.max-age` (5 minutes by default) in the server's `config.properties`, for example to `1m`. Lowering only one of them doesn't help. Trino always keeps the last 100 statements (`query.max-history`), which is about 0.5 GB.
+
+**Bulk loads into Iceberg.** ingestr's [Iceberg destination](/supported-sources/iceberg.md) writes data files directly to object storage instead of sending rows through Trino, and is much faster. Use it for large loads if it supports your catalog. Trino can query the tables it writes.
+
+### When an `append` fails
+
+`append` writes straight to the target. If a load fails or is stopped, the rows of all finished `INSERT` statements stay there. Those are the first rows ingestr read. If the connection to Trino broke, the statement that was running may have been applied too. **Running the same `append` again inserts those rows a second time.**
+
+If the rows have a primary key and the connector supports `MERGE`, such as Iceberg, finish the load with `merge` instead of a retry. It updates the rows that are already there and inserts the rest. On PostgreSQL, [add the primary key](#supported-write-dispositions) to the target first. Using `merge` from the start avoids the problem.
+
+Otherwise, remove the rows of the failed load and run the `append` again. Every load has its own `_ingestr_run_id`, unless you use `--no-run-id`:
+
+```sql
+-- the failed load is usually the latest one
+SELECT _ingestr_run_id, count(*), max(_ingestr_loaded_at)
+FROM iceberg.sales.events
+GROUP BY 1 ORDER BY 3 DESC;
+
+DELETE FROM iceberg.sales.events WHERE _ingestr_run_id = '<run id>';
+```
+
+Memory tables and ordinary Hive tables support neither `MERGE` nor `DELETE` of single rows. There, copy the rows you want to keep into a new table with `CREATE TABLE ... AS SELECT ... WHERE _ingestr_run_id IS DISTINCT FROM '<run id>'`. To avoid partial loads, load into a separate table with `replace`, then copy it into the target with one `INSERT INTO ... SELECT` in Trino.
+
 ### Long rows and wide tables
 
-Trino rejects statements longer than `query.max-length`, which is 1,000,000 characters by default. ingestr writes rows with `INSERT ... VALUES` statements of up to 100 rows and starts a new one before the text gets longer than that. If the server's limit is lower, ingestr reads it from the error and splits further. A higher server limit only matters for single rows.
+Trino rejects statements longer than `query.max-length`, which is 1,000,000 characters by default. ingestr starts a new statement before the text gets longer than that. If the server's limit is lower, ingestr reads it from the error and splits further. A higher server limit only matters for single rows.
 
-A single row that is over the limit by itself is sent as a compressed prepared statement in a request header. By default Trino accepts about 2 MB there, so how large a row can be depends on how well it compresses. A proxy in front of Trino may allow less. If the row still doesn't fit, the load fails with an error that names the table, the column with the largest value and the sizes. Raise `query.max-length` on the Trino server to load such rows. `append` keeps the rows written before the failure; the other strategies leave the target unchanged.
+A single row that is over the limit by itself is sent as a compressed prepared statement in a request header. By default Trino accepts about 2 MB there, so how large a row can be depends on how well it compresses. A proxy in front of Trino may allow less. If the row still doesn't fit, the load fails with an error that names the table, the column with the largest value and the sizes. Raise `query.max-length` on the Trino server to load such rows.
 
 ## CDC destination notes
 

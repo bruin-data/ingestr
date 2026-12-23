@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/pkg/destination/trino"
 	"github.com/bruin-data/ingestr/pkg/pipeline"
 	_ "github.com/bruin-data/ingestr/pkg/source/jsonl"
 	"github.com/stretchr/testify/require"
@@ -73,14 +74,14 @@ func payloadRows(payloads ...string) []map[string]any {
 	return rows
 }
 
-// TestTrinoInsertQueryLength covers loads whose 100-row INSERTs would exceed Trino's query.max-length.
+// TestTrinoInsertQueryLength covers loads that need several INSERTs because of Trino's query.max-length.
 func TestTrinoInsertQueryLength(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Trino insert size integration test in short mode")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
-	destURI, db := startTrinoIcebergContainer(t, ctx, "sizes")
+	destURI, db := openIcebergSchema(t, ctx, "sizes")
 
 	longRows := make([]string, 200)
 	for i := range longRows {
@@ -121,14 +122,67 @@ func TestTrinoInsertQueryLength(t *testing.T) {
 		}
 		require.NoError(t, pipeline.New(sizeTestConfig(t, destURI, "sizes.wide", config.StrategyMerge, rows)).Run(ctx))
 
-		sums := make([]string, 500)
+		sums := make([]string, 500) // added up with reduce, because 500 nested additions can overflow Trino's stack
 		for c := range sums {
 			sums[c] = fmt.Sprintf("count_if(c%d = id * 1000 + %d)", c, c)
 		}
 		var total, distinct, matching int
-		require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*), count(DISTINCT id), "+strings.Join(sums, " + ")+" FROM iceberg.sizes.wide").Scan(&total, &distinct, &matching))
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*), count(DISTINCT id), reduce(ARRAY["+strings.Join(sums, ", ")+"], BIGINT '0', (total, n) -> total + n, total -> total) FROM iceberg.sizes.wide").Scan(&total, &distinct, &matching))
 		require.Equal(t, []int{100, 100, 50_000}, []int{total, distinct, matching})
 	})
+}
+
+func numberedRows(n int) []map[string]any {
+	payloads := make([]string, n)
+	for i := range payloads {
+		payloads[i] = fmt.Sprintf("row '%d'", i)
+	}
+	return payloadRows(payloads...)
+}
+
+func TestTrinoIcebergFilesPerLoad(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Trino insert size integration test in short mode")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	destURI, db := openIcebergSchema(t, ctx, "files")
+
+	rows := numberedRows(30_000)
+	for _, strategy := range []config.IncrementalStrategy{config.StrategyAppend, config.StrategyReplace, config.StrategyMerge} {
+		t.Run(string(strategy), func(t *testing.T) {
+			table := "files.many_" + string(strategy)
+			cfg := sizeTestConfig(t, destURI, table, strategy, rows)
+			cfg.PageSize = 1000 // small source batches must not make small files
+			require.NoError(t, pipeline.New(cfg).Run(ctx))
+			requirePayloads(t, ctx, db, "iceberg."+table, rows)
+			if strategy == config.StrategyAppend {
+				var files int
+				require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM iceberg.files."many_append$files"`).Scan(&files))
+				require.LessOrEqual(t, files, 2)
+			}
+		})
+	}
+}
+
+// TestTrinoInsertManyPartitions loads more partitions than Trino's writers may have open in one INSERT.
+func TestTrinoInsertManyPartitions(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Trino insert size integration test in short mode")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	destURI, db := openIcebergSchema(t, ctx, "partitions")
+
+	_, err := db.ExecContext(ctx, "CREATE TABLE iceberg.partitions.many (id BIGINT, payload VARCHAR) WITH (partitioning = ARRAY['payload'])")
+	require.NoError(t, err)
+	rows := numberedRows(2000)
+	require.NoError(t, pipeline.New(sizeTestConfig(t, destURI, "partitions.many", config.StrategyAppend, rows)).Run(ctx))
+	requirePayloads(t, ctx, db, "iceberg.partitions.many", rows)
+
+	var snapshots int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM iceberg.partitions."many$snapshots"`).Scan(&snapshots))
+	require.Greater(t, snapshots, 2, "one INSERT held all partitions, so this test covers nothing")
 }
 
 func TestTrinoInsertLowerServerQueryLength(t *testing.T) {
@@ -141,6 +195,7 @@ func TestTrinoInsertLowerServerQueryLength(t *testing.T) {
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:        "trinodb/trino:483",
+			Env:          map[string]string{"JAVA_TOOL_OPTIONS": trino.TrinoJavaOptions},
 			ExposedPorts: []string{"8080/tcp"},
 			Files: []testcontainers.ContainerFile{{
 				Reader: strings.NewReader(`coordinator=true

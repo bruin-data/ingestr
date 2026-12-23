@@ -122,7 +122,7 @@ func TestWriteBatch_FencesAppendsToExpectedIncarnation(t *testing.T) {
 		close(ch)
 		return ch
 	}
-	guardedInsert := `(?s)INSERT INTO "iceberg"."analytics"."events" \("id", "_cdc_lsn"\)\s+SELECT "id", "_cdc_lsn" FROM \(VALUES .*\) AS __ingestr_rows \("id", "_cdc_lsn"\)\s+WHERE CASE WHEN EXISTS \(SELECT 1 FROM system.metadata.table_comments .*'` + trinoIncarnationCommentPrefix + marker + `'\) AND \(CASE WHEN .*"events\$refs" WHERE name = 'main' AND snapshot_id = 501.* THEN TRUE ELSE CAST\(concat\('` + trinoCDCIncarnationGuardSentinel
+	guardedInsert := `(?s)INSERT INTO "iceberg"."analytics"."events" \("id", "_cdc_lsn"\)\s+SELECT c0, c1\s+FROM UNNEST\(.*\) AS __ingestr_rows \(c0, c1\)\s+WHERE CASE WHEN EXISTS \(SELECT 1 FROM system.metadata.table_comments .*'` + trinoIncarnationCommentPrefix + marker + `'\) AND \(CASE WHEN .*"events\$refs" WHERE name = 'main' AND snapshot_id = 501.* THEN TRUE ELSE CAST\(concat\('` + trinoCDCIncarnationGuardSentinel
 	expectSnapshot := func(mock sqlmock.Sqlmock) {
 		mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."events\$refs"`).
 			WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(int64(501)))

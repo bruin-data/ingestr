@@ -97,7 +97,7 @@ func TestDeleteInsertStrategyHiveTransaction(t *testing.T) {
 	trinoContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:        "trinodb/trino:483",
-			Env:          map[string]string{"TZ": "America/New_York"},
+			Env:          map[string]string{"TZ": "America/New_York", "JAVA_TOOL_OPTIONS": TrinoJavaOptions},
 			ExposedPorts: []string{"8080/tcp"},
 			Networks:     []string{testNetwork.Name},
 			Files: []testcontainers.ContainerFile{
