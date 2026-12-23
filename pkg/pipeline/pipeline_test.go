@@ -2386,6 +2386,38 @@ func TestEvolveSchemaIfNeededFreezeAddsIngestrColumns(t *testing.T) {
 	assertColumns(t, "columns", plan.FinalSchema.ColumnNames(), []string{"id", naming.IngestrLoadedAtColumn, naming.IngestrRunIDColumn})
 }
 
+type checkingSchemaEvolutionDestination struct {
+	*mockSchemaEvolutionDestination
+	load schemaevolution.SchemaEvolutionLoad
+}
+
+func (d *checkingSchemaEvolutionDestination) CheckSchemaEvolution(_ context.Context, load schemaevolution.SchemaEvolutionLoad) error {
+	d.load = load
+	return errors.New("refused")
+}
+
+func TestEvolveSchemaIfNeededChecksWithTheDestination(t *testing.T) {
+	for _, cdc := range []bool{false, true} {
+		sourceSchema := tschema("events", tcol("id", schema.TypeInt64), tcol("age", schema.TypeInt64))
+		destSchema := tschema("events", tcol("id", schema.TypeInt64), tcol("age", schema.TypeInt32))
+		if cdc {
+			sourceSchema.Columns = append(sourceSchema.Columns, tcol(destination.CDCDeletedColumn, schema.TypeBoolean))
+		}
+		dest := &checkingSchemaEvolutionDestination{mockSchemaEvolutionDestination: &mockSchemaEvolutionDestination{
+			mockDestination: mockDestination{tableSchema: destSchema, scheme: "checking"},
+		}}
+		p := &Pipeline{config: &config.IngestConfig{DestTable: "events", SchemaContract: "discard_row"}, dest: dest}
+
+		_, err := p.evolveSchemaIfNeeded(t.Context(), "events", sourceSchema, config.StrategyMerge)
+		require.EqualError(t, err, "refused")
+		require.Equal(t, "events", dest.load.Table)
+		require.Equal(t, schemaevolution.ContractDiscardRow, dest.load.Contract)
+		require.Equal(t, config.StrategyMerge, dest.load.Strategy)
+		require.Equal(t, cdc, dest.load.CDC)
+		require.True(t, dest.load.Comparison.HasChanges)
+	}
+}
+
 func TestEvolveSchemaIfNeededDoesNotRelaxPrimaryKeyNullability(t *testing.T) {
 	destSchema := &schema.TableSchema{Columns: []schema.Column{{
 		Name: "ID", DataType: schema.TypeInt64, Nullable: false,

@@ -193,6 +193,32 @@ Trino rejects statements longer than `query.max-length`, which is 1,000,000 char
 
 A single row that is over the limit by itself is sent as a compressed prepared statement in a request header. By default Trino accepts about 2 MB there, so how large a row can be depends on how well it compresses. A proxy in front of Trino may allow less. If the row still doesn't fit, the load fails with an error that names the table, the column with the largest value and the sizes. Raise `query.max-length` on the Trino server to load such rows.
 
+### When a column's type changes
+
+If a source column now has a wider type than the target column, `append`, `merge`, `delete+insert` and `scd2` first widen the target column with `ALTER TABLE ... ALTER COLUMN ... SET DATA TYPE`, before they write any row to it. Existing rows keep their exact values. What works depends on the connector:
+
+| Source column changes | Iceberg | PostgreSQL | Memory, Hive |
+|---|---|---|---|
+| Smaller to larger integer type | Yes | Yes | No |
+| `real` to `double` | Yes | Yes | No |
+| `decimal` with more digits before the point | Yes | Yes | No |
+| `decimal` with more digits after the point | No | Yes | No |
+| Integer to `decimal`, `integer` to `double` | No | Yes | No |
+| `varchar(n)` to longer text | Not needed | Yes | No |
+| The first three inside an `array` | Yes | No arrays | No |
+
+ingestr never changes a column to a type that can't hold all its values exactly, such as `bigint` to `double`, or two decimal types that together need more than 38 digits. It doesn't change between unrelated types either, such as `integer` to `varchar`.
+
+When the column can't be changed, the load fails with an error that names the column and both types. No row is written to the target, but other columns may already have been widened. You can then:
+
+- Recreate the table with the new type, for example with `CREATE TABLE ... AS SELECT CAST(...)` in Trino, and run the load again.
+- Reload the whole table from the source with `--full-refresh`. This replaces all its rows, including those that no longer exist in the source.
+- Keep the old type with `--columns`, for example `--columns 'price:decimal(38,2)'`. Values are converted to that type without a check: decimals can lose digits after the point, and integers that don't fit are stored as wrong numbers.
+
+A source column with a narrower type than the target always loads, and the target keeps its type. The type also stays with `--schema-contract freeze`, which fails the load, and `--schema-contract discard_value`, which stores NULL in the column for the rows of that load.
+
+`--schema-contract discard_row` widens the column with `append` and `merge`, but drops the rows of that load that have a value in it. The next load keeps them. With `scd2`, `delete+insert` and every CDC load, dropping rows would close, delete or miss rows in the target, so the load fails before it changes anything. Run it once with `--schema-contract evolve` to widen the column and keep the rows. Setting the wider type with `--columns` doesn't help, because `discard_row` drops the rows then too.
+
 ## CDC destination notes
 
 Managed CDC is built for the Iceberg connector. Other connectors that support `MERGE` also work, with the weaker guarantees noted below.
@@ -210,7 +236,7 @@ Managed CDC is built for the Iceberg connector. Other connectors that support `M
 Trino automatically handles most SQL data type conversions. When used as a destination:
 - JSON types are converted to `VARCHAR` by default, or to Iceberg v3 `VARIANT` with `json_type=variant`
 - Binary types are converted to TEXT/VARCHAR
-- All integer types are mapped to BIGINT for compatibility
+- When a source column's type changes, [the target column is widened if the connector allows it](#when-a-column-s-type-changes)
 - Timestamps without a time zone are treated as UTC, whatever the Trino server's own time zone. ingestr sets its session time zone to UTC. If the server overrides this with `sql.forced-session-time-zone`, `delete+insert` on a timestamp key without a time zone uses that zone for the interval bounds
 
 ## Limitations

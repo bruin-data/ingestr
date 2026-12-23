@@ -24,20 +24,15 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
-// TestTrinoReplaceWithoutCreateOrReplace covers replace on the PostgreSQL and memory connectors, which
-// have no CREATE OR REPLACE TABLE. PostgreSQL also can't rename across schemas.
-func TestTrinoReplaceWithoutCreateOrReplace(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping Trino replace integration test in short mode")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
-	defer cancel()
+// startTrinoPostgresContainer starts Trino with a memory catalog and a PostgreSQL catalog named pg.
+func startTrinoPostgresContainer(t *testing.T, ctx context.Context) (address string, db *sql.DB, postgres testcontainers.Container) {
+	t.Helper()
 
 	testNetwork, err := network.New(ctx)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = testNetwork.Remove(context.Background()) })
 
-	postgres, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+	postgres, err = testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:          "postgres:16-alpine",
 			Env:            map[string]string{"POSTGRES_PASSWORD": "testpass"},
@@ -77,9 +72,24 @@ connection-password=testpass
 	require.NoError(t, err)
 	port, err := trinoContainer.MappedPort(ctx, "8080/tcp")
 	require.NoError(t, err)
-	db, err := sql.Open("trino", fmt.Sprintf("http://test@%s:%s", host, port.Port()))
+	address = host + ":" + port.Port()
+	db, err = sql.Open("trino", "http://test@"+address)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
+
+	return address, db, postgres
+}
+
+// TestTrinoReplaceWithoutCreateOrReplace covers replace on the PostgreSQL and memory connectors, which
+// have no CREATE OR REPLACE TABLE. PostgreSQL also can't rename across schemas.
+func TestTrinoReplaceWithoutCreateOrReplace(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Trino replace integration test in short mode")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+	defer cancel()
+
+	address, db, postgres := startTrinoPostgresContainer(t, ctx)
 
 	exec := func(t *testing.T, statement string) {
 		t.Helper()
@@ -106,7 +116,7 @@ connection-password=testpass
 			t.Run("parallel inserts", func(t *testing.T) {
 				rows := numberedRows(20_000)
 				for _, primaryKeys := range [][]string{nil, {"id"}} {
-					cfg := sizeTestConfig(t, fmt.Sprintf("trino://test@%s:%s/%s/default", host, port.Port(), catalog), "parallel.rows", config.StrategyReplace, rows)
+					cfg := sizeTestConfig(t, fmt.Sprintf("trino://test@%s/%s/default", address, catalog), "parallel.rows", config.StrategyReplace, rows)
 					cfg.PrimaryKeys = primaryKeys
 					cfg.DestinationParallelism = 6
 					cfg.LoaderFileSize = 500
@@ -122,7 +132,7 @@ connection-password=testpass
 				return pipeline.New(&config.IngestConfig{
 					SourceURI:           "jsonl://" + source,
 					SourceTable:         "rows",
-					DestURI:             fmt.Sprintf("trino://test@%s:%s/%s/default", host, port.Port(), catalog),
+					DestURI:             fmt.Sprintf("trino://test@%s/%s/default", address, catalog),
 					DestTable:           table,
 					IncrementalStrategy: strategy,
 					StagingDataset:      stagingDataset,
@@ -253,7 +263,7 @@ FROM %s.%s WHERE val <> 'filler' ORDER BY tenant, id`, catalog, table))
 			require.NoError(t, os.WriteFile(source, []byte(line+"\n"), 0o600))
 			return pipeline.New(&config.IngestConfig{
 				SourceURI: "jsonl://" + source, SourceTable: "rows",
-				DestURI: fmt.Sprintf("trino://test@%s:%s/pg/default", host, port.Port()), DestTable: "shop.keyed",
+				DestURI: fmt.Sprintf("trino://test@%s/pg/default", address), DestTable: "shop.keyed",
 				IncrementalStrategy: strategy, PrimaryKeys: []string{"id"}, NoLoadTimestamp: true, NoRunID: true,
 			}).Run(ctx)
 		}
@@ -277,7 +287,7 @@ FROM %s.%s WHERE val <> 'filler' ORDER BY tenant, id`, catalog, table))
 		require.NoError(t, os.WriteFile(source, []byte(`{"id":2}`+"\n"), 0o600))
 		cfg := &config.IngestConfig{
 			SourceURI: "jsonl://" + source, SourceTable: "rows",
-			DestURI: fmt.Sprintf("trino://test@%s:%s/pg/default", host, port.Port()), DestTable: "shop.viewed",
+			DestURI: fmt.Sprintf("trino://test@%s/pg/default", address), DestTable: "shop.viewed",
 			IncrementalStrategy: config.StrategyReplace, NoLoadTimestamp: true, NoRunID: true,
 		}
 		for range 2 {
