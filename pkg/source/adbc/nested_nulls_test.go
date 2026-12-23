@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/apache/arrow-adbc/go/adbc"
-	"github.com/apache/arrow-adbc/go/adbc/sqldriver"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
@@ -68,7 +67,7 @@ func (s fakeStatement) ExecuteQuery(context.Context) (array.RecordReader, int64,
 // the real sqldriver.
 func queryColumn(t *testing.T, column arrow.Array) *sql.Rows {
 	t.Helper()
-	connector, err := sqldriver.Driver{Driver: nullSafeDriver{fakeDriver{column: column}}}.OpenConnector("driver=fake")
+	connector, err := newNullSafeDriver(fakeDriver{column: column}).OpenConnector("driver=fake")
 	require.NoError(t, err)
 	db := sql.OpenDB(connector)
 	t.Cleanup(func() { _ = db.Close() })
@@ -225,19 +224,19 @@ func TestNullSafeDriverLeavesOtherValuesAlone(t *testing.T) {
 	assert.Equal(t, list.String(), typeName, "type mapping depends on the driver's type names")
 }
 
-func TestHasNullsCountsWhenUnknown(t *testing.T) {
+func TestHasNullsWithUnknownNullCount(t *testing.T) {
 	t.Parallel()
 
-	arr := arrayFromJSON(t, memory.DefaultAllocator, arrow.PrimitiveTypes.Int32, `[null,1,2,null]`)
-	defer arr.Release()
-	unknown := func(length, offset int) arrow.ArrayData {
-		return array.NewData(arr.DataType(), length, arr.Data().Buffers(), nil, array.UnknownNullCount, offset)
+	source := arrayFromJSON(t, memory.DefaultAllocator, arrow.PrimitiveTypes.Int32, `[null,1,2]`)
+	defer source.Release()
+	unknown := func(validity *memory.Buffer, length, offset int) arrow.Array {
+		buffers := []*memory.Buffer{validity, source.Data().Buffers()[1]}
+		return array.MakeFromData(array.NewData(source.DataType(), length, buffers, nil, array.UnknownNullCount, offset))
 	}
-	assert.True(t, hasNulls(unknown(4, 0)))
-	assert.True(t, hasNulls(unknown(1, 3)))
-	assert.False(t, hasNulls(unknown(2, 1)))
-	noValidity := array.NewData(arr.DataType(), 4, []*memory.Buffer{nil, arr.Data().Buffers()[1]}, nil, array.UnknownNullCount, 0)
-	assert.False(t, hasNulls(noValidity))
+	validity := source.Data().Buffers()[0]
+	assert.True(t, hasNulls(unknown(validity, 3, 0)))
+	assert.False(t, hasNulls(unknown(validity, 2, 1)))
+	assert.False(t, hasNulls(unknown(nil, 3, 0)))
 }
 
 func TestColumnValueKeepsNonFiniteFloatsInText(t *testing.T) {
@@ -258,14 +257,14 @@ func (c optionConnection) SetOption(key, value string) error {
 	return nil
 }
 
-func TestNullSafeConnectionForwardsOptions(t *testing.T) {
+func TestTrackedConnectionForwardsOptions(t *testing.T) {
 	t.Parallel()
 
 	options := map[string]string{}
-	require.NoError(t, nullSafeConnection{optionConnection{options: options}}.SetOption("k", "v"))
+	require.NoError(t, trackedConnection{optionConnection{options: options}}.SetOption("k", "v"))
 	assert.Equal(t, map[string]string{"k": "v"}, options)
 
 	var adbcErr adbc.Error
-	require.ErrorAs(t, nullSafeConnection{fakeConnection{}}.SetOption("k", "v"), &adbcErr)
+	require.ErrorAs(t, trackedConnection{fakeConnection{}}.SetOption("k", "v"), &adbcErr)
 	assert.Equal(t, adbc.StatusNotImplemented, adbcErr.Code)
 }

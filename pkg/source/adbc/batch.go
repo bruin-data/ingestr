@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -85,9 +86,6 @@ func nestedValue(rv reflect.Value) interface{} {
 		if !isNestedType(rv.Type()) {
 			return rv.Interface()
 		}
-		if isBoxed(rv.Type()) {
-			return nestedValue(rv.Field(0))
-		}
 		out := make(map[string]interface{}, rv.NumField())
 		for i := range rv.NumField() {
 			out[rv.Type().Field(i).Tag.Get("arrow")] = nestedValue(rv.Field(i))
@@ -110,12 +108,12 @@ func nestedValue(rv reflect.Value) interface{} {
 	}
 }
 
-func isBoxed(t reflect.Type) bool {
-	return t.Kind() == reflect.Struct && t.NumField() == 1 && t.Field(0).Tag.Get("arrow") == boxedField
-}
-
 // columnValue prepares a driver value for a builder of type dt.
 func columnValue(v interface{}, dt arrow.DataType) interface{} {
+	switch v.(type) {
+	case nil, bool, int8, int16, int32, int64, uint8, uint16, uint32, uint64, float32, float64, string, []byte, time.Time:
+		return v
+	}
 	if isTextSequence(reflect.TypeOf(v), dt) {
 		return jsonValue(nestedValue(reflect.ValueOf(v)))
 	}
@@ -125,21 +123,24 @@ func columnValue(v interface{}, dt arrow.DataType) interface{} {
 // isTextSequence reports whether values of type t are arrays, or lists of
 // arrays, that dt stores as text because it has no matching list type.
 func isTextSequence(t reflect.Type, dt arrow.DataType) bool {
-	if t == nil {
-		return false
-	}
 	for t.Kind() == reflect.Slice {
 		list, ok := dt.(*arrow.ListType)
 		if !ok {
 			break
 		}
 		t, dt = t.Elem(), list.Elem()
-		if isBoxed(t) {
-			t = t.Field(0).Type.Elem()
-		}
 	}
-	isBlob := t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8
-	return (t.Kind() == reflect.Slice || t.Kind() == reflect.Array) && !isBlob && dt.ID() == arrow.STRING
+	if dt.ID() != arrow.STRING {
+		return false
+	}
+	switch t.Kind() {
+	case reflect.Array, reflect.Interface:
+		return true
+	case reflect.Slice:
+		return t.Elem().Kind() != reflect.Uint8
+	default:
+		return false
+	}
 }
 
 // jsonValue replaces the values JSON would reject or drop with their Go text.
