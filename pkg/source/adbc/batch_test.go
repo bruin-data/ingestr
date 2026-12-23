@@ -85,3 +85,21 @@ func TestNormalizeNestedValue(t *testing.T) {
 		assert.Equal(t, passthrough, NormalizeNestedValue(passthrough))
 	}
 }
+
+func TestColumnValueRepairsDuckDBJSON(t *testing.T) {
+	t.Parallel()
+
+	list := arrow.ListOf(arrow.BinaryTypes.String)
+	for in, want := range map[string]string{
+		`[{"a":NaN,"b":Infinity,"c":-Infinity},null]`: `[{"a":"NaN","b":"+Inf","c":"-Inf"},null]`,
+		`[{"a":.50,"b":-.5,"c":[.1,1.5,-0.5]}]`:       `[{"a":0.50,"b":-0.5,"c":[0.1,1.5,-0.5]}]`,
+		`[.5]`:                                        `[0.5]`,
+		`[{"NaN":1,"b":"-Infinity .5","c":"\" NaN \\","d":NaN}]`: `[{"NaN":1,"b":"-Infinity .5","c":"\" NaN \\","d":"NaN"}]`,
+		`[1,"x"]`: `[1,"x"]`,
+		`["a\`:    `["a\`,
+		``:        ``,
+	} {
+		assert.Equal(t, want, columnValue(in, list))
+		assert.Equal(t, in, columnValue(in, arrow.BinaryTypes.String))
+	}
+}

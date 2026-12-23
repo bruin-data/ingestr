@@ -12,12 +12,15 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/array/arreflect"
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
+	"github.com/bruin-data/ingestr/pkg/arrowconv"
 )
 
 // nullSafeDriver is sqldriver, except that queries keep the NULLs inside lists
-// and maps. sqldriver converts those to Go slices and maps of plain values,
-// which turns each NULL into a zero value, so nullSafeRows puts them back from
-// the Arrow batch the row came from.
+// and maps, and the scale of decimals inside nested values. sqldriver converts
+// those to Go slices and maps of plain values, which turns each NULL into a zero
+// value and each decimal into its unscaled integer, so nullSafeRows puts them
+// back from the Arrow batch the row came from.
 type nullSafeDriver struct{ sqldriver.Driver }
 
 func newNullSafeDriver(d adbc.Driver) nullSafeDriver {
@@ -125,7 +128,7 @@ func (r *trackedReader) Next() bool {
 		return false
 	}
 	for i, column := range r.RecordBatch().Columns() {
-		if isLossy(column) {
+		if _, nested := column.DataType().(arrow.NestedType); nested && isLossy(column) {
 			r.lossy = append(r.lossy, i)
 		}
 	}
@@ -187,12 +190,13 @@ func (s trackedStatement) ExecuteQuery(ctx context.Context) (array.RecordReader,
 	return reader, affected, nil
 }
 
-// isLossy reports whether sqldriver loses information in the lists and maps of
-// arr: a NULL element, or UINT8 elements, whose Go slice looks like a blob.
+// isLossy reports whether sqldriver loses information in the nested values of
+// arr: a NULL element, the scale of a decimal, or UINT8 elements, whose Go slice
+// looks like a blob.
 func isLossy(arr arrow.Array) bool {
 	switch a := arr.(type) {
 	case *array.Map:
-		return hasNulls(a.Items()) || isLossy(a.Items())
+		return hasNulls(a.Items()) || isLossy(a.Keys()) || isLossy(a.Items())
 	case array.ListLike:
 		elements := a.ListValues()
 		return hasNulls(elements) || elements.DataType().ID() == arrow.UINT8 || isLossy(elements)
@@ -202,6 +206,14 @@ func isLossy(arr arrow.Array) bool {
 				return true
 			}
 		}
+	case *array.SparseUnion:
+		for i := range a.NumFields() {
+			if hasNulls(a.Field(i)) || isLossy(a.Field(i)) {
+				return true
+			}
+		}
+	case *array.Decimal128, *array.Decimal256:
+		return true
 	}
 	return false
 }
@@ -213,7 +225,7 @@ func hasNulls(arr arrow.Array) bool {
 }
 
 // restoreNulls returns the normalized form of rv, the value sqldriver made of
-// arr[i], with nil for every NULL in it.
+// arr[i], with nil for every NULL in it and the scale of every decimal.
 func restoreNulls(rv reflect.Value, arr arrow.Array, i int) (interface{}, error) {
 	if arr.IsNull(i) {
 		return nil, nil
@@ -228,6 +240,10 @@ func restoreNulls(rv reflect.Value, arr arrow.Array, i int) (interface{}, error)
 			if err != nil {
 				return nil, fmt.Errorf("failed to read map key: %w", err)
 			}
+			name, err := restoreNulls(reflect.ValueOf(key), a.Keys(), j)
+			if err != nil {
+				return nil, err
+			}
 			// Go cannot look up a NaN key in rv, so read the value by position.
 			item, err := arreflect.AtAny(a.Items(), j)
 			if err != nil {
@@ -237,12 +253,20 @@ func restoreNulls(rv reflect.Value, arr arrow.Array, i int) (interface{}, error)
 			if err != nil {
 				return nil, err
 			}
-			out[fmt.Sprint(NormalizeNestedValue(key))] = value
+			out[fmt.Sprint(name)] = value
 		}
 		return out, nil
 	case array.ListLike:
 		start, _ := a.ValueOffsets(i)
 		elements := a.ListValues()
+		if decimals, ok := elements.(*array.Decimal128); ok && !hasNulls(decimals) {
+			// Not boxing the elements keeps arrays of decimals about as fast to read.
+			out := make([]arrowconv.Decimal[decimal128.Num], rv.Len())
+			for j := range out {
+				out[j] = scaledDecimal(decimals, int(start)+j)
+			}
+			return out, nil
+		}
 		out := make([]interface{}, rv.Len())
 		for j := range out {
 			value, err := restoreNulls(rv.Index(j), elements, int(start)+j)
@@ -263,7 +287,21 @@ func restoreNulls(rv reflect.Value, arr arrow.Array, i int) (interface{}, error)
 			out[fields.Field(j).Name] = value
 		}
 		return out, nil
+	case *array.SparseUnion:
+		return restoreNulls(rv, a.Field(a.ChildID(i)), i)
+	case *array.Decimal128:
+		return scaledDecimal(a, i), nil
+	case *array.Decimal256:
+		return scaledDecimal(a, i), nil
 	default:
 		return NormalizeNestedValue(rv.Interface()), nil
 	}
+}
+
+func scaledDecimal[N interface{ ToString(scale int32) string }](arr interface {
+	arrow.Array
+	Value(i int) N
+}, i int,
+) arrowconv.Decimal[N] {
+	return arrowconv.Decimal[N]{Num: arr.Value(i), Scale: arr.DataType().(arrow.DecimalType).GetScale()}
 }

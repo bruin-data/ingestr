@@ -3,14 +3,12 @@ package adbc
 import (
 	"database/sql"
 	"fmt"
-	"math"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/decimal128"
-	"github.com/apache/arrow-go/v18/arrow/decimal256"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
 )
@@ -110,12 +108,17 @@ func nestedValue(rv reflect.Value) interface{} {
 
 // columnValue prepares a driver value for a builder of type dt.
 func columnValue(v interface{}, dt arrow.DataType) interface{} {
-	switch v.(type) {
-	case nil, bool, int8, int16, int32, int64, uint8, uint16, uint32, uint64, float32, float64, string, []byte, time.Time:
+	switch val := v.(type) {
+	case string:
+		if dt.ID() == arrow.LIST {
+			return repairJSON(val)
+		}
+		return v
+	case nil, bool, int8, int16, int32, int64, uint8, uint16, uint32, uint64, float32, float64, []byte, time.Time:
 		return v
 	}
 	if isTextSequence(reflect.TypeOf(v), dt) {
-		return jsonValue(nestedValue(reflect.ValueOf(v)))
+		return nestedValue(reflect.ValueOf(v))
 	}
 	return NormalizeNestedValue(v)
 }
@@ -143,33 +146,44 @@ func isTextSequence(t reflect.Type, dt arrow.DataType) bool {
 	}
 }
 
-// jsonValue replaces the values JSON would reject or drop with their Go text.
-func jsonValue(v interface{}) interface{} {
-	switch val := v.(type) {
-	case []interface{}:
-		for i := range val {
-			val[i] = jsonValue(val[i])
-		}
-	case map[string]interface{}:
-		for k := range val {
-			val[k] = jsonValue(val[k])
-		}
-	case float32:
-		if f := float64(val); math.IsNaN(f) || math.IsInf(f, 0) {
-			return fmt.Sprint(val)
-		}
-	case float64:
-		if math.IsNaN(val) || math.IsInf(val, 0) {
-			return fmt.Sprint(val)
-		}
-	case time.Time:
-		if year := val.Year(); year < 0 || year > 9999 {
-			return val.Format(time.RFC3339Nano)
-		}
-	case decimal128.Num, decimal256.Num:
-		return fmt.Sprint(val)
+// repairJSON rewrites the tokens of DuckDB's to_json that JSON doesn't allow:
+// NaN and infinity become strings, spelled as in other nested values, and a
+// number like .5 gets its leading zero.
+func repairJSON(s string) string {
+	var out strings.Builder
+	copied := 0
+	replace := func(start, end int, text string) {
+		out.WriteString(s[copied:start])
+		out.WriteString(text)
+		copied = end
 	}
-	return v
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '"':
+			for i++; i < len(s) && s[i] != '"'; i++ {
+				if s[i] == '\\' {
+					i++
+				}
+			}
+		case c == '.' && (i == 0 || s[i-1] < '0' || s[i-1] > '9'):
+			replace(i, i, "0")
+		case strings.HasPrefix(s[i:], "NaN"):
+			replace(i, i+3, `"NaN"`)
+			i += 2
+		case strings.HasPrefix(s[i:], "Infinity"):
+			if i > 0 && s[i-1] == '-' {
+				replace(i-1, i+8, `"-Inf"`)
+			} else {
+				replace(i, i+8, `"+Inf"`)
+			}
+			i += 7
+		}
+	}
+	if copied == 0 && out.Len() == 0 {
+		return s
+	}
+	out.WriteString(s[copied:])
+	return out.String()
 }
 
 // CopyString creates a copy of a string to avoid buffer reuse issues.
