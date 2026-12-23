@@ -330,6 +330,31 @@ func TestReplaceRestoresTableThatCannotBeDropped(t *testing.T) {
 	require.Equal(t, map[string]fakeTable{fakeTarget: {"id", "new"}}, f.tables)
 }
 
+// An append or merge creates a target that GetTableSchema reports as missing, so a backup it could not
+// check for or restore must be an error.
+func TestGetTableSchemaNeverHidesABackup(t *testing.T) {
+	t.Parallel()
+
+	for _, connector := range []string{"postgresql", "no rename"} {
+		for _, lost := range []bool{false, true} {
+			for failAt := 1; ; failAt++ {
+				f := &fakeTrino{connector: fakeConnectors[connector], failAt: failAt, lost: lost, tables: map[string]fakeTable{fakeBackup: {"id", "old"}}}
+				dest := connectFakeTrino(t, f)
+				f.statements = nil
+				found, err := dest.GetTableSchema(t.Context(), "public.people")
+				if err == nil {
+					require.NotNil(t, found, "%s, statement %d of %q", connector, failAt, f.statements)
+					require.Equal(t, fakeTable{"id", "old"}, f.tables[fakeTarget])
+				}
+				if failAt > len(f.statements) {
+					require.NoError(t, err)
+					break
+				}
+			}
+		}
+	}
+}
+
 func TestSwapTableNamesFitAndDiffer(t *testing.T) {
 	t.Parallel()
 
