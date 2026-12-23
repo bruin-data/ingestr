@@ -13,6 +13,7 @@ import (
 
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/destination"
+	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/bruin-data/ingestr/pkg/source/adbc"
 	"github.com/bruin-data/ingestr/pkg/source/duckdb"
@@ -96,6 +97,7 @@ func TestDeleteInsertStrategyHiveTransaction(t *testing.T) {
 	trinoContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:        "trinodb/trino:483",
+			Env:          map[string]string{"TZ": "America/New_York"},
 			ExposedPorts: []string{"8080/tcp"},
 			Networks:     []string{testNetwork.Name},
 			Files: []testcontainers.ContainerFile{
@@ -165,6 +167,43 @@ func TestDeleteInsertStrategyHiveTransaction(t *testing.T) {
 		{id: 1, value: "keep", partitionID: 1},
 		{id: 20, value: "new", partitionID: 2},
 	}, readHiveTransactionTestRows(t, ctx, dest))
+
+	t.Run("timestamp bounds are UTC on a New York server", func(t *testing.T) {
+		for _, statement := range []string{
+			"CREATE TABLE hive.ingestr_it.ts_target (id BIGINT, ts TIMESTAMP(3)) WITH (format = 'ORC', partitioned_by = ARRAY['ts'])",
+			`INSERT INTO hive.ingestr_it.ts_target VALUES
+				(1, TIMESTAMP '2024-03-09 21:00:00.000'), (2, TIMESTAMP '2024-03-09 23:59:59.999'), (3, TIMESTAMP '2024-03-10 00:00:00.000'),
+				(4, TIMESTAMP '2024-03-10 02:30:00.000'), (5, TIMESTAMP '2024-03-10 23:59:59.999'), (6, TIMESTAMP '2024-03-11 00:00:00.000')`,
+			"CREATE TABLE hive.ingestr_it.ts_stage (id BIGINT, ts TIMESTAMP(3)) WITH (format = 'ORC')",
+			`INSERT INTO hive.ingestr_it.ts_stage VALUES
+				(30, TIMESTAMP '2024-03-10 00:00:00.000'), (40, TIMESTAMP '2024-03-10 02:30:00.000'), (50, TIMESTAMP '2024-03-10 23:59:59.999')`,
+		} {
+			require.NoError(t, dest.Exec(ctx, statement))
+		}
+		for range 2 {
+			require.NoError(t, dest.DeleteInsertTable(ctx, destination.DeleteInsertOptions{
+				StagingTable: "hive.ingestr_it.ts_stage", TargetTable: "hive.ingestr_it.ts_target",
+				IncrementalKey: "ts", IncrementalKeyType: schema.TypeTimestamp,
+				IntervalStart: time.Date(2024, 3, 10, 0, 0, 0, 0, time.UTC),
+				IntervalEnd:   time.Date(2024, 3, 10, 23, 59, 59, 999000000, time.UTC),
+				Columns:       []string{"id", "ts"},
+			}))
+			rows, err := dest.db.QueryContext(ctx, "SELECT CAST(id AS VARCHAR) || ' ' || CAST(ts AS VARCHAR) FROM hive.ingestr_it.ts_target ORDER BY ts, id")
+			require.NoError(t, err)
+			var got []string
+			for rows.Next() {
+				var row string
+				require.NoError(t, rows.Scan(&row))
+				got = append(got, row)
+			}
+			require.NoError(t, rows.Err())
+			require.NoError(t, rows.Close())
+			require.Equal(t, []string{
+				"1 2024-03-09 21:00:00.000", "2 2024-03-09 23:59:59.999", "30 2024-03-10 00:00:00.000",
+				"40 2024-03-10 02:30:00.000", "50 2024-03-10 23:59:59.999", "6 2024-03-11 00:00:00.000",
+			}, got)
+		}
+	})
 
 	sourcePath := filepath.Join(t.TempDir(), "source.duckdb")
 	sourceDialect := duckdb.NewDialect()

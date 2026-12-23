@@ -29,6 +29,11 @@ import (
 
 func startTrinoIcebergContainer(t *testing.T, ctx context.Context, defaultSchema string) (string, *sql.DB) {
 	t.Helper()
+	return startTrinoIcebergContainerInZone(t, ctx, defaultSchema, "UTC")
+}
+
+func startTrinoIcebergContainerInZone(t *testing.T, ctx context.Context, defaultSchema, zone string) (string, *sql.DB) {
+	t.Helper()
 
 	testNetwork, err := network.New(ctx)
 	require.NoError(t, err)
@@ -51,6 +56,7 @@ func startTrinoIcebergContainer(t *testing.T, ctx context.Context, defaultSchema
 	trinoContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:        "trinodb/trino:483",
+			Env:          map[string]string{"TZ": zone},
 			ExposedPorts: []string{"8080/tcp"},
 			Networks:     []string{testNetwork.Name},
 			Files: []testcontainers.ContainerFile{{
