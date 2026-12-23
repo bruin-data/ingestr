@@ -11,6 +11,7 @@ import (
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/schemaevolution"
+	"github.com/bruin-data/ingestr/pkg/source"
 )
 
 func (d *TrinoDestination) NormalizeSchemaEvolutionSourceColumn(source, dest schema.Column) schema.Column {
@@ -85,16 +86,74 @@ func (d *TrinoDestination) CheckSchemaEvolution(ctx context.Context, load schema
 
 // ApplySchemaEvolution widens columns before it adds any, because connectors refuse many type changes.
 func (d *TrinoDestination) ApplySchemaEvolution(ctx context.Context, table string, comparison *schemaevolution.SchemaComparison) ([]string, error) {
+	return d.applySchemaEvolution(ctx, table, comparison, func() error { return nil })
+}
+
+// ApplySchemaEvolutionIfIncarnation changes the table only while it is the one the CDC run is bound to.
+// Trino has no conditional DDL, so the table is checked right before every statement.
+func (d *TrinoDestination) ApplySchemaEvolutionIfIncarnation(ctx context.Context, table string, comparison *schemaevolution.SchemaComparison, expectedIncarnation string) ([]string, string, error) {
+	if expectedIncarnation == "" {
+		return nil, "", fmt.Errorf("cannot conditionally evolve Trino CDC target %q without an expected incarnation", table)
+	}
+	if err := source.ConnectorLeaseLoss(ctx); err != nil {
+		return nil, "", err
+	}
+	ctx, err := d.maybeRecoverInterruptedAtomicBatches(ctx, table)
+	if err != nil {
+		return nil, "", err
+	}
+	releaseLocks, verifyLocks, err := d.acquireCDCTargetLocks(ctx, table)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = releaseLocks() }()
+
+	check := func() error {
+		if _, _, err := d.ensureCheckedCDCIncarnation(ctx, table, expectedIncarnation); err != nil {
+			return err
+		}
+		if err := source.ConnectorLeaseLoss(ctx); err != nil {
+			return err
+		}
+		return verifyLocks()
+	}
+	if err := check(); err != nil {
+		return nil, "", err
+	}
+	warnings, err := d.applySchemaEvolution(ctx, table, comparison, check)
+	if err != nil {
+		return warnings, "", err
+	}
+	if err := check(); err != nil {
+		return warnings, "", err
+	}
+	return warnings, expectedIncarnation, nil
+}
+
+// applySchemaEvolution calls check right before every statement that changes the table.
+func (d *TrinoDestination) applySchemaEvolution(ctx context.Context, table string, comparison *schemaevolution.SchemaComparison, check func() error) ([]string, error) {
 	plan, err := d.planSchemaEvolution(ctx, table, comparison)
 	if err != nil {
 		return nil, err
 	}
 	for _, change := range plan.widen {
-		if err := d.widenColumn(ctx, plan.table, change); err != nil {
+		if err := d.widenColumn(ctx, plan.table, change, check); err != nil {
 			return nil, err
 		}
 	}
-	return destination.ApplyEvolution(ctx, d, &Dialect{jsonType: d.jsonType}, plan.table.fqn(), plan.rest)
+	return destination.ApplyEvolution(ctx, &checkedTrino{d, check}, &Dialect{jsonType: d.jsonType}, plan.table.fqn(), plan.rest)
+}
+
+type checkedTrino struct {
+	*TrinoDestination
+	check func() error
+}
+
+func (d *checkedTrino) Exec(ctx context.Context, sql string, args ...any) error {
+	if err := d.check(); err != nil {
+		return err
+	}
+	return d.TrinoDestination.Exec(ctx, sql, args...)
 }
 
 // SupportsColumnTypeChanges reports whether this destination can change a column's type.
@@ -176,7 +235,7 @@ func (d *TrinoDestination) planSchemaEvolution(ctx context.Context, table string
 // widenColumn reads the type right before and after it changes it, because PostgreSQL also narrows columns:
 // two loads that need different types could undo each other's change and round values. If another load's
 // change to the table makes the statement fail, it is tried again.
-func (d *TrinoDestination) widenColumn(ctx context.Context, table trinoTable, change trinoTypeChange) error {
+func (d *TrinoDestination) widenColumn(ctx context.Context, table trinoTable, change trinoTypeChange, check func() error) error {
 	ddl := (&Dialect{jsonType: d.jsonType}).AlterColumnTypeSQL(table.fqn(), change.column.Name, change.column)
 	var before map[string]string
 	var alterErr error
@@ -200,6 +259,9 @@ func (d *TrinoDestination) widenColumn(ctx context.Context, table trinoTable, ch
 			return change.failed(table, alterErr)
 		}
 
+		if err := check(); err != nil {
+			return err
+		}
 		config.Debug("[TRINO] Changing column type: %s", ddl)
 		_, alterErr = d.db.ExecContext(ctx, ddl)
 		before = types

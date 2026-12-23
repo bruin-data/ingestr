@@ -287,3 +287,33 @@ func TestDecimalScaleIsNotTrimmed(t *testing.T) {
 	_, limits := any(NewTrinoDestination()).(interface{ MaxDecimalPrecision() int })
 	require.False(t, limits)
 }
+
+func TestSchemaEvolutionStopsWhenTableWasReplaced(t *testing.T) {
+	t.Parallel()
+
+	replaced := errors.New("replaced")
+	added := schemaevolution.SchemaChange{Type: schemaevolution.ChangeAddColumn, ColumnName: "note", NewColumn: schema.Column{Name: "note", DataType: schema.TypeString}}
+	widened := schemaevolution.SchemaChange{
+		Type: schemaevolution.ChangeWidenType, ColumnName: "v",
+		OldColumn: &schema.Column{Name: "v", DataType: schema.TypeInt32}, NewColumn: schema.Column{Name: "v", DataType: schema.TypeInt64},
+	}
+	for name, change := range map[string]schemaevolution.SchemaChange{"wider column": widened, "added column": added} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			if change.Type == schemaevolution.ChangeWidenType {
+				for range 2 {
+					mock.ExpectQuery(`FROM "lake".information_schema.columns`).WillReturnRows(
+						sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}).AddRow("v", "integer", "YES"))
+				}
+			}
+			d := &TrinoDestination{db: db, catalog: "lake", schema: "shop"}
+			comparison := &schemaevolution.SchemaComparison{HasChanges: true, Changes: []schemaevolution.SchemaChange{change}}
+			_, err = d.applySchemaEvolution(t.Context(), "shop.orders", comparison, func() error { return replaced })
+			require.ErrorIs(t, err, replaced)
+			require.NoError(t, mock.ExpectationsWereMet()) // sqlmock also fails on any ALTER
+		})
+	}
+}
