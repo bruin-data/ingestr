@@ -89,6 +89,10 @@ func (d *Dialect) TypeName(col schema.Column) string {
 	case schema.TypeUUID:
 		return "UUID"
 	case schema.TypeArray:
+		// PostgreSQL has no jagged arrays, so nested ones are stored as JSON.
+		if col.ArrayType == schema.TypeArray {
+			return "JSONB"
+		}
 		elemCol := schema.Column{DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale}
 		return d.TypeName(elemCol) + "[]"
 	default:
