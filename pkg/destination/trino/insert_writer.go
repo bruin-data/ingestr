@@ -3,6 +3,7 @@ package trino
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/bruin-data/ingestr/internal/config"
@@ -24,7 +25,7 @@ type insertWriter struct {
 	d             *TrinoDestination
 	table         string
 	uuidColumns   map[string]bool
-	rowsPerInsert int
+	rowsPerInsert atomic.Int64 // lowered when rows span too many partitions
 	reserve       int
 	guard         func(ctx context.Context) (string, error) // condition for the next INSERT, if set
 	slots         chan struct{}                             // shared by all tables, if set
@@ -39,9 +40,11 @@ type insertWriter struct {
 }
 
 func (d *TrinoDestination) newInsertWriter(ctx context.Context, catalog, table string, uuidColumns map[string]bool, opts destination.WriteOptions) *insertWriter {
-	w := &insertWriter{d: d, table: table, uuidColumns: uuidColumns, rowsPerInsert: opts.LoaderFileSize}
-	if w.rowsPerInsert <= 0 {
-		w.rowsPerInsert = defaultRowsPerInsert
+	w := &insertWriter{d: d, table: table, uuidColumns: uuidColumns}
+	if opts.LoaderFileSize > 0 {
+		w.rowsPerInsert.Store(int64(opts.LoaderFileSize))
+	} else {
+		w.rowsPerInsert.Store(defaultRowsPerInsert)
 	}
 	if opts.Parallelism > 1 {
 		d.insertSlotsOnce.Do(func() { d.insertSlots = make(chan struct{}, opts.Parallelism) })
@@ -125,7 +128,7 @@ func (w *insertWriter) addBatch(record arrow.RecordBatch) {
 		var row insertRow
 		row, buf = renderInsertRow(record, i, buf)
 		limit := w.d.queryLengthLimit() - w.stmt.fixedLength - w.reserve
-		if len(w.pending) == w.rowsPerInsert || w.length+row.length > limit {
+		if len(w.pending) >= int(w.rowsPerInsert.Load()) || w.length+row.length > limit {
 			w.flush()
 		}
 		w.pending = append(w.pending, row)
@@ -170,5 +173,21 @@ func (w *insertWriter) insert(stmt insertStatement, rows []insertRow) (int, erro
 		}
 		stmt = stmt.guarded(predicate)
 	}
-	return w.d.insertRows(w.ctx, stmt, rows)
+	rows = rows[:min(len(rows), int(w.rowsPerInsert.Load()))]
+	sent, err := w.d.insertRows(w.ctx, stmt, rows)
+	if sent > 1 && isTooManyPartitions(err) {
+		config.Debug("[TRINO] INSERT of %d rows has too many partitions, halving it: %v", sent, err)
+		w.lowerRowsPerInsert(int64(sent / 2))
+		return 0, nil
+	}
+	return sent, err
+}
+
+func (w *insertWriter) lowerRowsPerInsert(limit int64) {
+	for {
+		current := w.rowsPerInsert.Load()
+		if current <= limit || w.rowsPerInsert.CompareAndSwap(current, limit) {
+			return
+		}
+	}
 }

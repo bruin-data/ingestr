@@ -26,7 +26,8 @@ type gatedTrino struct {
 	t         *testing.T
 	connector string // empty if the user may not see it
 	// onInsert returns an error name, or "" for success. A client that cancels closes canceled.
-	onInsert func(first int, canceled <-chan struct{}) string
+	onInsert      func(first int, canceled <-chan struct{}) string
+	maxPartitions int // rejects an INSERT with more rows, as if each had its own partition
 
 	server     *httptest.Server // close it, which waits for the handlers, before reading the fields below
 	mu         sync.Mutex
@@ -87,6 +88,9 @@ func (f *gatedTrino) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		errorName := ""
 		if f.onInsert != nil {
 			errorName = f.onInsert(first, r.Context().Done())
+		}
+		if f.maxPartitions > 0 && len(rows) > f.maxPartitions {
+			errorName = "ICEBERG_TOO_MANY_OPEN_PARTITIONS"
 		}
 		f.mu.Lock()
 		f.running--
@@ -300,6 +304,44 @@ func TestWriteStopsAfterFailedInsert(t *testing.T) {
 			require.Equal(t, [][]any{{0.0, "x"}, {1.0, "x"}}, server.ran)
 		})
 	}
+}
+
+func TestWriteSplitsInsertsWithTooManyPartitions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("in order", func(t *testing.T) {
+		t.Parallel()
+		server := &gatedTrino{t: t, maxPartitions: 30}
+		require.NoError(t, server.open().Write(t.Context(), rowsSource(250, 7, false), destination.WriteOptions{Table: "tbl", LoaderFileSize: 100}))
+		server.server.Close()
+		require.Equal(t, []int{100, 50}, server.perInsert[:2])
+		for _, rows := range server.perInsert[2:] {
+			require.LessOrEqual(t, rows, 25, "the lower limit must be kept")
+		}
+		requireIDs(t, 250, server.ran)
+		for i, row := range server.ran {
+			require.InDelta(t, i, row[0], 0)
+		}
+	})
+
+	t.Run("in parallel", func(t *testing.T) {
+		t.Parallel()
+		server := &gatedTrino{t: t, connector: "postgresql", maxPartitions: 3}
+		opts := destination.WriteOptions{Table: "tbl", StagingTable: true, Parallelism: 4, LoaderFileSize: 50}
+		require.NoError(t, server.open().WriteParallel(t.Context(), rowsSource(500, 40, false), opts))
+		server.server.Close()
+		requireIDs(t, 500, server.ran)
+	})
+
+	t.Run("single row", func(t *testing.T) {
+		t.Parallel()
+		server := &gatedTrino{t: t, onInsert: func(int, <-chan struct{}) string { return "HIVE_TOO_MANY_OPEN_PARTITIONS" }}
+		err := server.open().Write(t.Context(), rowsSource(4, 4, false), destination.WriteOptions{Table: "tbl"})
+		require.ErrorContains(t, err, "failed to insert rows 1-1: ")
+		server.server.Close()
+		require.Equal(t, []int{4, 2, 1}, server.perInsert)
+		require.Empty(t, server.ran)
+	})
 }
 
 func TestWriteStopsWhenCanceled(t *testing.T) {

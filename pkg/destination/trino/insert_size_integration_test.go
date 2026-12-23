@@ -164,6 +164,26 @@ func TestTrinoIcebergFilesPerLoad(t *testing.T) {
 	}
 }
 
+// TestTrinoInsertManyPartitions loads more partitions than Trino's writers may have open in one INSERT.
+func TestTrinoInsertManyPartitions(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Trino insert size integration test in short mode")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	destURI, db := startTrinoIcebergContainer(t, ctx, "partitions")
+
+	_, err := db.ExecContext(ctx, "CREATE TABLE iceberg.partitions.many (id BIGINT, payload VARCHAR) WITH (partitioning = ARRAY['payload'])")
+	require.NoError(t, err)
+	rows := numberedRows(2000)
+	require.NoError(t, pipeline.New(sizeTestConfig(t, destURI, "partitions.many", config.StrategyAppend, rows)).Run(ctx))
+	requirePayloads(t, ctx, db, "iceberg.partitions.many", rows)
+
+	var snapshots int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM iceberg.partitions."many$snapshots"`).Scan(&snapshots))
+	require.Greater(t, snapshots, 2, "one INSERT held all partitions, so this test covers nothing")
+}
+
 func TestTrinoInsertLowerServerQueryLength(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Trino insert size integration test in short mode")

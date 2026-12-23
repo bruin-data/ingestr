@@ -160,8 +160,9 @@ ingestr writes rows with `INSERT` statements that are as large as the server all
 
 - **Staging tables on PostgreSQL and memory catalogs** get several `INSERT` statements at once. That covers every strategy except `append`. `--destination-parallelism` sets how many, 5 by default. Each one uses its own PostgreSQL connections, so keep the database's `max_connections` in mind.
 - **Everything else** gets one statement at a time per table. Iceberg and Hive reject concurrent commits to the same table.
+- **Partitioned tables.** By default, Trino's Iceberg and Hive writers each keep at most 100 partitions open per statement. If the rows of an `INSERT` need more, Trino rejects it and ingestr sends the same rows again in smaller statements. Sorting the source by the partition column avoids that.
 
-If an `INSERT` fails, ingestr cancels the others, exits with the error and doesn't send any statement again. `append` then leaves [part of the rows](#when-an-append-fails) in the target. The other strategies leave the target unchanged.
+If an `INSERT` fails for any other reason, ingestr cancels the others, exits with the error and doesn't send any statement again. `append` then leaves [part of the rows](#when-an-append-fails) in the target. The other strategies leave the target unchanged.
 
 **Trino's memory.** Trino keeps the full text of finished statements, and the loaded rows are part of it. They take about 5 bytes of the coordinator's heap per character: roughly 0.7 GB per million rows of five short columns. The heap is freed after 15 minutes, and a load that sends more than the heap can hold in that time can crash a small Trino. To load several million rows through a small coordinator, lower both `query.min-expire-age` (15 minutes by default) and `task.info.max-age` (5 minutes by default) in the server's `config.properties`, for example to `1m`. Lowering only one of them doesn't help. Trino always keeps the last 100 statements (`query.max-history`), which is about 0.5 GB.
 

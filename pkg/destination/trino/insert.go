@@ -170,6 +170,8 @@ func (d *TrinoDestination) insertRows(ctx context.Context, stmt insertStatement,
 	length := queryTextLength(insertSQL)
 	limit, tooLong := rejectedQueryLimit(err, length)
 	switch {
+	case n > 1 && isTooManyPartitions(err):
+		return n, err // the writer sends fewer rows
 	case !tooLong:
 		if ctx.Err() == nil { // otherwise another INSERT failed first, and its query is the one to show
 			config.LogFailedQuery(abbreviateInsert(insertSQL), err)
@@ -182,6 +184,13 @@ func (d *TrinoDestination) insertRows(ctx context.Context, stmt insertStatement,
 	default:
 		return n, d.insertOversizedRow(ctx, stmt, rows[0], insertSQL, length, limit)
 	}
+}
+
+// isTooManyPartitions reports whether an INSERT failed because its rows belong to more partitions than
+// the connector writes at once. Writers check this before anything is committed, so no row was added.
+func isTooManyPartitions(err error) bool {
+	var trinoErr *trino.ErrTrino
+	return errors.As(err, &trinoErr) && strings.HasSuffix(trinoErr.ErrorName, "_TOO_MANY_OPEN_PARTITIONS")
 }
 
 func abbreviateInsert(insertSQL string) string {
