@@ -138,6 +138,18 @@ func TestPostgresNumericPrecision(t *testing.T) {
 			duckDBTextRows(t, path, `SELECT concat_ws(' ', typeof(v), typeof(n), typeof(z), typeof(a), typeof(computed)) FROM out`))
 	})
 
+	t.Run("precision above the destination maximum", func(t *testing.T) {
+		exec(t, `CREATE TABLE wide (id int PRIMARY KEY, v numeric(40,2)); INSERT INTO wide VALUES (1, 1.23)`)
+		for _, table := range []string{"public.wide", "query:SELECT * FROM wide"} {
+			path := filepath.Join(t.TempDir(), "out.duckdb")
+			err := load(t, path, table, "", nil)
+			t.Logf("%s: %v", table, err)
+			require.Error(t, err)
+			require.NoError(t, load(t, path, table, "v:decimal(38,2)", nil))
+			assert.Equal(t, []string{"1.23 DECIMAL(38,2)"}, duckDBTextRows(t, path, `SELECT v || ' ' || typeof(v) FROM out`))
+		}
+	})
+
 	t.Run("append and merge into a DECIMAL(38,9) table round", func(t *testing.T) {
 		for _, strategy := range []config.IncrementalStrategy{config.StrategyAppend, config.StrategyMerge} {
 			path := filepath.Join(t.TempDir(), string(strategy)+".duckdb")

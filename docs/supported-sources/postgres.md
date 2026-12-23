@@ -30,6 +30,8 @@ A `numeric` column without a precision, and a computed numeric expression, is lo
 - **Values with more than 9 decimals are rounded** to 9, half away from zero. The load succeeds, and ingestr prints one warning per column. Trailing zeros are not a loss, so `1.500000000000` does not trigger it.
 - **Values that cannot be stored fail the load**: numbers with more than 29 digits before the decimal point, `NaN`, `Infinity` and `-Infinity`. The error names the column.
 
+Some destinations have a lower maximum precision than PostgreSQL. DuckDB, for example, stops at 38 digits and rejects a `numeric(40,2)` column. Set a type it accepts, such as `--columns 'v:decimal(38,2)'`; the load fails if a value does not fit.
+
 Use `--columns` to keep such values. It is applied while reading, so nothing is lost first:
 
 ```bash
