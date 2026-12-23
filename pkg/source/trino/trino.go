@@ -245,6 +245,10 @@ func (s *TrinoSource) ExecuteCustomQuery(ctx context.Context, query string, opts
 		columns := make([]schema.Column, len(colTypes))
 		for i, ct := range colTypes {
 			dt, precision, scale, arrayType := MapTrinoToDataType(ct.DatabaseTypeName())
+			// The client names a scalar decimal just "DECIMAL"; its size comes separately.
+			if p, sc, ok := ct.DecimalSize(); ok && dt == schema.TypeDecimal {
+				precision, scale = int(p), int(sc)
+			}
 			nullable, _ := ct.Nullable()
 			columns[i] = schema.Column{
 				Name:      ct.Name(),
