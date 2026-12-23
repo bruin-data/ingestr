@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -179,14 +180,25 @@ func (d *TrinoDestination) insertOversizedRow(ctx context.Context, stmt insertSt
 		return err
 	}
 	_, err = d.db.ExecContext(ctx, "EXECUTE "+preparedInsertName, sql.Named(preparedStatementHeader, preparedInsertName+"="+encoded))
-	var trinoErr *trino.ErrTrino
-	if err == nil || ctx.Err() != nil || errors.As(err, &trinoErr) {
+	if !isHeaderTooLarge(err) {
 		return err
 	}
 	return fmt.Errorf(
 		"a row is too large for Trino table %s: its INSERT has %d characters and the server's limit is %d (query.max-length), and sending it as a compressed prepared statement of %d bytes failed too (http-server.max-request-header-size); its largest value is in column %q with %d characters; raise query.max-length on the Trino server to load it: %w",
 		stmt.table, length, limit, len(encoded), stmt.columns[row.widestColumn], row.widestLength, err,
 	)
+}
+
+// isHeaderTooLarge reports whether a request was refused for its header size, so it never became a query.
+// After any other failed request, such as a broken connection, Trino may still have run the statement.
+func isHeaderTooLarge(err error) bool {
+	var failed *trino.ErrQueryFailed
+	if !errors.As(err, &failed) {
+		return false
+	}
+	return failed.StatusCode == http.StatusRequestHeaderFieldsTooLarge ||
+		// The HTTP/2 client checks the server's limit before it sends anything.
+		strings.Contains(err.Error(), "request header list larger than peer's advertised limit")
 }
 
 // encodePreparedStatement encodes a statement in the compressed form Trino decodes from this header.

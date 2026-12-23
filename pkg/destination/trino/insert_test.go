@@ -1,9 +1,11 @@
 package trino
 
 import (
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +24,7 @@ import (
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
+	"github.com/trinodb/trino-go-client/trino"
 )
 
 // limitedTrino accepts INSERTs the way Trino does: up to queryLimit UTF-16 units in the body, or up to
@@ -32,6 +35,7 @@ type limitedTrino struct {
 	headerLimit int
 	hideLimit   bool   // leave the limit out of the error message
 	insertError string // error name for every accepted INSERT
+	dropAnswer  bool   // break the connection after a prepared INSERT was applied
 
 	inserts  []string // accepted
 	prepared int      // of those, sent as a prepared statement
@@ -72,6 +76,9 @@ func (f *limitedTrino) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.inserts = append(f.inserts, statement)
+	if f.dropAnswer && f.prepared > 0 {
+		panic(http.ErrAbortHandler)
+	}
 	if f.insertError != "" {
 		fail(f.insertError, "insert failed")
 	}
@@ -212,6 +219,39 @@ func TestWriteDoesNotResendOtherFailures(t *testing.T) {
 			require.ErrorContains(t, err, "insert failed")
 			require.NotContains(t, err.Error(), "query.max-length")
 			require.Len(t, server.inserts, 1)
+		})
+	}
+}
+
+func TestWriteOversizedRowWithUnknownOutcome(t *testing.T) {
+	t.Parallel()
+
+	server := &limitedTrino{queryLimit: 1000, headerLimit: 100_000, dropAnswer: true}
+	err := writeTexts(t, server, strings.Repeat("x", 2000))
+	require.ErrorIs(t, err, io.EOF)
+	require.NotContains(t, err.Error(), "too large")
+	require.NotContains(t, err.Error(), "query.max-length")
+	require.Len(t, server.inserts, 1)
+}
+
+func TestIsHeaderTooLarge(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "success"},
+		{name: "431", err: &trino.ErrQueryFailed{StatusCode: http.StatusRequestHeaderFieldsTooLarge}, want: true},
+		{name: "HTTP/2 client limit", err: &trino.ErrQueryFailed{Reason: errors.New("http2: request header list larger than peer's advertised limit")}, want: true},
+		{name: "server error", err: &trino.ErrQueryFailed{StatusCode: http.StatusInternalServerError}},
+		{name: "broken connection", err: &trino.ErrQueryFailed{Reason: io.ErrUnexpectedEOF}},
+		{name: "canceled", err: context.Canceled},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, isHeaderTooLarge(tt.err))
 		})
 	}
 }
