@@ -29,6 +29,8 @@ func TestGetTableSchema(t *testing.T) {
 
 		mock.ExpectQuery(`FROM "iceberg".information_schema.columns`).
 			WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}))
+		mock.ExpectQuery(`SELECT table_name FROM "iceberg".information_schema.tables .*__ingestr_backup`).
+			WillReturnRows(sqlmock.NewRows([]string{"table_name"}))
 
 		got, err := d.GetTableSchema(t.Context(), "missing_table")
 		require.NoError(t, err)

@@ -189,8 +189,7 @@ func (d *TrinoDestination) restoreInterruptedReplace(ctx context.Context, target
 	previous := target.swapBackup()
 	found, err := d.existingTables(ctx, target, previous)
 	if err != nil {
-		config.Debug("[TRINO] Could not check for a backup of %s: %v", target.fqn(), err)
-		return false, nil
+		return false, fmt.Errorf("could not check for a backup of %s: %w", target.fqn(), err)
 	}
 	if found[target] || !found[previous] {
 		return false, nil
