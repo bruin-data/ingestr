@@ -114,7 +114,10 @@ func (s *SpannerSource) getSchema(ctx context.Context, table string) (*schema.Ta
 		}
 	}
 
-	primaryKeys := s.fetchPrimaryKeys(ctx, table)
+	primaryKeys, err := s.fetchPrimaryKeys(ctx, table)
+	if err != nil {
+		return nil, err
+	}
 	for i := range columns {
 		for _, pk := range primaryKeys {
 			if columns[i].Name == pk {
@@ -288,7 +291,7 @@ func (s *SpannerSource) fetchNullability(ctx context.Context, table string) map[
 	return result
 }
 
-func (s *SpannerSource) fetchPrimaryKeys(ctx context.Context, table string) []string {
+func (s *SpannerSource) fetchPrimaryKeys(ctx context.Context, table string) ([]string, error) {
 	query := `SELECT COLUMN_NAME
 		FROM INFORMATION_SCHEMA.INDEX_COLUMNS
 		WHERE TABLE_NAME = @table
@@ -303,25 +306,36 @@ func (s *SpannerSource) fetchPrimaryKeys(ctx context.Context, table string) []st
 	iter := s.client.Single().Query(ctx, stmt)
 	defer iter.Stop()
 
+	pks, err := readPrimaryKeys(iter)
+	if err != nil {
+		return nil, err
+	}
+	config.Debug("[SPANNER] Detected primary keys: %v", pks)
+	return pks, nil
+}
+
+// readPrimaryKeys reads the result of the primary-key query. Spanner reports a
+// failed query from Next too, so any error means the key is unknown or partial.
+func readPrimaryKeys(rows interface {
+	Next() (*spanner.Row, error)
+},
+) ([]string, error) {
 	var pks []string
 	for {
-		row, err := iter.Next()
+		row, err := rows.Next()
 		if err == iterator.Done {
-			break
+			return pks, nil
 		}
 		if err != nil {
-			config.Debug("[SPANNER] Failed to query primary keys: %v", err)
-			return nil
+			return nil, fmt.Errorf("failed to query primary key: %w", err)
 		}
 
 		var colName string
-		if err := row.Columns(&colName); err == nil {
-			pks = append(pks, colName)
+		if err := row.Columns(&colName); err != nil {
+			return nil, fmt.Errorf("failed to read primary key: %w", err)
 		}
+		pks = append(pks, colName)
 	}
-
-	config.Debug("[SPANNER] Detected primary keys: %v", pks)
-	return pks
 }
 
 func (s *SpannerSource) read(ctx context.Context, table string, tableSchema *schema.TableSchema, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
