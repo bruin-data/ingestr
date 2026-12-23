@@ -3,10 +3,13 @@ package adbc
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"reflect"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
+	"github.com/apache/arrow-go/v18/arrow/decimal256"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
 )
@@ -82,6 +85,9 @@ func nestedValue(rv reflect.Value) interface{} {
 		if !isNestedType(rv.Type()) {
 			return rv.Interface()
 		}
+		if isBoxed(rv.Type()) {
+			return nestedValue(rv.Field(0))
+		}
 		out := make(map[string]interface{}, rv.NumField())
 		for i := range rv.NumField() {
 			out[rv.Type().Field(i).Tag.Get("arrow")] = nestedValue(rv.Field(i))
@@ -102,6 +108,63 @@ func nestedValue(rv reflect.Value) interface{} {
 	default:
 		return rv.Interface()
 	}
+}
+
+func isBoxed(t reflect.Type) bool {
+	return t.Kind() == reflect.Struct && t.NumField() == 1 && t.Field(0).Tag.Get("arrow") == boxedField
+}
+
+// columnValue prepares a driver value for a builder of type dt.
+func columnValue(v interface{}, dt arrow.DataType) interface{} {
+	if isTextSequence(reflect.TypeOf(v), dt) {
+		return jsonValue(nestedValue(reflect.ValueOf(v)))
+	}
+	return NormalizeNestedValue(v)
+}
+
+// isTextSequence reports whether values of type t are arrays, or lists of
+// arrays, that dt stores as text because it has no matching list type.
+func isTextSequence(t reflect.Type, dt arrow.DataType) bool {
+	if t == nil {
+		return false
+	}
+	for t.Kind() == reflect.Slice {
+		list, ok := dt.(*arrow.ListType)
+		if !ok {
+			break
+		}
+		t, dt = t.Elem(), list.Elem()
+		if isBoxed(t) {
+			t = t.Field(0).Type.Elem()
+		}
+	}
+	isBlob := t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8
+	return (t.Kind() == reflect.Slice || t.Kind() == reflect.Array) && !isBlob && dt.ID() == arrow.STRING
+}
+
+// jsonValue replaces the values JSON would reject or drop with their Go text.
+func jsonValue(v interface{}) interface{} {
+	switch val := v.(type) {
+	case []interface{}:
+		for i := range val {
+			val[i] = jsonValue(val[i])
+		}
+	case map[string]interface{}:
+		for k := range val {
+			val[k] = jsonValue(val[k])
+		}
+	case float32:
+		if f := float64(val); math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Sprint(val)
+		}
+	case float64:
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			return fmt.Sprint(val)
+		}
+	case decimal128.Num, decimal256.Num:
+		return fmt.Sprint(val)
+	}
+	return v
 }
 
 // CopyString creates a copy of a string to avoid buffer reuse issues.
@@ -138,7 +201,7 @@ func RowsToArrowBatch(rows *sql.Rows, arrowSchema *arrow.Schema, batchSize int, 
 				val = nil
 			}
 			// Builders copy variable-length data before the next rows.Next call.
-			val = NormalizeNestedValue(val)
+			val = columnValue(val, arrowSchema.Field(i).Type)
 			arrowconv.AppendValue(builders[i], val)
 			if maxBatchBytes > 0 {
 				accBytes += arrowconv.ValueBytes(val)

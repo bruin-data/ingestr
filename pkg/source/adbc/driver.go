@@ -17,6 +17,6 @@ var driverOnce sync.Once
 
 func init() {
 	driverOnce.Do(func() {
-		sql.Register(ADBCDriverName, sqldriver.Driver{Driver: &drivermgr.Driver{}})
+		sql.Register(ADBCDriverName, sqldriver.Driver{Driver: nullSafeDriver{&drivermgr.Driver{}}})
 	})
 }
