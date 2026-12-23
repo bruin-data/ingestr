@@ -101,6 +101,18 @@ connection-password=testpass
 
 	for _, catalog := range []string{"pg", "memory"} {
 		t.Run(catalog, func(t *testing.T) {
+			t.Run("parallel inserts", func(t *testing.T) {
+				rows := numberedRows(20_000)
+				for _, primaryKeys := range [][]string{nil, {"id"}} {
+					cfg := sizeTestConfig(t, fmt.Sprintf("trino://test@%s:%s/%s/default", host, port.Port(), catalog), "parallel.rows", config.StrategyReplace, rows)
+					cfg.PrimaryKeys = primaryKeys
+					cfg.DestinationParallelism = 6
+					cfg.LoaderFileSize = 500
+					require.NoError(t, pipeline.New(cfg).Run(ctx))
+					requirePayloads(t, ctx, db, catalog+".parallel.rows", rows)
+				}
+			})
+
 			loadKeyed := func(t *testing.T, table string, strategy config.IncrementalStrategy, stagingDataset string, primaryKeys []string, incrementalKey string, lines ...string) error {
 				t.Helper()
 				source := filepath.Join(t.TempDir(), "rows.jsonl")

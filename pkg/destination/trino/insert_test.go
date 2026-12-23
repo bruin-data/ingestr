@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -85,17 +84,24 @@ func (f *limitedTrino) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(response)
 }
 
-var insertedIDRe = regexp.MustCompile(`\(CAST\((\d+) AS BIGINT\), `)
-
-func (f *limitedTrino) rowsPerInsert() (perInsert []int, ids []string) {
-	for _, statement := range f.inserts {
-		matches := insertedIDRe.FindAllStringSubmatch(statement, -1)
-		perInsert = append(perInsert, len(matches))
-		for _, m := range matches {
-			ids = append(ids, m[1])
-		}
+// insertedRows returns the rows an INSERT carries, as Trino would read them.
+func insertedRows(statement string) [][]any {
+	_, rest, _ := strings.Cut(statement, "json_parse('")
+	text, _, _ := strings.Cut(rest, "') AS ARRAY(")
+	var rows [][]any
+	if err := json.Unmarshal([]byte(strings.ReplaceAll(text, "''", "'")), &rows); err != nil {
+		panic(fmt.Sprintf("invalid rows in %q: %v", statement, err))
 	}
-	return perInsert, ids
+	return rows
+}
+
+func (f *limitedTrino) rowsPerInsert() (perInsert []int, rows [][]any) {
+	for _, statement := range f.inserts {
+		inserted := insertedRows(statement)
+		perInsert = append(perInsert, len(inserted))
+		rows = append(rows, inserted...)
+	}
+	return perInsert, rows
 }
 
 func writeTexts(t *testing.T, server *limitedTrino, texts ...string) error {
@@ -107,18 +113,24 @@ func writeTexts(t *testing.T, server *limitedTrino, texts ...string) error {
 	defer func() { _ = db.Close() }()
 	d := &TrinoDestination{db: db, catalog: "cat", schema: "sch"}
 
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrow.NewSchema([]arrow.Field{
-		{Name: "id", Type: arrow.PrimitiveTypes.Int64}, {Name: "v", Type: arrow.BinaryTypes.String},
-	}, nil))
-	defer builder.Release()
-	for i, text := range texts {
-		builder.Field(0).(*array.Int64Builder).Append(int64(i))
-		builder.Field(1).(*array.StringBuilder).Append(text)
-	}
 	records := make(chan source.RecordBatchResult, 1)
-	records <- source.RecordBatchResult{Batch: builder.NewRecordBatch()}
+	records <- source.RecordBatchResult{Batch: textBatch(0, texts...)}
 	close(records)
 	return d.Write(t.Context(), records, destination.WriteOptions{Table: "tbl"})
+}
+
+var textSchema = arrow.NewSchema([]arrow.Field{
+	{Name: "id", Type: arrow.PrimitiveTypes.Int64}, {Name: "v", Type: arrow.BinaryTypes.String},
+}, nil)
+
+func textBatch(firstID int, texts ...string) arrow.RecordBatch {
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, textSchema)
+	defer builder.Release()
+	for i, text := range texts {
+		builder.Field(0).(*array.Int64Builder).Append(int64(firstID + i))
+		builder.Field(1).(*array.StringBuilder).Append(text)
+	}
+	return builder.NewRecordBatch()
 }
 
 func repeated(n int, text string) []string {
@@ -132,8 +144,9 @@ func repeated(n int, text string) []string {
 func TestWriteSplitsInserts(t *testing.T) {
 	t.Parallel()
 
-	const oneEmptyRow = len(`INSERT INTO "cat"."sch"."tbl" ("id", "v") VALUES (CAST(0 AS BIGINT), '')`)
-	const nextEmptyRow = len(`, (CAST(1 AS BIGINT), '')`)
+	fixed := newInsertStatement(`"cat"."sch"."tbl"`, textSchema, nil, jsonTypeVarchar).fixedLength
+	oneEmptyRow := fixed + len(`[0,""]`)
+	const nextEmptyRow = len(`,[1,""]`)
 	at := func(limit int) string { return strings.Repeat("x", limit-oneEmptyRow) }
 	big := strings.Repeat("x", defaultMaxQueryLength-1000)
 	over := strings.Repeat("x", defaultMaxQueryLength+1000)
@@ -141,6 +154,7 @@ func TestWriteSplitsInserts(t *testing.T) {
 		texts[at] = text
 		return texts
 	}
+	half := strings.Repeat("a", 500_000)
 
 	for _, tt := range []struct {
 		name         string
@@ -151,22 +165,21 @@ func TestWriteSplitsInserts(t *testing.T) {
 		wantPrepared int
 		wantRejected int
 	}{
-		{name: "narrow rows fill by row count", texts: repeated(250, "x"), want: []int{100, 100, 50}},
+		{name: "narrow rows share one INSERT", texts: repeated(5000, "x"), want: []int{5000}},
 		{name: "long rows", texts: repeated(100, strings.Repeat("x", 11*1024)), want: []int{88, 12}},
-		{name: "two rows just under", texts: []string{strings.Repeat("a", 500_000), strings.Repeat("b", 500_000-oneEmptyRow-nextEmptyRow-1)}, want: []int{2}},
-		{name: "two rows at the limit", texts: []string{strings.Repeat("a", 500_000), strings.Repeat("b", 500_000-oneEmptyRow-nextEmptyRow)}, want: []int{2}},
-		{name: "two rows just over", texts: []string{strings.Repeat("a", 500_000), strings.Repeat("b", 500_000-oneEmptyRow-nextEmptyRow+1)}, want: []int{1, 1}},
+		{name: "two rows just under", texts: []string{half, strings.Repeat("b", 500_000-oneEmptyRow-nextEmptyRow-1)}, want: []int{2}},
+		{name: "two rows at the limit", texts: []string{half, strings.Repeat("b", 500_000-oneEmptyRow-nextEmptyRow)}, want: []int{2}},
+		{name: "two rows just over", texts: []string{half, strings.Repeat("b", 500_000-oneEmptyRow-nextEmptyRow+1)}, want: []int{1, 1}},
 		{name: "one row at the limit", texts: []string{at(defaultMaxQueryLength), "x"}, want: []int{1, 1}},
 		{name: "one row just over", texts: []string{at(defaultMaxQueryLength) + "x", "x"}, want: []int{1, 1}, wantPrepared: 1, wantRejected: 1},
-		{name: "huge row first", texts: with(repeated(120, "x"), 0, big), want: []int{35, 85}},
-		{name: "huge row in the middle", texts: with(repeated(120, "x"), 60, big), want: []int{60, 35, 25}},
-		{name: "huge row last", texts: with(repeated(120, "x"), 119, big), want: []int{100, 20}},
+		{name: "huge row first", texts: with(repeated(200, "x"), 0, big), want: []int{95, 105}},
+		{name: "huge row last", texts: with(repeated(200, "x"), 199, big), want: []int{199, 1}},
 		{name: "row over the limit in the middle", texts: with(repeated(120, "x"), 60, over), want: []int{60, 1, 59}, wantPrepared: 1, wantRejected: 1},
 		{name: "quotes double when escaped", texts: repeated(4, strings.Repeat("'", 200_000)), want: []int{2, 2}},
-		{name: "backslashes do not", texts: repeated(4, strings.Repeat(`\`, 200_000)), want: []int{4}},
+		{name: "backslashes too", texts: repeated(4, strings.Repeat(`\`, 200_000)), want: []int{2, 2}},
 		{name: "three-byte characters count once", texts: repeated(4, strings.Repeat("漢", 200_000)), want: []int{4}},
 		{name: "emoji count twice", texts: repeated(4, strings.Repeat("😀", 200_000)), want: []int{2, 2}},
-		{name: "lower server limit", limit: 1000, texts: repeated(120, strings.Repeat("x", 100)), want: []int{7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 1}, wantRejected: 1},
+		{name: "lower server limit", limit: 1000, texts: repeated(20, strings.Repeat("x", 100)), want: []int{7, 7, 6}, wantRejected: 1},
 		{name: "lower server limit not reported", limit: 1000, hideLimit: true, texts: repeated(10, strings.Repeat("x", 100)), want: []int{4, 4, 2}, wantRejected: 1},
 		{name: "higher server limit", limit: 3_000_000, texts: []string{over, "x"}, want: []int{1, 1}},
 	} {
@@ -178,17 +191,14 @@ func TestWriteSplitsInserts(t *testing.T) {
 			}
 			require.NoError(t, writeTexts(t, server, tt.texts...))
 
-			perInsert, ids := server.rowsPerInsert()
+			perInsert, rows := server.rowsPerInsert()
 			require.Equal(t, tt.want, perInsert)
 			require.Equal(t, tt.wantPrepared, server.prepared)
 			require.Equal(t, tt.wantRejected, server.rejected)
-			for i, id := range ids {
-				require.Equal(t, fmt.Sprint(i), id)
-			}
-			require.Len(t, ids, len(tt.texts))
-			sent := strings.Join(server.inserts, "")
-			for _, text := range tt.texts {
-				require.Contains(t, sent, escapeString(text))
+			require.Len(t, rows, len(tt.texts))
+			for i, row := range rows {
+				require.EqualValues(t, i, row[0])
+				require.True(t, tt.texts[i] == row[1], "row %d differs", i)
 			}
 		})
 	}
@@ -200,12 +210,12 @@ func TestWriteRowTooLargeForServer(t *testing.T) {
 	server := &limitedTrino{queryLimit: 1000, headerLimit: 10}
 	err := writeTexts(t, server, "a", strings.Repeat("x", 2000), "b")
 	require.ErrorContains(t, err, `table "cat"."sch"."tbl"`)
-	require.ErrorContains(t, err, "INSERT has 2072 characters")
+	require.ErrorContains(t, err, fmt.Sprintf("INSERT has %d characters", 2000+len(`[1,""]`)+newInsertStatement(`"cat"."sch"."tbl"`, textSchema, nil, jsonTypeVarchar).fixedLength))
 	require.ErrorContains(t, err, "limit is 1000 (query.max-length)")
 	require.ErrorContains(t, err, `column "v" with 2002 characters`)
 	require.ErrorContains(t, err, "431")
-	_, ids := server.rowsPerInsert()
-	require.Equal(t, []string{"0"}, ids)
+	_, rows := server.rowsPerInsert()
+	require.Equal(t, [][]any{{0.0, "a"}}, rows)
 }
 
 func TestWriteDoesNotResendOtherFailures(t *testing.T) {
@@ -264,13 +274,24 @@ func TestQueryTextLength(t *testing.T) {
 	}
 }
 
-func TestGuardedInsertStatement(t *testing.T) {
+func TestInsertStatement(t *testing.T) {
 	t.Parallel()
 
-	stmt := newInsertStatement(`"c"."s"."t"`, []string{"id", `a"b`}, "guard_holds")
-	require.Equal(t,
-		`INSERT INTO "c"."s"."t" ("id", "a""b")`+"\n"+
-			`SELECT "id", "a""b" FROM (VALUES (1, 2), (3, 4)) AS __ingestr_rows ("id", "a""b")`+"\n"+
-			`WHERE CASE WHEN guard_holds THEN TRUE ELSE `+trinoInlineGuardAbortExpr()+` END`,
-		stmt.sql([]insertRow{{sql: "(1, 2)"}, {sql: "(3, 4)"}}))
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+		{Name: `a"b`, Type: arrow.FixedWidthTypes.Date32},
+		{Name: "Ref", Type: arrow.BinaryTypes.String},
+	}, nil)
+	stmt := newInsertStatement(`"c"."s"."t"`, arrowSchema, map[string]bool{"ref": true}, jsonTypeVarchar)
+	rows := []insertRow{{json: `[1,"2024-01-01",null]`}, {json: `[2,null,null]`}}
+	want := `INSERT INTO "c"."s"."t" ("id", "a""b", "Ref")
+SELECT c0, CAST(c1 AS DATE), CAST(c2 AS UUID)
+FROM UNNEST(CAST(json_parse('[[1,"2024-01-01",null],[2,null,null]]') AS ARRAY(ROW(c0 BIGINT, c1 VARCHAR, c2 VARCHAR)))) AS __ingestr_rows (c0, c1, c2)`
+	require.Equal(t, want, stmt.sql(rows))
+	require.Equal(t, len(want), stmt.fixedLength+len(rows[0].json)+len(insertRowSeparator)+len(rows[1].json))
+
+	guarded := stmt.guarded("guard_holds")
+	want += "\nWHERE CASE WHEN guard_holds THEN TRUE ELSE " + trinoInlineGuardAbortExpr() + " END"
+	require.Equal(t, want, guarded.sql(rows))
+	require.Equal(t, len(want), guarded.fixedLength+len(rows[0].json)+len(insertRowSeparator)+len(rows[1].json))
 }

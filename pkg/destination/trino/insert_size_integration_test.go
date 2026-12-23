@@ -73,7 +73,7 @@ func payloadRows(payloads ...string) []map[string]any {
 	return rows
 }
 
-// TestTrinoInsertQueryLength covers loads whose 100-row INSERTs would exceed Trino's query.max-length.
+// TestTrinoInsertQueryLength covers loads that need several INSERTs because of Trino's query.max-length.
 func TestTrinoInsertQueryLength(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Trino insert size integration test in short mode")
@@ -129,6 +129,39 @@ func TestTrinoInsertQueryLength(t *testing.T) {
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*), count(DISTINCT id), "+strings.Join(sums, " + ")+" FROM iceberg.sizes.wide").Scan(&total, &distinct, &matching))
 		require.Equal(t, []int{100, 100, 50_000}, []int{total, distinct, matching})
 	})
+}
+
+func numberedRows(n int) []map[string]any {
+	payloads := make([]string, n)
+	for i := range payloads {
+		payloads[i] = fmt.Sprintf("row '%d'", i)
+	}
+	return payloadRows(payloads...)
+}
+
+func TestTrinoIcebergFilesPerLoad(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Trino insert size integration test in short mode")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	destURI, db := startTrinoIcebergContainer(t, ctx, "files")
+
+	rows := numberedRows(30_000)
+	for _, strategy := range []config.IncrementalStrategy{config.StrategyAppend, config.StrategyReplace, config.StrategyMerge} {
+		t.Run(string(strategy), func(t *testing.T) {
+			table := "files.many_" + string(strategy)
+			cfg := sizeTestConfig(t, destURI, table, strategy, rows)
+			cfg.PageSize = 1000 // small source batches must not make small files
+			require.NoError(t, pipeline.New(cfg).Run(ctx))
+			requirePayloads(t, ctx, db, "iceberg."+table, rows)
+			if strategy == config.StrategyAppend {
+				var files int
+				require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM iceberg.files."many_append$files"`).Scan(&files))
+				require.LessOrEqual(t, files, 2)
+			}
+		})
+	}
 }
 
 func TestTrinoInsertLowerServerQueryLength(t *testing.T) {

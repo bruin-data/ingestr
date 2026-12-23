@@ -5,16 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
@@ -39,6 +37,9 @@ type TrinoDestination struct {
 	atomicJournalRenewIv    time.Duration
 	atomicOrphanMaxAge      time.Duration
 	maxQueryLength          atomic.Int64
+	insertSlotsOnce         sync.Once
+	insertSlots             chan struct{}
+	connectorNames          sync.Map
 	beforeAtomicPublishStep func(step int, targetTable string) error
 }
 
@@ -262,100 +263,40 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 		return err
 	}
 
-	var totalRows int64
-	batchNum := 0
-
-	for result := range records {
-		batchNum++
-		if result.Err != nil {
-			return result.Err
-		}
-
-		record := result.Batch
-		if record == nil {
-			continue
-		}
-
-		numRows := record.NumRows()
-		numCols := record.NumCols()
-
-		if numRows == 0 {
-			record.Release()
-			continue
-		}
-
-		config.Debug("[TRINO] Batch %d: received %d rows, %d cols", batchNum, numRows, numCols)
-
-		startBatch := time.Now()
-
-		columns := make([]string, numCols)
-		for i := int64(0); i < numCols; i++ {
-			columns[i] = record.ColumnName(int(i))
-		}
-
-		uuidFlags := make([]bool, numCols)
-		for i, column := range columns {
-			uuidFlags[i] = uuidColumns[strings.ToLower(column)]
-		}
-
-		var pending []insertRow
-		pendingLength := 0
-		for rowIdx := 0; rowIdx < int(numRows) || len(pending) > 0; {
-			for limits := d.insertLimits(); rowIdx < int(numRows) && !limits.full(pending, pendingLength); rowIdx++ {
-				row := renderInsertRow(record, rowIdx, uuidFlags, d.jsonType)
-				pending = append(pending, row)
-				pendingLength += row.length
-			}
-
-			chunkPred := guardPred
-			if guardPred != "" {
-				// The snapshot is read before the lease check so a successor that commits after this
-				// writer's last check aborts the insert instead of having stale rows appended to it.
-				snapGuard, err := d.trinoSnapshotAbortGuard(ctx, guardMeta)
-				if err != nil {
-					record.Release()
-					return err
-				}
-				if snapGuard != "" {
-					chunkPred += " AND " + snapGuard
-				}
-				if err := source.ConnectorLeaseLoss(ctx); err != nil {
-					record.Release()
-					return err
-				}
-				if err := verifyLocks(); err != nil {
-					record.Release()
-					return err
-				}
-				if d.beforeGuardedAppend != nil {
-					d.beforeGuardedAppend()
-				}
-			}
-
-			stmt := newInsertStatement(qualifyTrinoTable(catalog, schemaName, tableName), columns, chunkPred)
-			sent, err := d.insertRows(ctx, stmt, pending)
+	writer := d.newInsertWriter(ctx, catalog, qualifyTrinoTable(catalog, schemaName, tableName), uuidColumns, opts)
+	if guardPred != "" {
+		writer.reserve = insertGuardReserve
+		writer.guard = func(ctx context.Context) (string, error) {
+			// The snapshot is read before the lease check so a successor that commits after this
+			// writer's last check aborts the insert instead of having stale rows appended to it.
+			snapGuard, err := d.trinoSnapshotAbortGuard(ctx, guardMeta)
 			if err != nil {
-				record.Release()
-				if guardPred != "" && strings.Contains(err.Error(), trinoCDCIncarnationGuardSentinel) {
-					if incErr := d.checkCDCIncarnation(ctx, opts.Table, opts.CDCExpectedIncarnation); incErr != nil {
-						return incErr
-					}
-					return fmt.Errorf("trino CDC target %q snapshot changed concurrently before append: %w", opts.Table, err)
-				}
-				chunkStart := rowIdx - len(pending)
-				return fmt.Errorf("failed to insert batch %d chunk %d-%d: %w", batchNum, chunkStart, chunkStart+sent, err)
+				return "", err
 			}
-			for _, row := range pending[:sent] {
-				pendingLength -= row.length
+			if err := source.ConnectorLeaseLoss(ctx); err != nil {
+				return "", err
 			}
-			pending = slices.Delete(pending, 0, sent)
+			if err := verifyLocks(); err != nil {
+				return "", err
+			}
+			if d.beforeGuardedAppend != nil {
+				d.beforeGuardedAppend()
+			}
+			if snapGuard == "" {
+				return guardPred, nil
+			}
+			return guardPred + " AND " + snapGuard, nil
 		}
-
-		record.Release()
-		totalRows += numRows
-
-		rate := float64(numRows) / time.Since(startBatch).Seconds()
-		config.Debug("[TRINO] Batch %d: %d rows in %v (%.0f rows/sec)", batchNum, numRows, time.Since(startBatch), rate)
+	}
+	totalRows, err := writer.write(records)
+	if err != nil {
+		if guardPred != "" && strings.Contains(err.Error(), trinoCDCIncarnationGuardSentinel) {
+			if incErr := d.checkCDCIncarnation(ctx, opts.Table, opts.CDCExpectedIncarnation); incErr != nil {
+				return incErr
+			}
+			return fmt.Errorf("trino CDC target %q snapshot changed concurrently before append: %w", opts.Table, err)
+		}
+		return err
 	}
 
 	if guardPred != "" && totalRows > 0 {
@@ -1893,165 +1834,6 @@ func (d *TrinoDestination) uuidTargetColumns(ctx context.Context, catalog, schem
 
 func isUUIDColumn(col schema.Column) bool {
 	return col.DataType == schema.TypeUUID || (col.DataType == schema.TypeArray && col.ArrayType == schema.TypeUUID)
-}
-
-func formatValueForSQL(arr arrow.Array, idx int, jsonType jsonTypeMode, isUUID bool) string {
-	if arr.IsNull(idx) {
-		return castNull(arr.DataType(), jsonType, isUUID)
-	}
-
-	switch a := arr.(type) {
-	case *array.Boolean:
-		if a.Value(idx) {
-			return "TRUE"
-		}
-		return "FALSE"
-	case *array.Int8:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Int16:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Int32:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Int64:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Uint8:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Uint16:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Uint32:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Uint64:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Float32:
-		return formatFloat(float64(a.Value(idx)), 32)
-	case *array.Float64:
-		return formatFloat(a.Value(idx), 64)
-	case *array.String:
-		return formatString(a.Value(idx), isUUID)
-	case *array.LargeString:
-		return formatString(a.Value(idx), isUUID)
-	case *array.Binary:
-		return fmt.Sprintf("X'%x'", a.Value(idx))
-	case *array.Date32:
-		return fmt.Sprintf("DATE '%s'", a.Value(idx).ToTime().Format("2006-01-02"))
-	case *array.Date64:
-		return fmt.Sprintf("DATE '%s'", a.Value(idx).ToTime().Format("2006-01-02"))
-	case *array.Time64:
-		micros := int64(a.Value(idx))
-		t := time.Duration(micros) * time.Microsecond
-		hours := int(t.Hours())
-		minutes := int(t.Minutes()) % 60
-		seconds := int(t.Seconds()) % 60
-		microseconds := micros % 1000000
-		return fmt.Sprintf("TIME '%02d:%02d:%02d.%06d'", hours, minutes, seconds, microseconds)
-	case *array.Timestamp:
-		ts := a.Value(idx)
-		t := ts.ToTime(arrow.Microsecond)
-		if a.DataType().(*arrow.TimestampType).TimeZone != "" {
-			return fmt.Sprintf("TIMESTAMP '%s'", t.UTC().Format("2006-01-02 15:04:05.000000 UTC"))
-		}
-		return fmt.Sprintf("TIMESTAMP '%s'", t.Format("2006-01-02 15:04:05.000000"))
-	case *array.Decimal128:
-		v := a.Value(idx)
-		dt := a.DataType().(*arrow.Decimal128Type)
-		return fmt.Sprintf("DECIMAL '%s'", v.ToString(dt.Scale))
-	case *array.Decimal256:
-		v := a.Value(idx)
-		dt := a.DataType().(*arrow.Decimal256Type)
-		return fmt.Sprintf("DECIMAL '%s'", v.ToString(dt.Scale))
-	case array.ExtensionArray:
-		extType := a.ExtensionType()
-		if extType.ExtensionName() == "json" {
-			storage := a.Storage()
-			if strArr, ok := storage.(*array.String); ok {
-				value := escapeString(strArr.Value(idx))
-				if jsonType.normalized() == jsonTypeVariant {
-					return fmt.Sprintf("CAST(JSON %s AS VARIANT)", value)
-				}
-				return value
-			}
-		}
-		storage := a.Storage()
-		return formatValueForSQL(storage, idx, jsonType, isUUID)
-	case *array.List:
-		start, end := a.ValueOffsets(idx)
-		listValues := a.ListValues()
-		var elements []string
-		for i := int(start); i < int(end); i++ {
-			elements = append(elements, formatValueForSQL(listValues, i, jsonType, isUUID))
-		}
-		return "ARRAY[" + strings.Join(elements, ", ") + "]"
-	default:
-		return escapeString(fmt.Sprintf("%v", arr))
-	}
-}
-
-func formatFloat(v float64, bitSize int) string {
-	switch {
-	case math.IsNaN(v):
-		return "nan()"
-	case math.IsInf(v, 1):
-		return "infinity()"
-	case math.IsInf(v, -1):
-		return "-infinity()"
-	default:
-		return strconv.FormatFloat(v, 'g', -1, bitSize)
-	}
-}
-
-func formatString(v string, isUUID bool) string {
-	if isUUID {
-		return "UUID " + escapeString(v)
-	}
-	return escapeString(v)
-}
-
-func castNull(dt arrow.DataType, jsonType jsonTypeMode, isUUID bool) string {
-	return fmt.Sprintf("CAST(NULL AS %s)", literalType(dt, jsonType, isUUID))
-}
-
-// literalType returns the Trino type of the literals formatValueForSQL emits for dt, so that NULLs
-// share a type with the other rows in a VALUES list.
-func literalType(dt arrow.DataType, jsonType jsonTypeMode, isUUID bool) string {
-	switch t := dt.(type) {
-	case *arrow.ListType:
-		return fmt.Sprintf("ARRAY(%s)", literalType(t.Elem(), jsonType, isUUID))
-	case arrow.DecimalType:
-		return fmt.Sprintf("DECIMAL(%d,%d)", min(t.GetPrecision(), trinoMaxDecimalPrecision), t.GetScale())
-	case *arrow.TimestampType:
-		if t.TimeZone != "" {
-			return "TIMESTAMP(6) WITH TIME ZONE"
-		}
-		return "TIMESTAMP"
-	case arrow.ExtensionType:
-		if t.ExtensionName() != schema.JSONExtensionName {
-			return literalType(t.StorageType(), jsonType, isUUID)
-		}
-		if jsonType.normalized() == jsonTypeVariant {
-			return "VARIANT"
-		}
-		return "VARCHAR"
-	}
-
-	switch dt.ID() {
-	case arrow.INT8, arrow.INT16, arrow.INT32, arrow.INT64, arrow.UINT8, arrow.UINT16, arrow.UINT32, arrow.UINT64:
-		return "BIGINT"
-	case arrow.FLOAT32, arrow.FLOAT64:
-		return "DOUBLE"
-	case arrow.BOOL:
-		return "BOOLEAN"
-	case arrow.DATE32, arrow.DATE64:
-		return "DATE"
-	case arrow.TIME64:
-		return "TIME"
-	case arrow.BINARY:
-		return "VARBINARY"
-	default:
-		if isUUID {
-			return "UUID"
-		}
-		return "VARCHAR"
-	}
 }
 
 func escapeString(s string) string {
