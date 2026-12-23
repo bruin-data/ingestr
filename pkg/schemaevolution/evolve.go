@@ -2,6 +2,8 @@ package schemaevolution
 
 import (
 	"context"
+
+	"github.com/bruin-data/ingestr/internal/config"
 )
 
 // SchemaEvolver is implemented by destinations that can evolve an existing
@@ -22,6 +24,21 @@ type SchemaEvolver interface {
 	// evolution schema: when false, ChangeWidenType/ChangeOverrideType changes
 	// are not reflected in the final schema because they will be skipped.
 	SupportsColumnTypeChanges() bool
+}
+
+// SchemaEvolutionChecker is an optional SchemaEvolver extension for destinations
+// that can tell before the load starts that they won't apply some of the changes.
+type SchemaEvolutionChecker interface {
+	CheckSchemaEvolution(ctx context.Context, load SchemaEvolutionLoad) error
+}
+
+// SchemaEvolutionLoad describes a load into a table whose schema has to change.
+type SchemaEvolutionLoad struct {
+	Table      string
+	Comparison *SchemaComparison
+	Contract   ContractMode
+	Strategy   config.IncrementalStrategy
+	CDC        bool
 }
 
 // ApplicableComparison returns the subset of changes that will actually be

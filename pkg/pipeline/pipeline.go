@@ -2202,6 +2202,18 @@ func (p *Pipeline) evolveSchemaIfNeeded(ctx context.Context, destTable string, s
 		}, nil
 	}
 
+	if checker, ok := p.dest.(schemaevolution.SchemaEvolutionChecker); ok {
+		if err := checker.CheckSchemaEvolution(ctx, schemaevolution.SchemaEvolutionLoad{
+			Table:      destTable,
+			Comparison: p.filteredSchemaComparison,
+			Contract:   contract.Mode,
+			Strategy:   strategy,
+			CDC:        isManagedChangeSource(p.config.SourceURI),
+		}); err != nil {
+			return nil, err
+		}
+	}
+
 	// Compute the post-evolution schema from the changes that will actually take
 	// effect. Type changes only apply when the destination supports them; the
 	// abstract plan still carries them so the destination can warn at apply time.

@@ -725,6 +725,40 @@ func TestTrinoCDCIntegration(t *testing.T) {
 		require.False(t, staleTargetExists)
 	})
 
+	t.Run("schema evolution leaves a replaced target alone", func(t *testing.T) {
+		const table = "cdc_it.evolve_target"
+		column := func(dataType schema.DataType) schema.Column {
+			return schema.Column{Name: "v", DataType: dataType, Nullable: true}
+		}
+		require.NoError(t, dest.PrepareTable(ctx, destination.PrepareOptions{Table: table, DropFirst: true, Schema: &schema.TableSchema{Columns: []schema.Column{
+			column(schema.TypeInt32), {Name: destination.CDCLSNColumn, DataType: schema.TypeString},
+		}}}))
+		incarnation, _, err := dest.EnsureCDCTargetIncarnation(ctx, table)
+		require.NoError(t, err)
+		requireColumns := func(want string) {
+			t.Helper()
+			var got string
+			require.NoError(t, dest.db.QueryRowContext(ctx, `SELECT array_join(array_agg(column_name || ' ' || data_type ORDER BY ordinal_position), ', ') FROM iceberg.information_schema.columns WHERE table_schema = 'cdc_it' AND table_name = 'evolve_target'`).Scan(&got))
+			require.Equal(t, want, got)
+		}
+		old := column(schema.TypeInt32)
+		comparison := &schemaevolution.SchemaComparison{HasChanges: true, Changes: []schemaevolution.SchemaChange{
+			{Type: schemaevolution.ChangeWidenType, ColumnName: "v", OldColumn: &old, NewColumn: column(schema.TypeInt64)},
+			{Type: schemaevolution.ChangeAddColumn, ColumnName: "note", NewColumn: schema.Column{Name: "note", DataType: schema.TypeString, Nullable: true}},
+		}}
+
+		_, result, err := dest.ApplySchemaEvolutionIfIncarnation(ctx, table, comparison, incarnation)
+		require.NoError(t, err)
+		require.Equal(t, incarnation, result)
+		requireColumns("v bigint, _cdc_lsn varchar, note varchar")
+		require.NoError(t, dest.checkCDCIncarnation(ctx, table, incarnation))
+
+		require.NoError(t, dest.Exec(ctx, `CREATE OR REPLACE TABLE iceberg.cdc_it.evolve_target (v INTEGER, "_cdc_lsn" VARCHAR)`))
+		_, _, err = dest.ApplySchemaEvolutionIfIncarnation(ctx, table, comparison, incarnation)
+		require.ErrorContains(t, err, "physical incarnation changed")
+		requireColumns("v integer, _cdc_lsn varchar")
+	})
+
 	t.Run("outside replacement protection for swap/merge/truncate, continuous swap visibility, and JSON freeze resume", func(t *testing.T) {
 		cols := []schema.Column{
 			{Name: "id", DataType: schema.TypeInt64},
