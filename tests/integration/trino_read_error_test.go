@@ -101,10 +101,12 @@ func TestTrinoSourceReadErrors(t *testing.T) {
 				runCtx, cancelRun := context.WithTimeout(ctx, 2*time.Minute)
 				defer cancelRun()
 				done := make(chan error, 1)
-				// With one row per batch, the error is always at a batch boundary.
+				// With one row per batch, the error is always at a batch boundary. Trino
+				// moves to FINISHING once the remaining rows are buffered.
 				go func() { done <- load(runCtx, "read_errors.large", config.StrategyReplace, "replace", 1) }()
 
 				var loadErr error
+				var killed bool
 				require.Eventually(t, func() bool {
 					select {
 					case loadErr = <-done:
@@ -113,11 +115,13 @@ func TestTrinoSourceReadErrors(t *testing.T) {
 					}
 					var queryID string
 					if err := src.QueryRowContext(ctx, `SELECT query_id FROM system.runtime.queries
-						WHERE state = 'RUNNING' AND query LIKE 'SELECT "id"%"large"%'`).Scan(&queryID); err == nil {
-						_, _ = src.ExecContext(ctx, fmt.Sprintf("CALL system.runtime.kill_query(query_id => '%s', message => 'killed by test')", queryID))
+						WHERE state IN ('RUNNING', 'FINISHING') AND query LIKE 'SELECT "id"%"large"%'`).Scan(&queryID); err == nil {
+						_, err := src.ExecContext(ctx, fmt.Sprintf("CALL system.runtime.kill_query(query_id => '%s', message => 'killed by test')", queryID))
+						killed = killed || err == nil
 					}
 					return false
 				}, 2*time.Minute, 200*time.Millisecond)
+				require.True(t, killed, "the load finished before its query was killed: %v", loadErr)
 				require.ErrorContains(t, loadErr, "killed by test")
 				requireIDs(t, "replace", 6, 21)
 			})
