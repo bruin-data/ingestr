@@ -154,6 +154,12 @@ Long table names are shortened to make room for the suffix. If a step fails, ing
 - **Two `replace` runs at the same time.** Each run has its own table for its new rows, so the target always ends up with the complete rows of one run. The other run can fail, in which case run it again. Connectors that can't rename tables don't have this protection, so don't overlap runs there.
 - **Connectors that can't rename tables at all.** ingestr copies the tables instead of renaming them. The table is then missing for as long as the copy takes, and the previous one is kept as the backup until the copy is complete.
 
+### Long rows and wide tables
+
+Trino rejects statements longer than `query.max-length`, which is 1,000,000 characters by default. ingestr writes rows with `INSERT ... VALUES` statements of up to 100 rows and starts a new one before the text gets longer than that. If the server's limit is lower, ingestr reads it from the error and splits further. A higher server limit only matters for single rows.
+
+A single row that is over the limit by itself is sent as a compressed prepared statement in a request header. By default Trino accepts about 2 MB there, so how large a row can be depends on how well it compresses. A proxy in front of Trino may allow less. If the row still doesn't fit, the load fails with an error that names the table, the column with the largest value and the sizes. Raise `query.max-length` on the Trino server to load such rows. `append` keeps the rows written before the failure; the other strategies leave the target unchanged.
+
 ## CDC destination notes
 
 Managed CDC is built for the Iceberg connector. Other connectors that support `MERGE` also work, with the weaker guarantees noted below.
