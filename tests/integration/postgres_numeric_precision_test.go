@@ -133,7 +133,7 @@ func TestPostgresNumericPrecision(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "out.duckdb")
 		require.NoError(t, load(t, path, "query:SELECT *, v / 3 AS computed FROM declared", "", nil))
 		assert.Equal(t, []string{"12345678.123456789012|12300|0.00123|[1.123456789012]|4115226.041152263"},
-			duckDBTextRows(t, path, `SELECT concat_ws('|', v, n, z::DECIMAL(6,5), a, computed) FROM out`))
+			duckDBTextRows(t, path, `SELECT concat_ws('|', v, n, z::DECIMAL(6,5), a::VARCHAR, computed) FROM out`))
 		assert.Equal(t, []string{"DECIMAL(20,12) DECIMAL(7,0) DECIMAL(5,5) DECIMAL(20,12)[] DECIMAL(38,9)"},
 			duckDBTextRows(t, path, `SELECT concat_ws(' ', typeof(v), typeof(n), typeof(z), typeof(a), typeof(computed)) FROM out`))
 	})
