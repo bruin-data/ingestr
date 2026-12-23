@@ -36,6 +36,12 @@ func overflowError(integerDigits, precision, scale int) error {
 	return &ValueError{Reason: fmt.Sprintf("a value exceeds DECIMAL(%d,%d) after rounding", precision, scale)}
 }
 
+// IsValueError reports whether err comes from a value a type cannot hold.
+func IsValueError(err error) bool {
+	var valueErr *ValueError
+	return errors.As(err, &valueErr)
+}
+
 // NotRepresentable is the error for a special value, such as NaN.
 func NotRepresentable(value, target string) error {
 	return &ValueError{Reason: fmt.Sprintf("%s cannot be stored as %s", value, target)}
@@ -43,8 +49,7 @@ func NotRepresentable(value, target string) error {
 
 // ColumnError adds the column and the --columns setting that avoids the error.
 func ColumnError(column string, err error) error {
-	var valueErr *ValueError
-	if !errors.As(err, &valueErr) {
+	if !IsValueError(err) {
 		return fmt.Errorf("column %q: %w", column, err)
 	}
 	return fmt.Errorf("column %q: %w; load the column as text with --columns %q", column, err, column+":string")

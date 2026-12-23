@@ -365,13 +365,13 @@ func (d *Decoder) handleUpdate(data []byte) error {
 		return nil
 	}
 
-	var oldValues []interface{}
+	var old oldTuple
 
 	// Check for key ('K') or old tuple ('O') marker
 	if len(data) > 0 && (data[0] == 'K' || data[0] == 'O') {
 		data = data[1:]
 		var err error
-		oldValues, err = parseTupleData(data, rel, d.tableSchema, d.typeMap)
+		old, err = parseOldTuple(data, rel, d.tableSchema, d.typeMap)
 		if err != nil {
 			return fmt.Errorf("failed to parse old tuple: %w", err)
 		}
@@ -390,12 +390,15 @@ func (d *Decoder) handleUpdate(data []byte) error {
 		return fmt.Errorf("failed to parse new tuple: %w", err)
 	}
 	markMissingRelationColumnsUnchanged(values, rel)
+	if err := old.check(values, d.tableSchema); err != nil {
+		return err
+	}
 
 	return d.appendChange(Change{
 		Operation: "UPDATE",
 		LSN:       d.currentTxLSN,
 		Values:    values,
-		OldValues: oldValues,
+		OldValues: old.values,
 	})
 }
 

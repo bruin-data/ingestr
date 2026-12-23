@@ -109,6 +109,35 @@ func TestDeclaredNumericRejectsNaN(t *testing.T) {
 	}
 }
 
+func TestUnusedOldImageMayHoldNaN(t *testing.T) {
+	tuple := func(id, v string) []byte { return pgoInsertValuesMsg(1, id, v)[6:] }
+	update := func(oldID, oldV, id, v string) []byte {
+		msg := append([]byte{'U', 0, 0, 0, 1, 'O'}, tuple(oldID, oldV)...)
+		return append(append(msg, 'N'), tuple(id, v)...)
+	}
+	type column = struct {
+		name string
+		oid  uint32
+	}
+	decode := func(keys []string, msg []byte) error {
+		d := NewDecoder(&schema.TableSchema{
+			Name: "t", Schema: "public", PrimaryKeys: keys,
+			Columns: append([]schema.Column{{Name: "id", DataType: schema.TypeInt32}, checkedNumeric}, cdcMetaColumns()...),
+		}, "public", "t")
+		_, err := d.Decode(pgoRelationMsgCols(1, "public", "t", column{"id", 23}, column{"v", 1700}), 100)
+		require.NoError(t, err)
+		_, err = d.Decode(pgoBeginMsg(100), 100)
+		require.NoError(t, err)
+		_, err = d.Decode(msg, 100)
+		return err
+	}
+	keyed := []string{"id"}
+	require.NoError(t, decode(keyed, update("1", "NaN", "1", "1.00")))
+	require.ErrorContains(t, decode(keyed, update("1", "1.00", "1", "NaN")), "NaN cannot be stored")
+	require.ErrorContains(t, decode(keyed, update("1", "NaN", "2", "1.00")), "NaN cannot be stored", "a changed key emits the old row")
+	require.ErrorContains(t, decode(nil, update("1", "NaN", "1", "1.00")), "NaN cannot be stored", "a keyless table emits the old row")
+}
+
 func TestDecoderWarnsOnceWhenRoundingNumeric(t *testing.T) {
 	stdout, stderr, mode := output.Current()
 	var out bytes.Buffer
@@ -177,6 +206,11 @@ func TestRelationMatchesNumericColumns(t *testing.T) {
 	got, known := oidMatchesColumn(pgtype.Int4OID, textNumeric)
 	assert.True(t, known)
 	assert.False(t, got)
+	for _, col := range []schema.Column{textNumeric, declaredText} {
+		got, known = oidMatchesColumn(pgtype.TextOID, col)
+		assert.True(t, known)
+		assert.False(t, got, "a numeric column altered to text must rebuild the schema")
+	}
 	array := schema.Column{DataType: schema.TypeArray, ArrayType: schema.TypeString, NumericCheck: schema.NumericOverridden}
 	got, _ = oidMatchesColumn(pgtype.NumericArrayOID, array)
 	assert.True(t, got)

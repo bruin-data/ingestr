@@ -271,3 +271,16 @@ func BenchmarkParse128(b *testing.B) {
 		})
 	}
 }
+
+func TestExpandExponent(t *testing.T) {
+	for text, want := range map[string]string{
+		"1e-12": ".000000000001", "-1.5e-05": "-.000015", "1.25e+03": "1250.", "1.25e+01": "12.5",
+		"12.5": "12.5", "NaN": "NaN", "1e99999": "1e99999", "Infinity": "Infinity", "value": "value",
+	} {
+		assert.Equal(t, want, expandExponent(text), text)
+	}
+	num, rounded, err := Parse128(expandExponent("1e-12"), 20, 12)
+	require.NoError(t, err)
+	assert.False(t, rounded)
+	assert.Equal(t, decimal128.FromI64(1), num)
+}

@@ -2,6 +2,8 @@ package numericguard
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -82,10 +84,36 @@ func (c *Caster) cast(column string, arr arrow.Array, target arrow.DataType, isA
 	return builder.NewArray(), nil
 }
 
+// expandExponent turns 1.5e-12, which Arrow's decimal to text cast emits for
+// small and large values, into plain decimal text. Other text is unchanged.
+func expandExponent(text string) string {
+	mantissa, exponentText, ok := strings.Cut(strings.ToLower(text), "e")
+	if !ok {
+		return text
+	}
+	exponent, err := strconv.Atoi(exponentText)
+	d, valid := split(mantissa)
+	if err != nil || !valid || exponent < -1000 || exponent > 1000 {
+		return text
+	}
+	digits, point := d.integer+d.fraction, len(d.integer)+exponent
+	if point < 0 {
+		digits, point = strings.Repeat("0", -point)+digits, 0
+	}
+	if point > len(digits) {
+		digits += strings.Repeat("0", point-len(digits))
+	}
+	sign := ""
+	if d.negative {
+		sign = "-"
+	}
+	return sign + digits[:point] + "." + digits[point:]
+}
+
 func appender(arr arrow.Array, builder array.Builder, precision, scale int) func(int) (bool, error) {
 	switch a := arr.(type) {
 	case *array.String:
-		return func(i int) (bool, error) { return AppendText(builder, a.Value(i), precision, scale) }
+		return func(i int) (bool, error) { return AppendText(builder, expandExponent(a.Value(i)), precision, scale) }
 	case *array.Decimal128:
 		sourceScale := int(a.DataType().(*arrow.Decimal128Type).Scale)
 		if b, ok := builder.(*array.Decimal128Builder); ok && sourceScale >= 0 && scale >= 0 {
