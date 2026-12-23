@@ -31,7 +31,7 @@ func TestTrinoSCD2NonUTCServer(t *testing.T) {
 		t.Run(zone, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 			defer cancel()
-			destURI, trinoDB := startTrinoIcebergContainerInZone(t, ctx, "scd2zone", zone)
+			destURI, trinoDB := openIcebergSchemaAt(t, ctx, trino.StartIcebergServer(t, ctx, zone), "scd2zone")
 			var serverZone string
 			require.NoError(t, trinoDB.QueryRowContext(ctx, "SELECT current_timezone()").Scan(&serverZone))
 			require.Equal(t, zone, serverZone)

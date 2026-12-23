@@ -279,7 +279,8 @@ func (d *Dialect) ParsePrimaryKeyResult(rawValue interface{}) []string {
 }
 
 // ColumnExpression reads types the ADBC conversion loses through DuckDB itself:
-// INTERVAL and TIMETZ (and lists of them) as text, nested values (and lists of them) as JSON.
+// INTERVAL and TIMETZ (and lists of them) as text, UHUGEINT as HUGEINT, nested values (and
+// lists of them) as JSON.
 func (d *Dialect) ColumnExpression(nativeType, quotedColumn string) string {
 	t := strings.ToUpper(strings.TrimSpace(nativeType))
 	base := strings.TrimRight(t, "[]0123456789")
@@ -290,6 +291,10 @@ func (d *Dialect) ColumnExpression(nativeType, quotedColumn string) string {
 			dims = dims[i+len("1]"):] // a fixed-size array loads as text
 		}
 		return "CAST(" + quotedColumn + " AS VARCHAR" + dims + ")"
+	case strings.HasPrefix(t, "UHUGEINT"):
+		// The driver returns UHUGEINT as a signed 128-bit value, so 2^127 and above turn
+		// negative. As HUGEINT (or a list of it) DuckDB reports them as out of range.
+		return "CAST(" + quotedColumn + " AS " + strings.TrimPrefix(t, "U") + ")"
 	case isNestedDuckDBType(strings.TrimRight(t, "[]")):
 		return "CAST(to_json(" + quotedColumn + ") AS VARCHAR)"
 	default:

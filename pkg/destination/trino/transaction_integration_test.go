@@ -97,7 +97,7 @@ func TestDeleteInsertStrategyHiveTransaction(t *testing.T) {
 	trinoContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:        "trinodb/trino:483",
-			Env:          map[string]string{"TZ": "America/New_York"},
+			Env:          map[string]string{"TZ": "America/New_York", "JAVA_TOOL_OPTIONS": TrinoJavaOptions},
 			ExposedPorts: []string{"8080/tcp"},
 			Networks:     []string{testNetwork.Name},
 			Files: []testcontainers.ContainerFile{
@@ -205,6 +205,40 @@ func TestDeleteInsertStrategyHiveTransaction(t *testing.T) {
 		}
 	})
 
+	t.Run("replace", func(t *testing.T) {
+		columns := &schema.TableSchema{Columns: []schema.Column{
+			{Name: "id", DataType: schema.TypeInt64}, {Name: "value", DataType: schema.TypeString}, {Name: "partition_id", DataType: schema.TypeInt64},
+		}}
+		for _, table := range []string{"replace_plain", "replace_partitioned"} {
+			if table == "replace_partitioned" {
+				require.NoError(t, dest.Exec(ctx, "CREATE TABLE hive.ingestr_it.replace_partitioned (id BIGINT, value VARCHAR, partition_id BIGINT) WITH (format = 'ORC', partitioned_by = ARRAY['partition_id'])"))
+				require.NoError(t, dest.Exec(ctx, "INSERT INTO hive.ingestr_it.replace_partitioned VALUES (9, 'old', 1), (9, 'old', 9)"))
+			}
+			for run := int64(1); run <= 3; run++ {
+				require.NoError(t, dest.PrepareTable(ctx, destination.PrepareOptions{Table: "_bruin_staging." + table, Schema: columns, DropFirst: true}))
+				require.NoError(t, dest.Exec(ctx, fmt.Sprintf("INSERT INTO hive._bruin_staging.%s VALUES (%d, 'run', 1), (%d, NULL, 2)", table, run, run)))
+				if run == 2 {
+					// A run killed between the two renames leaves the target only as its backup.
+					require.NoError(t, dest.Exec(ctx, fmt.Sprintf("ALTER TABLE hive.ingestr_it.%[1]s RENAME TO hive.ingestr_it.%[1]s__ingestr_backup", table)))
+					restored, err := dest.GetTableSchema(ctx, "ingestr_it."+table)
+					require.NoError(t, err)
+					require.NotNil(t, restored)
+				}
+				require.NoError(t, dest.SwapTable(ctx, destination.SwapOptions{StagingTable: "_bruin_staging." + table, TargetTable: "ingestr_it." + table, Schema: columns}))
+
+				var rows string
+				require.NoError(t, dest.db.QueryRowContext(ctx, fmt.Sprintf("SELECT array_join(array_agg(concat_ws(':', CAST(id AS VARCHAR), coalesce(value, 'NULL'), CAST(partition_id AS VARCHAR)) ORDER BY partition_id), ' ') FROM hive.ingestr_it.%s", table)).Scan(&rows))
+				require.Equal(t, fmt.Sprintf("%d:run:1 %d:NULL:2", run, run), rows)
+				var tables int
+				require.NoError(t, dest.db.QueryRowContext(ctx, fmt.Sprintf("SELECT count(*) FROM hive.information_schema.tables WHERE table_name LIKE '%s%%'", table)).Scan(&tables))
+				require.Equal(t, 1, tables)
+			}
+		}
+		var ddl string
+		require.NoError(t, dest.db.QueryRowContext(ctx, "SHOW CREATE TABLE hive.ingestr_it.replace_partitioned").Scan(&ddl))
+		require.Contains(t, ddl, "partitioned_by = ARRAY['partition_id']")
+	})
+
 	sourcePath := filepath.Join(t.TempDir(), "source.duckdb")
 	sourceDialect := duckdb.NewDialect()
 	require.NoError(t, sourceDialect.EnsureDriver(ctx))
@@ -214,6 +248,8 @@ func TestDeleteInsertStrategyHiveTransaction(t *testing.T) {
 	_, err = sourceDB.ExecContext(ctx, "CREATE TABLE events (id BIGINT, value VARCHAR, partition_id BIGINT)")
 	require.NoError(t, err)
 	_, err = sourceDB.ExecContext(ctx, "INSERT INTO events VALUES (30, 'materialized', 2)")
+	require.NoError(t, err)
+	_, err = sourceDB.ExecContext(ctx, "CREATE TABLE versions AS SELECT * FROM (VALUES (1::BIGINT, 'latest', 3::BIGINT), (1, 'stale', 2), (2, 'only', 1), (1, 'unknown', NULL)) AS v (id, value, partition_id)")
 	require.NoError(t, err)
 	require.NoError(t, sourceDB.Close())
 
@@ -263,6 +299,24 @@ func TestDeleteInsertStrategyHiveTransaction(t *testing.T) {
 		  AND table_name LIKE 'ingestr_it__materialized_target_di_%'
 	`).Scan(&stagingTableCount))
 	require.Zero(t, stagingTableCount)
+
+	replaceCfg := *cfg
+	replaceCfg.SourceTable, replaceCfg.DestTable = "versions", "ingestr_it.replace_keyed"
+	replaceCfg.IncrementalStrategy = config.StrategyReplace
+	sourceTable, err = sourceConnector.GetTable(ctx, source.TableRequest{
+		Name: replaceCfg.SourceTable, Strategy: replaceCfg.IncrementalStrategy,
+		IncrementalKey: replaceCfg.IncrementalKey, PrimaryKeys: replaceCfg.PrimaryKeys,
+	})
+	require.NoError(t, err)
+	for range 2 {
+		require.NoError(t, (&strategy.ReplaceStrategy{}).Execute(ctx, &strategy.IngestionJob{
+			Config: &replaceCfg, Table: sourceTable, Destination: dest, Schema: sourceSchema, SourceSchema: sourceSchema,
+		}))
+		require.Equal(t, []hiveTransactionTestRow{
+			{id: 2, value: "only", partitionID: 1},
+			{id: 1, value: "latest", partitionID: 3},
+		}, readHiveTransactionTestTableRows(t, ctx, dest, "replace_keyed"))
+	}
 }
 
 func readHiveTransactionTestRows(t *testing.T, ctx context.Context, dest *TrinoDestination) []hiveTransactionTestRow {
