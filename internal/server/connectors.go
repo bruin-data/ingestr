@@ -380,6 +380,7 @@ func GetConnectors() []ConnectorType {
 		genericURIConnector("kalshi", "Kalshi", []string{"kalshi"}, true, false),
 		genericURIConnector("kinesis", "Kinesis", []string{"kinesis"}, true, false),
 		genericURIConnector("klaviyo", "Klaviyo", []string{"klaviyo"}, true, false),
+		genericURIConnector("kommo", "Kommo", []string{"kommo"}, true, false),
 		genericURIConnector("linear", "Linear", []string{"linear"}, true, false),
 		genericURIConnector("linkedinads", "LinkedIn Ads", []string{"linkedinads"}, true, false),
 		genericURIConnector("lumify", "Lumify", []string{"lumify"}, true, false),

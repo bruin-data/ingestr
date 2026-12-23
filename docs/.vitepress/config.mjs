@@ -274,6 +274,7 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
               { text: "JobTread", link: "/supported-sources/jobtread.md" },
               { text: "Kalshi", link: "/supported-sources/kalshi.md" },
               { text: "Klaviyo", link: "/supported-sources/klaviyo.md" },
+              { text: "Kommo", link: "/supported-sources/kommo.md" },
               { text: "Linear", link: "/supported-sources/linear.md" },
               { text: "LinkedIn Ads", link: "/supported-sources/linkedin_ads.md" },
               { text: "Lumify", link: "/supported-sources/lumify.md" },
