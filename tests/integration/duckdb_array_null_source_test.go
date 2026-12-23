@@ -29,6 +29,11 @@ type duckDBArrayColumn struct {
 // DuckDB into destURI.
 func loadDuckDBArrays(t *testing.T, columns []duckDBArrayColumn, query bool, destURI string) {
 	t.Helper()
+	loadDuckDBArraysTo(t, columns, query, destURI, "main.dest")
+}
+
+func loadDuckDBArraysTo(t *testing.T, columns []duckDBArrayColumn, query bool, destURI, destTable string) {
+	t.Helper()
 	srcPath := filepath.Join(t.TempDir(), "src.duckdb")
 	exprs := make([]string, len(columns))
 	for i, c := range columns {
@@ -46,7 +51,7 @@ func loadDuckDBArrays(t *testing.T, columns []duckDBArrayColumn, query bool, des
 		SourceURI:           "duckdb:///" + srcPath,
 		SourceTable:         table,
 		DestURI:             destURI,
-		DestTable:           "main.dest",
+		DestTable:           destTable,
 		IncrementalStrategy: "replace",
 	}).Run(context.Background()))
 }
@@ -75,37 +80,34 @@ func TestDuckDBSourceArrayNulls(t *testing.T) {
 	tests := []struct {
 		elem, destElem string
 		a, b           string
-		// jsonA and jsonB are the values inside JSON text. They are empty for
-		// decimals, which nested text columns don't support.
+		// jsonA and jsonB are the values inside JSON text.
 		jsonA, jsonB string
-		// fixedSize marks types whose fixed-size arrays load as JSON text.
-		fixedSize bool
 	}{
-		{"BOOLEAN", "BOOLEAN", "true", "false", "true", "false", true},
-		{"TINYINT", "SMALLINT", "-128", "0", "-128", "0", true},
-		{"SMALLINT", "SMALLINT", "-32768", "0", "-32768", "0", true},
-		{"INTEGER", "INTEGER", "-2147483648", "0", "-2147483648", "0", true},
-		{"BIGINT", "BIGINT", "-9223372036854775808", "0", "-9223372036854775808", "0", true},
-		{"UTINYINT", "SMALLINT", "255", "0", "255", "0", true},
-		{"USMALLINT", "INTEGER", "65535", "0", "65535", "0", true},
-		{"UINTEGER", "BIGINT", "4294967295", "0", "4294967295", "0", true},
-		{"UBIGINT", "DECIMAL(20,0)", "18446744073709551615", "0", "18446744073709551615", "0", true},
-		{"HUGEINT", "DECIMAL(38,0)", "-99999999999999999999999999999999999999", "0", "", "", false},
-		{"FLOAT", "FLOAT", "-0.1", "0", "-0.1", "0", true},
-		{"DOUBLE", "DOUBLE", "1e300", "0.1", "1e+300", "0.1", true},
-		{"DECIMAL(4,1)", "DECIMAL(4,1)", "-999.9", "0", "", "", false},
-		{"DECIMAL(9,3)", "DECIMAL(9,3)", "123456.789", "0", "", "", false},
-		{"DECIMAL(18,6)", "DECIMAL(18,6)", "123456789012.345678", "0", "", "", false},
-		{"DECIMAL(38,10)", "DECIMAL(38,10)", "1234567890123456789012345678.0123456789", "0", "", "", false},
-		{"VARCHAR", "VARCHAR", `'a"b, <c>'`, "''", `"a\"b, <c>"`, `""`, true},
-		{"BLOB", "BLOB", `'\x00\xFFab'`, "''", `"AP9hYg=="`, `""`, true},
-		{"DATE", "DATE", "'1969-12-31'", "'1970-01-01'", `"1969-12-31T00:00:00Z"`, `"1970-01-01T00:00:00Z"`, true},
-		{"TIME", "TIME", "'23:59:59.123456'", "'00:00:00'", `"1970-01-01T23:59:59.123456Z"`, `"1970-01-01T00:00:00Z"`, true},
-		{"TIMESTAMP", "TIMESTAMP", "'1969-12-31 23:59:59.123456'", "'1970-01-01 00:00:00'", `"1969-12-31T23:59:59.123456Z"`, `"1970-01-01T00:00:00Z"`, false},
-		{"TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE", "'1969-12-31 23:59:59.123456+02'", "'1970-01-01 00:00:00+00'", `"1969-12-31T21:59:59.123456Z"`, `"1970-01-01T00:00:00Z"`, false},
-		{"UUID", "UUID", "'6b8bd1c8-1c5f-4b0f-8a0e-0123456789ab'", "'00000000-0000-0000-0000-000000000000'", `"6b8bd1c8-1c5f-4b0f-8a0e-0123456789ab"`, `"00000000-0000-0000-0000-000000000000"`, true},
-		{"JSON", "JSON", `'{"a": [1, null]}'`, "'null'", `"{\"a\": [1, null]}"`, `"null"`, true},
-		{"ENUM('x', 'y')", "VARCHAR", "'y'", "'x'", `"y"`, `"x"`, true},
+		{"BOOLEAN", "BOOLEAN", "true", "false", "true", "false"},
+		{"TINYINT", "SMALLINT", "-128", "0", "-128", "0"},
+		{"SMALLINT", "SMALLINT", "-32768", "0", "-32768", "0"},
+		{"INTEGER", "INTEGER", "-2147483648", "0", "-2147483648", "0"},
+		{"BIGINT", "BIGINT", "-9223372036854775808", "0", "-9223372036854775808", "0"},
+		{"UTINYINT", "SMALLINT", "255", "0", "255", "0"},
+		{"USMALLINT", "INTEGER", "65535", "0", "65535", "0"},
+		{"UINTEGER", "BIGINT", "4294967295", "0", "4294967295", "0"},
+		{"UBIGINT", "DECIMAL(20,0)", "18446744073709551615", "0", "18446744073709551615", "0"},
+		{"HUGEINT", "DECIMAL(38,0)", "-99999999999999999999999999999999999999", "0", "-99999999999999999999999999999999999999", "0"},
+		{"FLOAT", "FLOAT", "-0.1", "0", "-0.1", "0"},
+		{"DOUBLE", "DOUBLE", "1e300", "0.1", "1e+300", "0.1"},
+		{"DECIMAL(4,1)", "DECIMAL(4,1)", "-999.9", "0", "-999.9", "0.0"},
+		{"DECIMAL(9,3)", "DECIMAL(9,3)", "123456.789", "0", "123456.789", "0.000"},
+		{"DECIMAL(18,6)", "DECIMAL(18,6)", "123456789012.345678", "0", "123456789012.345678", "0.000000"},
+		{"DECIMAL(38,10)", "DECIMAL(38,10)", "1234567890123456789012345678.0123456789", "0", "1234567890123456789012345678.0123456789", "0.0000000000"},
+		{"VARCHAR", "VARCHAR", `'a"b, <c>'`, "''", `"a\"b, <c>"`, `""`},
+		{"BLOB", "BLOB", `'\x00\xFFab'`, "''", `"AP9hYg=="`, `""`},
+		{"DATE", "DATE", "'1969-12-31'", "'1970-01-01'", `"1969-12-31T00:00:00Z"`, `"1970-01-01T00:00:00Z"`},
+		{"TIME", "TIME", "'23:59:59.123456'", "'00:00:00'", `"1970-01-01T23:59:59.123456Z"`, `"1970-01-01T00:00:00Z"`},
+		{"TIMESTAMP", "TIMESTAMP", "'1969-12-31 23:59:59.123456'", "'1970-01-01 00:00:00'", `"1969-12-31T23:59:59.123456Z"`, `"1970-01-01T00:00:00Z"`},
+		{"TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE", "'1969-12-31 23:59:59.123456+02'", "'1970-01-01 00:00:00+00'", `"1969-12-31T21:59:59.123456Z"`, `"1970-01-01T00:00:00Z"`},
+		{"UUID", "UUID", "'6b8bd1c8-1c5f-4b0f-8a0e-0123456789ab'", "'00000000-0000-0000-0000-000000000000'", `"6b8bd1c8-1c5f-4b0f-8a0e-0123456789ab"`, `"00000000-0000-0000-0000-000000000000"`},
+		{"JSON", "JSON", `'{"a": [1, null]}'`, "'null'", `"{\"a\": [1, null]}"`, `"null"`},
+		{"ENUM('x', 'y')", "VARCHAR", "'y'", "'x'", `"y"`, `"x"`},
 	}
 	for _, tt := range tests {
 		a, b := "("+tt.a+")::"+tt.elem, "("+tt.b+")::"+tt.elem
@@ -131,18 +133,14 @@ func TestDuckDBSourceArrayNulls(t *testing.T) {
 				for _, s := range shapes {
 					columns = append(columns, duckDBArrayColumn{s.name, s.source, tt.destElem + "[]", s.source})
 				}
-				if tt.jsonA != "" {
-					columns = append(columns, duckDBArrayColumn{
+				columns = append(columns,
+					duckDBArrayColumn{
 						"nested_list", fmt.Sprintf("[[%s, NULL], NULL, [], [%s]]", a, b), "VARCHAR[][]",
 						fmt.Sprintf("[['%s', NULL], NULL, [], ['%s']]", tt.jsonA, tt.jsonB),
-					})
-				}
-				if tt.fixedSize {
-					columns = append(columns,
-						duckDBArrayColumn{"fixed_null", fmt.Sprintf("[%s, NULL, %s]::%s[3]", a, b, tt.elem), "VARCHAR", jsonText(tt.jsonA, "null", tt.jsonB)},
-						duckDBArrayColumn{"fixed_full", fmt.Sprintf("[%s, %s]::%s[2]", a, b, tt.elem), "VARCHAR", jsonText(tt.jsonA, tt.jsonB)},
-					)
-				}
+					},
+					duckDBArrayColumn{"fixed_null", fmt.Sprintf("[%s, NULL, %s]::%s[3]", a, b, tt.elem), "VARCHAR", jsonText(tt.jsonA, "null", tt.jsonB)},
+					duckDBArrayColumn{"fixed_full", fmt.Sprintf("[%s, %s]::%s[2]", a, b, tt.elem), "VARCHAR", jsonText(tt.jsonA, tt.jsonB)},
+				)
 				destPath := filepath.Join(t.TempDir(), "dest.duckdb")
 				loadDuckDBArrays(t, columns, false, "duckdb:///"+destPath)
 				dest := openDuckDBForTest(t, destPath)
@@ -150,9 +148,6 @@ func TestDuckDBSourceArrayNulls(t *testing.T) {
 				checkDuckDBArrays(t, dest, "main.dest", columns)
 			})
 
-			if tt.jsonA == "" {
-				return
-			}
 			t.Run("query", func(t *testing.T) {
 				t.Parallel()
 				var columns []duckDBArrayColumn
