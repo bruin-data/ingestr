@@ -964,8 +964,12 @@ func TestAppendDecimalWithScale(t *testing.T) {
 	defer larger.Release()
 	AppendValue(larger, d)
 	AppendValue(larger, Decimal[decimal256.Num]{Num: decimal256.FromBigInt(wide), Scale: 20})
+	minNum := decimal256.New(1<<63, 0, 0, 0)
+	AppendValue(larger, Decimal[decimal256.Num]{Num: minNum, Scale: 20})
 	got256 := larger.NewDecimal256Array()
 	defer got256.Release()
 	require.Equal(t, "-"+digits+strings.Repeat("0", 10), got256.Value(0).ToString(20))
 	require.Equal(t, wide, got256.Value(1).BigInt())
+	require.False(t, got256.IsNull(2))
+	require.Equal(t, minNum, got256.Value(2))
 }

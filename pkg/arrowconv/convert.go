@@ -750,7 +750,11 @@ func AppendValue(builder array.Builder, val interface{}) {
 		case Decimal[decimal128.Num]:
 			appendDecimal256(v.String())
 		case Decimal[decimal256.Num]:
-			appendDecimal256(v.String())
+			if v.Scale == dt.Scale {
+				b.Append(v.Num)
+			} else {
+				appendDecimal256(v.String())
+			}
 		case decimal.Decimal:
 			appendDecimal256(v.String())
 		case string:
