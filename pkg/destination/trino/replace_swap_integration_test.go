@@ -171,14 +171,14 @@ connection-password=testpass
 				interrupt := func() {
 					exec(t, fmt.Sprintf("DROP TABLE IF EXISTS %s.shop.orders", catalog))
 					exec(t, fmt.Sprintf("CREATE TABLE %s.shop.orders__ingestr_backup AS SELECT BIGINT '1' AS id, VARCHAR 'kept' AS name", catalog))
-					exec(t, fmt.Sprintf("CREATE TABLE %s.shop.orders__ingestr_new AS SELECT BIGINT '2' AS id, VARCHAR 'unfinished' AS name", catalog))
+					exec(t, fmt.Sprintf("CREATE TABLE %s.shop.orders__ingestr_new_00000001aaaa AS SELECT BIGINT '2' AS id, VARCHAR 'unfinished' AS name", catalog))
 				}
 
 				interrupt()
 				require.NoError(t, load(t, "shop.orders", config.StrategyAppend, "", `{"id":3,"name":"appended"}`))
 				require.Equal(t, []string{`{"id":1,"name":"kept"}`, `{"id":3,"name":"appended"}`}, rows(t, "shop.orders"))
 
-				exec(t, fmt.Sprintf("DROP TABLE %s.shop.orders__ingestr_new", catalog))
+				exec(t, fmt.Sprintf("DROP TABLE %s.shop.orders__ingestr_new_00000001aaaa", catalog))
 				interrupt()
 				require.NoError(t, load(t, "shop.orders", config.StrategyReplace, "", `{"id":4,"name":"replaced"}`))
 				require.Equal(t, []string{`{"id":4,"name":"replaced"}`}, rows(t, "shop.orders"))
@@ -206,7 +206,7 @@ connection-password=testpass
 		for range 2 {
 			err := pipeline.New(cfg).Run(ctx)
 			require.ErrorContains(t, err, "other objects depend on it")
-			require.ErrorContains(t, err, `the new rows are kept in "pg"."shop"."viewed__ingestr_new"`)
+			require.ErrorContains(t, err, `the new rows are kept in "pg"."shop"."viewed__ingestr_new_`)
 			require.Equal(t, []string{"1"}, query(t, "SELECT CAST(id AS VARCHAR) FROM pg.shop.viewed"))
 			require.Equal(t, []string{"1"}, query(t, "SELECT CAST(id AS VARCHAR) FROM pg.shop.viewed_ids"))
 		}

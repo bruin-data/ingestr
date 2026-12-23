@@ -571,8 +571,8 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{"table_name"}))
 		mock.ExpectQuery(`FROM "iceberg".information_schema.columns`).
 			WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}))
-		mock.ExpectQuery(`SELECT table_name FROM "iceberg".information_schema.tables .*__ingestr_backup`).
-			WillReturnRows(sqlmock.NewRows([]string{"table_name"}))
+		mock.ExpectQuery(`SELECT 1 FROM .*__ingestr_backup" WHERE false`).
+			WillReturnError(errors.New("Table does not exist"))
 
 		gotSchema, err := d.GetTableSchema(t.Context(), "analytics.t1")
 		require.NoError(t, err)
@@ -832,8 +832,8 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 
 		mock.ExpectQuery(`FROM "lakehouse".information_schema.columns`).
 			WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}))
-		mock.ExpectQuery(`SELECT table_name FROM "lakehouse".information_schema.tables .*__ingestr_backup`).
-			WillReturnRows(sqlmock.NewRows([]string{"table_name"}))
+		mock.ExpectQuery(`SELECT 1 FROM .*__ingestr_backup" WHERE false`).
+			WillReturnError(errors.New("Table does not exist"))
 
 		gotSchema, err := d.GetTableSchema(t.Context(), "lakehouse.analytics.t1")
 		require.NoError(t, err)
@@ -880,8 +880,8 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 			WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectQuery(`FROM "iceberg".information_schema.columns`).
 			WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}))
-		mock.ExpectQuery(`SELECT table_name FROM "iceberg".information_schema.tables .*__ingestr_backup`).
-			WillReturnRows(sqlmock.NewRows([]string{"table_name"}))
+		mock.ExpectQuery(`SELECT 1 FROM .*__ingestr_backup" WHERE false`).
+			WillReturnError(errors.New("Table does not exist"))
 
 		gotSchema, err := d.GetTableSchema(t.Context(), "analytics.t1")
 		require.NoError(t, err)

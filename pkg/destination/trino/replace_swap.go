@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/internal/output"
@@ -13,14 +16,20 @@ import (
 	"github.com/trinodb/trino-go-client/trino"
 )
 
-// The swap keeps its tables next to the target under fixed names, so the next run can find what an
-// interrupted one left. A backup without a target is always the complete previous table.
+// The swap keeps its tables next to the target. The backup has a fixed name, so the next run can find
+// what an interrupted one left: a backup without a target is always the complete previous table. The new
+// table's name is unique to the run, so that runs at the same time can't drop or publish each other's rows.
 const (
 	trinoSwapNewSuffix    = "__ingestr_new"
 	trinoSwapBackupSuffix = "__ingestr_backup"
 
 	// PostgreSQL allows 63 characters.
 	trinoSwapNameMaxLen = 60
+
+	// The creation time in milliseconds and a random part, both in base 36.
+	trinoSwapNewIDLen     = 12
+	trinoSwapNewTimeLen   = 8
+	trinoSwapNewRetention = destination.ManagedStagingTTL
 )
 
 type trinoTable struct {
@@ -31,25 +40,47 @@ func (t trinoTable) fqn() string {
 	return qualifyTrinoTable(t.catalog, t.schemaName, t.name)
 }
 
-func (t trinoTable) sibling(suffix string) trinoTable {
+func (t trinoTable) sibling(suffix string, maxLen int) trinoTable {
 	name := strings.ToLower(t.name) + suffix
-	return trinoTable{t.catalog, t.schemaName, destination.ShortenIdentifier(name, name, trinoSwapNameMaxLen)}
+	return trinoTable{t.catalog, t.schemaName, destination.ShortenIdentifier(name, name, maxLen)}
 }
 
-func (t trinoTable) swapNew() trinoTable    { return t.sibling(trinoSwapNewSuffix) }
-func (t trinoTable) swapBackup() trinoTable { return t.sibling(trinoSwapBackupSuffix) }
+func (t trinoTable) swapBackup() trinoTable {
+	return t.sibling(trinoSwapBackupSuffix, trinoSwapNameMaxLen)
+}
+
+func (t trinoTable) swapNewPrefix() string {
+	return t.sibling(trinoSwapNewSuffix, trinoSwapNameMaxLen-trinoSwapNewIDLen-1).name + "_"
+}
+
+func (t trinoTable) swapNew(now time.Time) trinoTable {
+	id := strconv.FormatInt(now.UnixMilli(), 36)
+	for len(id) < trinoSwapNewIDLen {
+		id += strconv.FormatInt(rand.Int64N(36), 36)
+	}
+	return trinoTable{t.catalog, t.schemaName, t.swapNewPrefix() + id}
+}
+
+func (t trinoTable) isOldSwapNew(name string, now time.Time) bool {
+	id, ok := strings.CutPrefix(name, t.swapNewPrefix())
+	if !ok || len(id) != trinoSwapNewIDLen {
+		return false
+	}
+	createdAt, err := strconv.ParseInt(id[:trinoSwapNewTimeLen], 36, 64)
+	return err == nil && now.Sub(time.UnixMilli(createdAt)) > trinoSwapNewRetention
+}
 
 // replaceTableByRename replaces target with staging on catalogs that can't do it in one statement.
 // Staging first becomes a complete table in the target's schema, the target is renamed to a backup,
 // the new table takes its name, and only then is the backup dropped. Readers can briefly see no table,
 // but at every point the previous table or the new rows are complete under a known name.
 func (d *TrinoDestination) replaceTableByRename(ctx context.Context, target, staging trinoTable) error {
-	next, previous := target.swapNew(), target.swapBackup()
+	next, previous := target.swapNew(time.Now()), target.swapBackup()
 	fail := func(err error) error {
 		return fmt.Errorf("failed to replace table %s: %w", target.fqn(), err)
 	}
 
-	// Once the target has moved, a cancelled load must still finish the swap or undo it.
+	// Once the new rows or the target have moved, a cancelled load must still finish the swap or undo it.
 	swapCtx, release := source.WithoutCancelWithConnectorLease(ctx)
 	defer release()
 	abandon := func(err error) error {
@@ -59,9 +90,6 @@ func (d *TrinoDestination) replaceTableByRename(ctx context.Context, target, sta
 		return fail(err)
 	}
 
-	if err := d.dropSwapTable(ctx, next); err != nil {
-		return fail(fmt.Errorf("could not drop %s, left by an earlier run: %w", next.fqn(), err))
-	}
 	copied, err := d.placeTable(ctx, staging, next)
 	if err != nil {
 		return fail(err)
@@ -69,9 +97,9 @@ func (d *TrinoDestination) replaceTableByRename(ctx context.Context, target, sta
 	if copied {
 		_ = d.dropSwapTable(swapCtx, staging)
 	}
-	found, err := d.existingTables(ctx, target, previous)
+	found, err := d.existingTables(swapCtx, target, previous)
 	if err != nil {
-		return abandon(err)
+		return fail(fmt.Errorf("%w; the new rows are kept in %s", err, next.fqn()))
 	}
 	if found[target] {
 		if found[previous] {
@@ -103,6 +131,7 @@ func (d *TrinoDestination) replaceTableByRename(ctx context.Context, target, sta
 	if copied {
 		_ = d.dropSwapTable(swapCtx, next)
 	}
+	defer d.dropOldSwapTables(swapCtx, target)
 	if !found[previous] {
 		return nil
 	}
@@ -134,11 +163,38 @@ func (d *TrinoDestination) moveTargetToBackup(ctx context.Context, target, previ
 	if err != nil || !copied {
 		return err
 	}
-	if err := d.dropSwapTable(ctx, target); err != nil {
-		_ = d.dropSwapTable(ctx, previous)
-		return err
+	// The copy stays if this fails, because Trino may still drop the target later. The next replace removes it.
+	return d.dropSwapTable(ctx, target)
+}
+
+// dropOldSwapTables removes new tables that failed or killed runs left behind. It must only run once the
+// target is complete, and it leaves recent ones alone because another run may be using them.
+func (d *TrinoDestination) dropOldSwapTables(ctx context.Context, target trinoTable) {
+	rows, err := d.db.QueryContext(ctx, fmt.Sprintf(
+		"SELECT table_name FROM %s.information_schema.tables WHERE table_schema = %s AND starts_with(table_name, %s)",
+		quoteIdentifier(target.catalog), escapeString(strings.ToLower(target.schemaName)), escapeString(target.swapNewPrefix()),
+	))
+	if err != nil {
+		config.Debug("[TRINO] Could not look for old tables of %s: %v", target.fqn(), err)
+		return
 	}
-	return nil
+	defer func() { _ = rows.Close() }()
+	var old []trinoTable
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return
+		}
+		if target.isOldSwapNew(name, time.Now()) {
+			old = append(old, trinoTable{target.catalog, target.schemaName, name})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		config.Debug("[TRINO] Could not look for old tables of %s: %v", target.fqn(), err)
+	}
+	for _, table := range old {
+		_ = d.dropSwapTable(ctx, table)
+	}
 }
 
 // settleTarget runs when the target's name was left empty by a failed step. It returns nil if the new
@@ -184,23 +240,20 @@ func (d *TrinoDestination) settleTarget(ctx context.Context, target, next, previ
 }
 
 // restoreInterruptedReplace puts the previous table back if a replace was killed while the target's
-// name was empty. Without it, an incremental load would start over with an empty table.
+// name was empty. Without it, an incremental load would start over with an empty table. The caller has
+// found no target.
 func (d *TrinoDestination) restoreInterruptedReplace(ctx context.Context, target trinoTable) (bool, error) {
 	previous := target.swapBackup()
-	found, err := d.existingTables(ctx, target, previous)
-	if isTrinoAccessDenied(err) {
-		// Replace needs this lookup too, so a user without it has left no backup.
-		return false, nil
-	}
+	found, err := d.probeTable(ctx, previous)
 	if err != nil {
-		return false, fmt.Errorf("could not check for a backup of %s: %w", target.fqn(), err)
+		return false, fmt.Errorf("could not check whether an interrupted replace left a backup of %s in %s: %w", target.fqn(), previous.fqn(), err)
 	}
-	if found[target] || !found[previous] {
+	if !found {
 		return false, nil
 	}
 	copied, err := d.placeTable(ctx, previous, target)
 	if err != nil {
-		if found, lookupErr := d.existingTables(ctx, target); lookupErr == nil && found[target] {
+		if found, probeErr := d.probeTable(ctx, target); probeErr == nil && found {
 			return true, nil
 		}
 		return false, fmt.Errorf("an interrupted replace left table %s in its backup %s, which could not be restored: %w", target.fqn(), previous.fqn(), err)
@@ -210,6 +263,22 @@ func (d *TrinoDestination) restoreInterruptedReplace(ctx context.Context, target
 	}
 	output.Statusf("[TRINO] Restored %s from the backup left by an interrupted replace\n", target.fqn())
 	return true, nil
+}
+
+// probeTable reads no rows from the table. Unlike information_schema, which hides tables or can itself be
+// denied, this returns an error for a table that exists but that the user may not read.
+func (d *TrinoDestination) probeTable(ctx context.Context, table trinoTable) (bool, error) {
+	rows, err := d.db.QueryContext(ctx, "SELECT 1 FROM "+table.fqn()+" WHERE false")
+	if err == nil {
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+		}
+		err = rows.Err()
+	}
+	if isTrinoMissingObject(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // placeTable makes from's rows available as to. It renames where the connector can, and otherwise

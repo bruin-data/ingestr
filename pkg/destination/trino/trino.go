@@ -1070,9 +1070,9 @@ func (d *TrinoDestination) swapTableWithoutReplaceSupport(
 ) error {
 	target := trinoTable{targetCatalog, targetSchema, targetName}
 	staging := trinoTable{stagingCatalog, stagingSchema, stagingName}
-	next, previous := target.swapNew(), target.swapBackup()
+	previous := target.swapBackup()
 	targetFQN, stagingFQN := target.fqn(), staging.fqn()
-	found, err := d.existingTables(ctx, target, next, previous)
+	found, err := d.existingTables(ctx, target, previous)
 	if err != nil {
 		return fmt.Errorf("failed to inspect target table %s before swap: %w", targetFQN, err)
 	}
@@ -1133,21 +1133,17 @@ func (d *TrinoDestination) swapTableWithoutReplaceSupport(
 		// The commit may have been applied, in part or in full, so keep the new rows where the
 		// caller's staging cleanup can't reach them.
 		err = fmt.Errorf("failed to commit transactional swap for %s: %w", targetFQN, err)
-		keepErr := d.dropSwapTable(swapCtx, next)
-		if keepErr == nil {
-			_, keepErr = d.placeTable(swapCtx, staging, next)
-		}
-		if keepErr != nil {
-			return fmt.Errorf("%w; the new rows may still be in %s", err, stagingFQN)
+		next := target.swapNew(time.Now())
+		if _, keepErr := d.placeTable(swapCtx, staging, next); keepErr != nil {
+			return fmt.Errorf("%w; %w: the new rows are kept in %s or %s", err, destination.ErrStagingRetained, stagingFQN, next.fqn())
 		}
 		return fmt.Errorf("%w; the new rows are kept in %s", err, next.fqn())
 	}
 	_ = d.dropSwapTable(swapCtx, staging)
-	for _, leftover := range []trinoTable{next, previous} {
-		if found[leftover] {
-			_ = d.dropSwapTable(swapCtx, leftover)
-		}
+	if found[previous] {
+		_ = d.dropSwapTable(swapCtx, previous)
 	}
+	d.dropOldSwapTables(swapCtx, target)
 	return nil
 }
 
@@ -1584,6 +1580,18 @@ func (d *TrinoDestination) GetTableSchema(ctx context.Context, table string) (*s
 		return nil, err
 	}
 
+	found, err := d.readTableSchema(ctx, table, catalog, schemaName, tableName)
+	if err != nil || found != nil {
+		return found, err
+	}
+	restored, err := d.restoreInterruptedReplace(ctx, trinoTable{catalog, schemaName, tableName})
+	if err != nil || !restored {
+		return nil, err
+	}
+	return d.readTableSchema(ctx, table, catalog, schemaName, tableName)
+}
+
+func (d *TrinoDestination) readTableSchema(ctx context.Context, table, catalog, schemaName, tableName string) (*schema.TableSchema, error) {
 	query := fmt.Sprintf(
 		`SELECT column_name, data_type, is_nullable
 		FROM %s.information_schema.columns
@@ -1618,11 +1626,7 @@ func (d *TrinoDestination) GetTableSchema(ctx context.Context, table string) (*s
 		return nil, fmt.Errorf("failed to read Trino column metadata for %s: %w", table, err)
 	}
 	if len(columns) == 0 {
-		restored, err := d.restoreInterruptedReplace(ctx, trinoTable{catalog, schemaName, tableName})
-		if err != nil || !restored {
-			return nil, err
-		}
-		return d.GetTableSchema(ctx, table)
+		return nil, nil
 	}
 	return &schema.TableSchema{
 		Name:    tableName,
