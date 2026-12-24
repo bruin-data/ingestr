@@ -2340,8 +2340,32 @@ func buildFinalSchema(destinationSchema, sourceSchema *schema.TableSchema, compa
 	finalSchema := schemaevolution.BuildFinalSchema(destinationSchema, comparison)
 	if finalSchema != nil && sourceSchema != nil {
 		finalSchema.IncrementalKey = sourceSchema.IncrementalKey
+		keepUnboundedDecimals(finalSchema, sourceSchema)
 	}
 	return finalSchema
+}
+
+// keepUnboundedDecimals gives target columns without a decimal precision a
+// staging type that keeps the source's scale. Otherwise they would be staged as
+// DECIMAL(38,0), which drops every decimal. It leaves room for 38 integer digits,
+// because values can have more digits than an override declares. A source that
+// fits DECIMAL(38,0) keeps the default: a DuckDB HUGEINT can have 39 digits.
+func keepUnboundedDecimals(final, sourceSchema *schema.TableSchema) {
+	unbounded := schema.Column{DataType: schema.TypeDecimal, Precision: 38}
+	for i := range final.Columns {
+		col := &final.Columns[i]
+		if col.DataType != schema.TypeDecimal || col.Precision > 0 {
+			continue
+		}
+		for _, src := range sourceSchema.Columns {
+			if src.DataType != schema.TypeDecimal || !strings.EqualFold(src.Name, col.Name) {
+				continue
+			}
+			if precision, scale := schemaevolution.MergeDecimalPrecision(src, unbounded); precision > 38 {
+				col.Precision, col.Scale = precision, scale
+			}
+		}
+	}
 }
 
 func (p *Pipeline) setupIngestrColumns(ctx context.Context, sourceSchema *schema.TableSchema) (*schema.TableSchema, error) {

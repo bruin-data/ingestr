@@ -4,8 +4,30 @@ import (
 	"context"
 
 	"github.com/bruin-data/ingestr/pkg/destination"
+	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/schemaevolution"
 )
+
+// NormalizeSchemaEvolutionSourceColumn leaves an existing numeric column without a
+// precision as it is. It holds any decimal or integer, and a declared precision
+// would round the rows already stored in it.
+func (d *PostgresDestination) NormalizeSchemaEvolutionSourceColumn(source, dest schema.Column) schema.Column {
+	if dest.DataType != schema.TypeDecimal || dest.Precision > 0 {
+		return source
+	}
+	// Staging needs room for 38 integer digits. If the scale leaves less, let the
+	// comparison fail, because larger values could be stored as NULL.
+	if source.DataType == schema.TypeDecimal {
+		if _, _, err := schemaevolution.MergeDecimalPrecisionChecked(source, schema.Column{Precision: 38}); err != nil {
+			return source
+		}
+	}
+	switch source.DataType {
+	case schema.TypeDecimal, schema.TypeInt8, schema.TypeInt16, schema.TypeInt32, schema.TypeInt64:
+		source.DataType, source.Precision, source.Scale = dest.DataType, 0, 0
+	}
+	return source
+}
 
 // ApplySchemaEvolution renders the abstract schema-change plan into this
 // destination's DDL using the local dialect and applies each statement.
