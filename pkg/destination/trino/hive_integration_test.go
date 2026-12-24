@@ -87,7 +87,7 @@ func testHiveTypes(ctx context.Context, t *testing.T, dest *TrinoDestination) {
 		{Name: "ts", DataType: schema.TypeArray, ArrayType: schema.TypeTime, Nullable: true},
 		{Name: "_ingestr_loaded_at", DataType: schema.TypeTimestampTZ, Nullable: true},
 	}}
-	load := func(t *testing.T, s strategy.WriteStrategy, cfg config.IngestConfig, rows []hiveTypesRow) {
+	run := func(t *testing.T, s strategy.WriteStrategy, cfg config.IngestConfig, rows []hiveTypesRow) error {
 		t.Helper()
 		// A fresh destination, like the next run of ingestr, that must not see a type change.
 		next := &TrinoDestination{db: dest.db, catalog: dest.catalog, schema: dest.schema, transactions: dest.transactions}
@@ -101,7 +101,7 @@ func testHiveTypes(ctx context.Context, t *testing.T, dest *TrinoDestination) {
 			}
 		}
 		cfg.NoRunID = true
-		require.NoError(t, s.Execute(ctx, &strategy.IngestionJob{
+		return s.Execute(ctx, &strategy.IngestionJob{
 			Config: &cfg, Destination: next, Schema: tableSchema, SourceSchema: tableSchema,
 			Table: &source.DynamicSourceTable{
 				TableName: "events", KnownSchema: true,
@@ -120,7 +120,11 @@ func testHiveTypes(ctx context.Context, t *testing.T, dest *TrinoDestination) {
 					return records, nil
 				},
 			},
-		}))
+		})
+	}
+	load := func(t *testing.T, s strategy.WriteStrategy, cfg config.IngestConfig, rows []hiveTypesRow) {
+		t.Helper()
+		require.NoError(t, run(t, s, cfg, rows))
 	}
 	query := func(t *testing.T, precision, sql string) []string {
 		t.Helper()
@@ -190,10 +194,9 @@ func testHiveTypes(ctx context.Context, t *testing.T, dest *TrinoDestination) {
 		row := func(id, at string) hiveTypesRow {
 			return hiveTypesRow{id, "2024-03-10 " + at, hiveTypesRows[0].uuid, "01:00:00.000000"}
 		}
-		// Hive only has milliseconds in partitions, so 1 and 2 share a key, and 3 is stored after the interval.
-		rows := []hiveTypesRow{row("1", "02:30:00.000100"), row("2", "02:30:00.000400"), row("3", "03:00:00.999600"), row("4", "04:00:00.000000")}
-		stored := []string{"1 2024-03-10 02:30:00.000", "2 2024-03-10 02:30:00.000", "3 2024-03-10 03:00:01.000", "4 2024-03-10 04:00:00.000"}
-		start, end := time.Date(2024, 3, 10, 2, 30, 0, 300_000, time.UTC), time.Date(2024, 3, 10, 3, 0, 0, 999_600_000, time.UTC)
+		rows := []hiveTypesRow{row("1", "02:29:59.999000"), row("2", "02:30:00.000000"), row("3", "03:00:00.999000"), row("4", "03:00:01.000000")}
+		stored := []string{"1 2024-03-10 02:29:59.999", "2 2024-03-10 02:30:00.000", "3 2024-03-10 03:00:00.999", "4 2024-03-10 03:00:01.000"}
+		start, end := time.Date(2024, 3, 10, 2, 30, 0, 0, time.UTC), time.Date(2024, 3, 10, 3, 0, 0, 999_999_000, time.UTC)
 		const read = "SELECT CAST(id AS VARCHAR) || ' ' || CAST(at AS VARCHAR) FROM hive.ingestr_it.types_di ORDER BY 1"
 		cfg := config.IngestConfig{DestTable: "hive.ingestr_it.types_di", IncrementalKey: "at"}
 		load(t, &strategy.DeleteInsertStrategy{}, cfg, rows)
@@ -202,6 +205,12 @@ func testHiveTypes(ctx context.Context, t *testing.T, dest *TrinoDestination) {
 		load(t, &strategy.DeleteInsertStrategy{}, cfg, rows)
 		require.Equal(t, stored, query(t, "ms", read))
 		load(t, &strategy.DeleteInsertStrategy{}, cfg, append(rows[:2:2], rows[3])) // 3 was deleted in the source
-		require.Equal(t, append(stored[:2:2], stored[3]), query(t, "ms", read))
+		stored = append(stored[:2:2], stored[3])
+		require.Equal(t, stored, query(t, "ms", read))
+
+		// Hive only has milliseconds in partitions, so this key would become equal to the one of row 2.
+		err := run(t, &strategy.DeleteInsertStrategy{}, cfg, []hiveTypesRow{row("5", "02:30:00.000400")})
+		require.ErrorContains(t, err, `key column "at" has timestamps with microseconds`)
+		require.Equal(t, stored, query(t, "ms", read))
 	})
 }

@@ -43,6 +43,7 @@ type TrinoDestination struct {
 	hiveMu                  sync.Mutex
 	hiveCatalogs            map[string]*hiveTypes // nil for catalogs of another connector
 	hiveTimestampPartitions sync.Map              // table to the timestamp column that partitions it, or ""
+	hiveMicrosecondColumns  sync.Map              // stagedColumn to true
 	targetIsHive            atomic.Bool
 	beforeAtomicPublishStep func(step int, targetTable string) error
 }
@@ -1189,6 +1190,9 @@ func (d *TrinoDestination) MergeTable(ctx context.Context, opts destination.Merg
 	if ctx, err = d.withHiveTypes(ctx, opts.TargetTable, opts.StagingTable); err != nil {
 		return err
 	}
+	if err := d.rejectRoundedKeys(ctx, qualifyTrinoTable(d.parseTableName(opts.StagingTable)), qualifyTrinoTable(d.parseTableName(opts.TargetTable)), opts.PrimaryKeys...); err != nil {
+		return err
+	}
 	if opts.CDCExpectedIncarnation == "" {
 		if opts.TargetEmpty {
 			return d.insertDeduplicated(ctx, opts)
@@ -1398,8 +1402,8 @@ func (d *TrinoDestination) DeleteInsertTable(ctx context.Context, opts destinati
 	if err != nil {
 		return err
 	}
-	if hiveRoundsKey(ctx, opts.IncrementalKeyType) {
-		opts.IntervalStart, opts.IntervalEnd = roundBound(opts.IntervalStart), roundBound(opts.IntervalEnd)
+	if err := d.rejectRoundedKeys(ctx, stagingFQN, targetFQN, append([]string{opts.IncrementalKey}, opts.PrimaryKeys...)...); err != nil {
+		return err
 	}
 	tx, err := d.BeginTransaction(ctx)
 	if err != nil {
@@ -1457,6 +1461,10 @@ func (d *TrinoDestination) SCD2Table(ctx context.Context, opts destination.SCD2O
 
 	stagingFQN := fmt.Sprintf("%s.%s.%s", quoteIdentifier(stagingCatalog), quoteIdentifier(stagingSchema), quoteIdentifier(stagingName))
 	targetFQN := fmt.Sprintf("%s.%s.%s", quoteIdentifier(targetCatalog), quoteIdentifier(targetSchema), quoteIdentifier(targetName))
+
+	if err := d.rejectRoundedKeys(ctx, stagingFQN, targetFQN, opts.PrimaryKeys...); err != nil {
+		return err
+	}
 
 	// Build column comparison for change detection (excluding metadata columns and PKs)
 	nonPKColumns := filterSCD2Columns(opts.Columns, destination.SCD2NonDataColumns(opts.PrimaryKeys))

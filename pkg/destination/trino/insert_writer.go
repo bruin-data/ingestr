@@ -123,6 +123,7 @@ func (w *insertWriter) read(records <-chan source.RecordBatchResult) error {
 
 func (w *insertWriter) addBatch(record arrow.RecordBatch) {
 	config.Debug("[TRINO] Received %d rows, %d cols", record.NumRows(), record.NumCols())
+	w.d.noteRoundedKeys(w.ctx, w.table, record)
 	var buf []byte
 	for i := 0; i < int(record.NumRows()) && w.ctx.Err() == nil; i++ {
 		var row insertRow

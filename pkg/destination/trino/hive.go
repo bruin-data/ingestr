@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/internal/output"
 	"github.com/bruin-data/ingestr/pkg/schema"
@@ -259,48 +261,39 @@ func hiveSourceColumn(source, dest schema.Column) schema.Column {
 	return source
 }
 
-// DeleteInsertInterval widens the interval to all keys that are stored as the same milliseconds as a key
-// inside it. DELETE can't tell those apart, so the load has to read them again.
-func (d *TrinoDestination) DeleteInsertInterval(ctx context.Context, table string, keyType schema.DataType, start, end *time.Time) (*time.Time, *time.Time, error) {
-	ctx, err := d.withHiveTypes(ctx, table)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !hiveRoundsKey(ctx, keyType) {
-		return start, end, nil
-	}
-	if start != nil {
-		first := roundToMillisecond(*start).Add(-500 * time.Microsecond)
-		start = &first
-	}
-	if end != nil {
-		last := roundToMillisecond(*end).Add(499 * time.Microsecond)
-		end = &last
-	}
-	return start, end, nil
-}
+type stagedColumn struct{ table, column string }
 
-func hiveRoundsKey(ctx context.Context, keyType schema.DataType) bool {
-	h := hiveTypesFrom(ctx)
-	return h != nil && h.timestampPrecision == hiveMilliseconds && (keyType == schema.TypeTimestamp || keyType == schema.TypeTimestampTZ)
-}
-
-// roundBound returns the bound as a key with that value is stored.
-func roundBound(bound any) any {
-	switch b := bound.(type) {
-	case time.Time:
-		return roundToMillisecond(b)
-	case *time.Time:
-		if b != nil {
-			return roundToMillisecond(*b)
+// noteRoundedKeys remembers the timestamp columns of a table that milliseconds can't hold.
+func (d *TrinoDestination) noteRoundedKeys(ctx context.Context, table string, batch arrow.RecordBatch) {
+	if hiveTypesFrom(ctx) == nil {
+		return
+	}
+	for i, column := range batch.Columns() {
+		timestamps, ok := column.(*array.Timestamp)
+		if !ok {
+			continue
+		}
+		for row, value := range timestamps.TimestampValues() {
+			if value%1000 != 0 && timestamps.IsValid(row) {
+				d.hiveMicrosecondColumns.Store(stagedColumn{table, strings.ToLower(batch.ColumnName(i))}, true)
+				break
+			}
 		}
 	}
-	return bound
 }
 
-// roundToMillisecond rounds like Trino: half a millisecond goes up, also before 1970.
-func roundToMillisecond(t time.Time) time.Time {
-	return time.UnixMilli(t.Add(500 * time.Microsecond).UnixMilli()).In(t.Location())
+// rejectRoundedKeys fails if Hive would round one of the keys. Rows with different keys could then
+// replace each other, and rows next to the interval of a delete+insert could be deleted or added twice.
+func (d *TrinoDestination) rejectRoundedKeys(ctx context.Context, stagingFQN, targetFQN string, keys ...string) error {
+	if h := hiveTypesFrom(ctx); h == nil || h.timestampPrecision != hiveMilliseconds {
+		return nil
+	}
+	for _, key := range keys {
+		if _, rounded := d.hiveMicrosecondColumns.Load(stagedColumn{stagingFQN, strings.ToLower(key)}); rounded {
+			return fmt.Errorf("key column %q has timestamps with microseconds, but Hive table %s can only store milliseconds, so different keys could become equal; use a key without microseconds, such as a date, or load with append or with replace without a primary key", key, targetFQN)
+		}
+	}
+	return nil
 }
 
 // hiveSessionRoundTripper sets the timestamp precision of the statement's context. trino-go-client only has session properties for a whole connection.

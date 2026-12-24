@@ -14,9 +14,12 @@ import (
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/schemaevolution"
+	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/require"
 )
 
@@ -26,7 +29,7 @@ func TestHiveTypes(t *testing.T) {
 	t.Parallel()
 
 	millis, nanos := &hiveTypes{catalog: "cat", timestampPrecision: hiveMilliseconds}, &hiveTypes{catalog: "cat", timestampPrecision: hiveNanoseconds}
-	array := func(element schema.DataType) schema.Column {
+	arrayOf := func(element schema.DataType) schema.Column {
 		return schema.Column{DataType: schema.TypeArray, ArrayType: element}
 	}
 	for _, tt := range []struct {
@@ -38,9 +41,9 @@ func TestHiveTypes(t *testing.T) {
 		{schema.Column{DataType: schema.TypeTimestamp}, "TIMESTAMP(6)", "TIMESTAMP(3)", "TIMESTAMP(6)", "TIMESTAMP(9)"},
 		{schema.Column{DataType: schema.TypeTime}, "TIME(6)", "VARCHAR", "VARCHAR", "VARCHAR"},
 		{schema.Column{DataType: schema.TypeUUID}, "UUID", "VARCHAR", "VARCHAR", "VARCHAR"},
-		{array(schema.TypeTimestampTZ), "ARRAY(TIMESTAMP(6) WITH TIME ZONE)", "ARRAY(TIMESTAMP(3))", "ARRAY(TIMESTAMP(6))", "ARRAY(TIMESTAMP(9))"},
-		{array(schema.TypeTime), "ARRAY(TIME(6))", "ARRAY(VARCHAR)", "ARRAY(VARCHAR)", "ARRAY(VARCHAR)"},
-		{array(schema.TypeUUID), "ARRAY(UUID)", "ARRAY(VARCHAR)", "ARRAY(VARCHAR)", "ARRAY(VARCHAR)"},
+		{arrayOf(schema.TypeTimestampTZ), "ARRAY(TIMESTAMP(6) WITH TIME ZONE)", "ARRAY(TIMESTAMP(3))", "ARRAY(TIMESTAMP(6))", "ARRAY(TIMESTAMP(9))"},
+		{arrayOf(schema.TypeTime), "ARRAY(TIME(6))", "ARRAY(VARCHAR)", "ARRAY(VARCHAR)", "ARRAY(VARCHAR)"},
+		{arrayOf(schema.TypeUUID), "ARRAY(UUID)", "ARRAY(VARCHAR)", "ARRAY(VARCHAR)", "ARRAY(VARCHAR)"},
 		{schema.Column{DataType: schema.TypeBoolean}, "BOOLEAN", "BOOLEAN", "BOOLEAN", "BOOLEAN"},
 		{schema.Column{DataType: schema.TypeInt64}, "BIGINT", "BIGINT", "BIGINT", "BIGINT"},
 		{schema.Column{DataType: schema.TypeFloat64}, "DOUBLE", "DOUBLE", "DOUBLE", "DOUBLE"},
@@ -100,7 +103,7 @@ func TestHiveColumnsAreNotTypeChanges(t *testing.T) {
 	arrayOf := func(element schema.DataType) schema.Column {
 		return schema.Column{DataType: schema.TypeArray, ArrayType: element}
 	}
-	source := table(of(schema.TypeUUID, 0), of(schema.TypeTime, 0), of(schema.TypeTimestampTZ, 0))
+	sourceTable := table(of(schema.TypeUUID, 0), of(schema.TypeTime, 0), of(schema.TypeTimestampTZ, 0))
 	compare := func(isHive bool, source, target *schema.TableSchema) []schemaevolution.SchemaChange {
 		dest := NewTrinoDestination()
 		dest.targetIsHive.Store(isHive)
@@ -109,15 +112,15 @@ func TestHiveColumnsAreNotTypeChanges(t *testing.T) {
 		return comparison.Changes
 	}
 
-	require.Empty(t, compare(true, source, table(of(schema.TypeString, 0), of(schema.TypeString, 0), of(schema.TypeTimestamp, 0))))
-	require.Empty(t, compare(true, source, table(of(schema.TypeString, 36), of(schema.TypeString, 15), of(schema.TypeTimestamp, 0))))
+	require.Empty(t, compare(true, sourceTable, table(of(schema.TypeString, 0), of(schema.TypeString, 0), of(schema.TypeTimestamp, 0))))
+	require.Empty(t, compare(true, sourceTable, table(of(schema.TypeString, 36), of(schema.TypeString, 15), of(schema.TypeTimestamp, 0))))
 	require.Empty(t, compare(true,
 		table(arrayOf(schema.TypeUUID), arrayOf(schema.TypeTime), arrayOf(schema.TypeTimestampTZ)),
 		table(arrayOf(schema.TypeString), arrayOf(schema.TypeString), arrayOf(schema.TypeTimestamp))))
 
-	short := compare(true, source, table(of(schema.TypeString, 10), of(schema.TypeString, 8), of(schema.TypeTimestamp, 0)))
+	short := compare(true, sourceTable, table(of(schema.TypeString, 10), of(schema.TypeString, 8), of(schema.TypeTimestamp, 0)))
 	require.Len(t, short, 2, "text too short for the values is still a type change")
-	require.NotEmpty(t, compare(false, source, table(of(schema.TypeString, 0), of(schema.TypeString, 0), of(schema.TypeTimestamp, 0))), "other connectors")
+	require.NotEmpty(t, compare(false, sourceTable, table(of(schema.TypeString, 0), of(schema.TypeString, 0), of(schema.TypeTimestamp, 0))), "other connectors")
 }
 
 // hiveServer answers the queries that find out about a catalog, and records the session of all others.
@@ -283,43 +286,57 @@ func TestHiveRejectsCDC(t *testing.T) {
 	require.NoError(t, iceberg.ValidateManagedCDCState())
 }
 
-func TestHiveDeleteInsertInterval(t *testing.T) {
+func TestHiveRejectsRoundedKeys(t *testing.T) {
 	t.Parallel()
 
-	at := func(clock string) time.Time {
-		parsed, err := time.Parse("2006-01-02 15:04:05.999999", clock)
-		require.NoError(t, err)
-		return parsed
-	}
-	for _, tt := range []struct{ bound, stored, first, last string }{
-		{"2024-03-10 00:00:00", "2024-03-10 00:00:00", "2024-03-09 23:59:59.9995", "2024-03-10 00:00:00.000499"},
-		{"2024-03-10 12:00:00.000499", "2024-03-10 12:00:00", "2024-03-10 11:59:59.9995", "2024-03-10 12:00:00.000499"},
-		{"2024-03-10 12:00:00.0005", "2024-03-10 12:00:00.001", "2024-03-10 12:00:00.0005", "2024-03-10 12:00:00.001499"},
-		{"2024-03-10 23:59:59.999999", "2024-03-11 00:00:00", "2024-03-10 23:59:59.9995", "2024-03-11 00:00:00.000499"},
-		{"1960-01-01 00:00:00.0005", "1960-01-01 00:00:00.001", "1960-01-01 00:00:00.0005", "1960-01-01 00:00:00.001499"},
-		{"1960-01-01 00:00:00.000499", "1960-01-01 00:00:00", "1959-12-31 23:59:59.9995", "1960-01-01 00:00:00.000499"},
-		{"9999-12-31 23:59:59.999", "9999-12-31 23:59:59.999", "9999-12-31 23:59:59.9985", "9999-12-31 23:59:59.999499"},
+	noon := time.Date(2024, 3, 10, 12, 0, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		name     string
+		server   *hiveServer
+		at       time.Time
+		rejected bool
+	}{
+		{"milliseconds only", &hiveServer{connector: "hive", precision: "MILLISECONDS", denySession: true}, noon.Add(time.Microsecond), true},
+		{"timestamp partition", &hiveServer{connector: "hive", precision: "MICROSECONDS", partitionedBy: "timestamp(3)"}, noon.Add(time.Microsecond), true},
+		{"before 1970", &hiveServer{connector: "hive", precision: "MILLISECONDS", denySession: true}, time.UnixMicro(-1), true},
+		{"key in milliseconds", &hiveServer{connector: "hive", precision: "MILLISECONDS", denySession: true}, noon.Add(time.Millisecond), false},
+		{"microseconds", &hiveServer{connector: "hive", precision: "MILLISECONDS"}, noon.Add(time.Microsecond), false},
+		{"iceberg", &hiveServer{connector: "iceberg"}, noon.Add(time.Microsecond), false},
 	} {
-		dest := connectHiveServer(t, &hiveServer{connector: "hive", precision: "MICROSECONDS", partitionedBy: "timestamp(3)"}, "")
-		bound := at(tt.bound)
-		start, end, err := dest.DeleteInsertInterval(t.Context(), "sch.tbl", schema.TypeTimestampTZ, &bound, &bound)
-		require.NoError(t, err)
-		require.Equal(t, at(tt.first), *start)
-		require.Equal(t, at(tt.last), *end)
-		require.Equal(t, at(tt.bound), bound, "the caller's bound stays")
-		for _, key := range []any{bound, &bound, *start, *end} {
-			require.Equal(t, at(tt.stored), roundBound(key), "all keys of the interval are stored as the bound")
-		}
-	}
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dest := connectHiveServer(t, tt.server, "")
+			dest.atomicRecoveryEnabled = false
+			builder := array.NewRecordBuilder(memory.DefaultAllocator, arrow.NewSchema([]arrow.Field{
+				{Name: "id", Type: arrow.PrimitiveTypes.Int64}, {Name: "At", Type: arrow.FixedWidthTypes.Timestamp_us, Nullable: true},
+			}, nil))
+			defer builder.Release()
+			builder.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2, 3}, nil)
+			builder.Field(1).AppendNull()
+			builder.Field(1).(*array.TimestampBuilder).Append(arrow.Timestamp(noon.UnixMicro()))
+			builder.Field(1).(*array.TimestampBuilder).Append(arrow.Timestamp(tt.at.UnixMicro()))
+			records := make(chan source.RecordBatchResult, 1)
+			records <- source.RecordBatchResult{Batch: builder.NewRecordBatch()}
+			close(records)
+			require.NoError(t, dest.Write(t.Context(), records, destination.WriteOptions{Table: "sch.stage"}))
 
-	bound := at("2024-03-10 12:00:00.0004")
-	for _, server := range []*hiveServer{{connector: "iceberg"}, {connector: "hive", precision: "MILLISECONDS"}} {
-		dest := connectHiveServer(t, server, "")
-		start, end, err := dest.DeleteInsertInterval(t.Context(), "sch.tbl", schema.TypeTimestampTZ, &bound, nil)
-		require.NoError(t, err)
-		require.Same(t, &bound, start)
-		require.Nil(t, end)
+			before := len(tt.server.queries)
+			for name, err := range map[string]error{
+				"delete+insert": dest.DeleteInsertTable(t.Context(), destination.DeleteInsertOptions{StagingTable: "sch.stage", TargetTable: "sch.tbl", IncrementalKey: "at", IntervalStart: noon, IntervalEnd: noon, Columns: []string{"id", "at"}}),
+				"merge":         dest.MergeTable(t.Context(), destination.MergeOptions{StagingTable: "sch.stage", TargetTable: "sch.tbl", PrimaryKeys: []string{"id", "at"}, Columns: []string{"id", "at"}, TargetEmpty: true}),
+				"scd2":          dest.SCD2Table(t.Context(), destination.SCD2Options{StagingTable: "sch.stage", TargetTable: "sch.tbl", PrimaryKeys: []string{"at"}, Columns: []string{"id", "at"}, Timestamp: noon}),
+			} {
+				if tt.rejected {
+					require.ErrorContains(t, err, "can only store milliseconds", name)
+				} else {
+					require.NotContains(t, fmt.Sprint(err), "can only store milliseconds", name)
+				}
+			}
+			if tt.rejected {
+				for _, query := range tt.server.queries[before:] {
+					require.True(t, strings.HasPrefix(query, "SHOW COLUMNS"), "nothing may change: %s", query)
+				}
+			}
+		})
 	}
-	require.Nil(t, roundBound((*time.Time)(nil)))
-	require.Equal(t, int64(1), roundBound(int64(1)))
 }
