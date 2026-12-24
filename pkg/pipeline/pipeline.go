@@ -1201,10 +1201,21 @@ func applyExtractReadSchemaOverrides(tableSchema *schema.TableSchema, columnsSpe
 	return nil
 }
 
-// keepUnboundedDecimals gives target columns without a decimal precision the
-// source's precision and scale for staging. Otherwise they would be staged as
-// DECIMAL(38,0), which drops every decimal. Arrays are only covered for sources
-// that report rounding.
+// unboundedStagingDecimal returns the precision and scale that stage a source
+// decimal for a column without a precision. It leaves room for 38 integer digits,
+// because the declared precision may come from an override that the values exceed.
+// A source without decimals fits the default staging type.
+func unboundedStagingDecimal(src schema.Column) (precision, scale int) {
+	if src.Scale <= 0 && src.Precision <= 38 {
+		return 0, 0
+	}
+	return min(max(38, src.Precision-src.Scale)+src.Scale, 76), src.Scale
+}
+
+// keepUnboundedDecimals gives target columns without a decimal precision a
+// staging type that keeps the source's scale. Otherwise they would be staged as
+// DECIMAL(38,0), which drops every decimal. Arrays get the source's element type,
+// and are only covered for sources that report rounding.
 func (p *Pipeline) keepUnboundedDecimals(final, sourceSchema *schema.TableSchema) {
 	if final == nil || sourceSchema == nil {
 		return
@@ -1218,6 +1229,9 @@ func (p *Pipeline) keepUnboundedDecimals(final, sourceSchema *schema.TableSchema
 		for _, src := range sourceSchema.Columns {
 			if strings.EqualFold(src.Name, col.Name) && src.DataType == col.DataType && src.ArrayType == col.ArrayType {
 				col.Precision, col.Scale = src.Precision, src.Scale
+				if !isArray {
+					col.Precision, col.Scale = unboundedStagingDecimal(src)
+				}
 			}
 		}
 	}

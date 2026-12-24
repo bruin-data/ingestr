@@ -86,7 +86,10 @@ func TestKeepUnboundedDecimals(t *testing.T) {
 	require.Equal(t, list(38, 9), run(checked, list(38, 9), list(38, 18)))
 	require.Equal(t, list(0, 0), run(&Pipeline{}, list(0, 0), list(38, 18)), "arrays of other sources keep their behaviour")
 	for _, p := range []*Pipeline{checked, {}} {
-		require.Equal(t, decimal(10, 2), run(p, decimal(0, 0), decimal(10, 2)))
+		require.Equal(t, decimal(40, 2), run(p, decimal(0, 0), decimal(10, 2)), "values may exceed the declared precision")
+		require.Equal(t, decimal(76, 38), run(p, decimal(0, 0), decimal(76, 38)))
+		require.Equal(t, decimal(50, 0), run(p, decimal(0, 0), decimal(50, 0)))
+		require.Equal(t, decimal(0, 0), run(p, decimal(0, 0), decimal(38, 0)), "a HUGEINT can have 39 digits")
 		require.Equal(t, decimal(38, 9), run(p, decimal(38, 9), decimal(10, 2)))
 		require.Equal(t, decimal(0, 0), run(p, decimal(0, 0), schema.Column{Name: "v", DataType: schema.TypeInt64}))
 	}
