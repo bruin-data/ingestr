@@ -808,7 +808,7 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 			return fmt.Errorf("schema evolution failed: %w", err)
 		}
 		if evolutionPlan != nil && evolutionPlan.FinalSchema != nil {
-			p.keepArrayDecimals(evolutionPlan.FinalSchema, fullSchema)
+			p.keepUnboundedDecimals(evolutionPlan.FinalSchema, fullSchema)
 			destSchema = evolutionPlan.FinalSchema
 		}
 	}
@@ -1201,23 +1201,22 @@ func applyExtractReadSchemaOverrides(tableSchema *schema.TableSchema, columnsSpe
 	return nil
 }
 
-// keepArrayDecimals gives unbounded numeric[] target columns the source's
-// element type for staging. Without a precision they would be staged as
-// DECIMAL(38,0)[], which drops every decimal.
-func (p *Pipeline) keepArrayDecimals(final, sourceSchema *schema.TableSchema) {
-	if p.decimalLoss == nil || final == nil || sourceSchema == nil {
+// keepUnboundedDecimals gives target columns without a decimal precision the
+// source's precision and scale for staging. Otherwise they would be staged as
+// DECIMAL(38,0), which drops every decimal. Arrays are only covered for sources
+// that report rounding.
+func (p *Pipeline) keepUnboundedDecimals(final, sourceSchema *schema.TableSchema) {
+	if final == nil || sourceSchema == nil {
 		return
-	}
-	isDecimalArray := func(col schema.Column) bool {
-		return col.DataType == schema.TypeArray && col.ArrayType == schema.TypeDecimal
 	}
 	for i := range final.Columns {
 		col := &final.Columns[i]
-		if !isDecimalArray(*col) || col.Precision > 0 {
+		isArray := p.decimalLoss != nil && col.DataType == schema.TypeArray && col.ArrayType == schema.TypeDecimal
+		if col.Precision > 0 || (col.DataType != schema.TypeDecimal && !isArray) {
 			continue
 		}
 		for _, src := range sourceSchema.Columns {
-			if strings.EqualFold(src.Name, col.Name) && isDecimalArray(src) {
+			if strings.EqualFold(src.Name, col.Name) && src.DataType == col.DataType && src.ArrayType == col.ArrayType {
 				col.Precision, col.Scale = src.Precision, src.Scale
 			}
 		}
@@ -1988,7 +1987,7 @@ func (p *Pipeline) runMultiTable(ctx context.Context, src source.MultiTableSourc
 			}
 			if plan != nil {
 				evolutionPlans[table.Name] = plan
-				p.keepArrayDecimals(plan.FinalSchema, table.Schema)
+				p.keepUnboundedDecimals(plan.FinalSchema, table.Schema)
 				p.warnNarrowDecimalColumns(table, plan.FinalSchema)
 			}
 		}

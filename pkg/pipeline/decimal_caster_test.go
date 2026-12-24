@@ -69,17 +69,25 @@ func TestWarnNarrowDecimalColumns(t *testing.T) {
 	}
 }
 
-func TestKeepArrayDecimals(t *testing.T) {
+func TestKeepUnboundedDecimals(t *testing.T) {
 	list := func(precision, scale int) schema.Column {
 		return schema.Column{Name: "v", DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: precision, Scale: scale}
 	}
-	run := func(p *Pipeline, existing schema.Column) schema.Column {
+	decimal := func(precision, scale int) schema.Column {
+		return schema.Column{Name: "v", DataType: schema.TypeDecimal, Precision: precision, Scale: scale}
+	}
+	run := func(p *Pipeline, existing, source schema.Column) schema.Column {
 		final := &schema.TableSchema{Columns: []schema.Column{existing}}
-		p.keepArrayDecimals(final, &schema.TableSchema{Columns: []schema.Column{list(38, 18)}})
+		p.keepUnboundedDecimals(final, &schema.TableSchema{Columns: []schema.Column{source}})
 		return final.Columns[0]
 	}
 	checked := &Pipeline{decimalLoss: numericguard.NewDestinationLoss(false)}
-	require.Equal(t, list(38, 18), run(checked, list(0, 0)))
-	require.Equal(t, list(38, 9), run(checked, list(38, 9)))
-	require.Equal(t, list(0, 0), run(&Pipeline{}, list(0, 0)), "other sources keep their behaviour")
+	require.Equal(t, list(38, 18), run(checked, list(0, 0), list(38, 18)))
+	require.Equal(t, list(38, 9), run(checked, list(38, 9), list(38, 18)))
+	require.Equal(t, list(0, 0), run(&Pipeline{}, list(0, 0), list(38, 18)), "arrays of other sources keep their behaviour")
+	for _, p := range []*Pipeline{checked, {}} {
+		require.Equal(t, decimal(10, 2), run(p, decimal(0, 0), decimal(10, 2)))
+		require.Equal(t, decimal(38, 9), run(p, decimal(38, 9), decimal(10, 2)))
+		require.Equal(t, decimal(0, 0), run(p, decimal(0, 0), schema.Column{Name: "v", DataType: schema.TypeInt64}))
+	}
 }
