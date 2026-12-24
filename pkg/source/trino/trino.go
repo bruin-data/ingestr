@@ -286,10 +286,26 @@ func quoteIdentifier(name string) string {
 	return fmt.Sprintf(`"%s"`, strings.ReplaceAll(name, `"`, `""`))
 }
 
+// selectExpression keeps values exact around clock changes. Trino leaves the
+// offset out of values in a named zone, so the repeated hour is ambiguous unless
+// they are sent in UTC. trino-go-client parses DATE and TIMESTAMP in the zone of
+// this machine, which moves times its clock skips, so those are read as text.
+func selectExpression(col schema.Column) string {
+	name := quoteIdentifier(col.Name)
+	switch col.DataType {
+	case schema.TypeTimestampTZ:
+		return fmt.Sprintf("%s AT TIME ZONE 'UTC' AS %s", name, name)
+	case schema.TypeDate, schema.TypeTimestamp:
+		return fmt.Sprintf("CAST(%s AS VARCHAR) AS %s", name, name)
+	default:
+		return name
+	}
+}
+
 func (s *TrinoSource) buildSelectQuery(table string, columns []schema.Column, opts source.ReadOptions) string {
 	colNames := make([]string, len(columns))
 	for i, col := range columns {
-		colNames[i] = quoteIdentifier(col.Name)
+		colNames[i] = selectExpression(col)
 	}
 
 	catalog, schemaName, tableName := s.parseTableName(table)
@@ -457,6 +473,15 @@ func rowsToArrowRecordBatch(rows *sql.Rows, arrowSchema *arrow.Schema, columns [
 
 func convertValue(val interface{}, col schema.Column) (interface{}, error) {
 	switch v := val.(type) {
+	case string:
+		// Table reads select these as text (selectExpression).
+		switch col.DataType {
+		case schema.TypeDate:
+			return time.Parse(time.DateOnly, v)
+		case schema.TypeTimestamp:
+			return time.Parse(time.DateTime, v)
+		}
+		return v, nil
 	case []byte:
 		return string(v), nil
 	case time.Time:
