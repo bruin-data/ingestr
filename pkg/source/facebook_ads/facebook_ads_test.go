@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -667,6 +668,140 @@ func TestReadAdCreatives_UsesBatchAPI(t *testing.T) {
 
 	assert.Equal(t, 2, batchCalls, "null batch item should retry the batch")
 	assert.Equal(t, []string{`"c1"`, `"c2"`}, ids)
+}
+
+func TestPaginationContinuesAfterEmptyPageWithNext(t *testing.T) {
+	writePage := func(w http.ResponseWriter, data []map[string]interface{}, next, after string) {
+		w.Header().Set("Content-Type", "application/json")
+		payload := map[string]interface{}{"data": data}
+		if next != "" {
+			payload["paging"] = map[string]interface{}{
+				"cursors": map[string]interface{}{"after": after},
+				"next":    next,
+			}
+		}
+		_ = json.NewEncoder(w).Encode(payload)
+	}
+
+	countRows := func(t *testing.T, results <-chan source.RecordBatchResult) int64 {
+		t.Helper()
+		var total int64
+		for res := range results {
+			require.NoError(t, res.Err)
+			total += res.Batch.NumRows()
+			res.Batch.Release()
+		}
+		return total
+	}
+
+	t.Run("campaigns", func(t *testing.T) {
+		var afters []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.Equal(t, "/act_1/campaigns", r.URL.Path)
+			after := r.URL.Query().Get("after")
+			afters = append(afters, after)
+			if after == "" {
+				writePage(w, []map[string]interface{}{}, "https://graph.facebook.com/v21.0/act_1/campaigns?after=cursor2", "cursor2")
+				return
+			}
+			writePage(w, []map[string]interface{}{
+				{"id": "1", "name": "one"},
+				{"id": "2", "name": "two"},
+			}, "", "")
+		}))
+		defer srv.Close()
+
+		s := &FacebookAdsSource{client: httpclient.New(httpclient.WithBaseURL(srv.URL), httpclient.WithDisableRetry())}
+		results, err := s.read(context.Background(), "campaigns", []string{"act_1"}, source.ReadOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), countRows(t, results))
+		assert.Equal(t, []string{"", "cursor2"}, afters)
+	})
+
+	t.Run("ad_creatives", func(t *testing.T) {
+		var afters []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/act_1/ads" {
+				after := r.URL.Query().Get("after")
+				afters = append(afters, after)
+				if after == "" {
+					writePage(w, []map[string]interface{}{}, "https://graph.facebook.com/v21.0/act_1/ads?after=cursor2", "cursor2")
+					return
+				}
+				writePage(w, []map[string]interface{}{
+					{"creative": map[string]interface{}{"id": "c1"}},
+				}, "", "")
+				return
+			}
+			require.Equal(t, http.MethodPost, r.Method)
+			require.Equal(t, "/", r.URL.Path)
+			_ = json.NewEncoder(w).Encode([]map[string]interface{}{
+				{"code": 200, "body": `{"id":"c1","name":"first"}`},
+			})
+		}))
+		defer srv.Close()
+
+		s := &FacebookAdsSource{client: httpclient.New(httpclient.WithBaseURL(srv.URL), httpclient.WithDisableRetry())}
+		results, err := s.read(context.Background(), "ad_creatives", []string{"act_1"}, source.ReadOptions{})
+		require.NoError(t, err)
+		var ids []string
+		for res := range results {
+			require.NoError(t, res.Err)
+			col := res.Batch.Column(int(res.Batch.Schema().FieldIndices("id")[0]))
+			for i := 0; i < col.Len(); i++ {
+				ids = append(ids, fmt.Sprint(col.GetOneForMarshal(i)))
+			}
+			res.Batch.Release()
+		}
+		assert.Equal(t, []string{`"c1"`}, ids)
+		assert.Equal(t, []string{"", "cursor2"}, afters)
+	})
+
+	t.Run("leads", func(t *testing.T) {
+		var mu sync.Mutex
+		afters := map[string][]string{}
+		record := func(path, after string) {
+			mu.Lock()
+			defer mu.Unlock()
+			afters[path] = append(afters[path], after)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			after := r.URL.Query().Get("after")
+			record(r.URL.Path, after)
+			switch r.URL.Path {
+			case "/act_1/campaigns":
+				if after == "" {
+					writePage(w, []map[string]interface{}{}, "https://graph.facebook.com/v21.0/act_1/campaigns?after=cursor2", "cursor2")
+					return
+				}
+				writePage(w, []map[string]interface{}{{"id": "camp1", "objective": "OUTCOME_LEADS"}}, "", "")
+			case "/act_1/ads":
+				if after == "" {
+					writePage(w, []map[string]interface{}{}, "https://graph.facebook.com/v21.0/act_1/ads?after=cursor2", "cursor2")
+					return
+				}
+				writePage(w, []map[string]interface{}{{"id": "ad1"}}, "", "")
+			case "/ad1/leads":
+				if after == "" {
+					writePage(w, []map[string]interface{}{}, "https://graph.facebook.com/v21.0/ad1/leads?after=cursor2", "cursor2")
+					return
+				}
+				writePage(w, []map[string]interface{}{{"id": "lead1"}}, "", "")
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		s := &FacebookAdsSource{client: httpclient.New(httpclient.WithBaseURL(srv.URL), httpclient.WithDisableRetry())}
+		results, err := s.read(context.Background(), "leads", []string{"act_1"}, source.ReadOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), countRows(t, results))
+		assert.Equal(t, []string{"", "cursor2"}, afters["/act_1/campaigns"])
+		assert.Equal(t, []string{"", "cursor2"}, afters["/act_1/ads"])
+		assert.Equal(t, []string{"", "cursor2"}, afters["/ad1/leads"])
+	})
 }
 
 func TestParseCreativeBatch_ItemError(t *testing.T) {
