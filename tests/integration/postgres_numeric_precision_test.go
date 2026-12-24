@@ -217,6 +217,8 @@ func TestPostgresNumericPrecision(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "out.duckdb")
 			require.NoError(t, load(t, path, table, wide, nil), table)
 			assert.Equal(t, []string{want}, duckDBTextRows(t, path, values), table)
+			require.NoError(t, load(t, path, table, "v:decimal,a:decimal", nil), table)
+			assert.Equal(t, []string{"1.230000000 DECIMAL(38,9) [1.230000000, NULL] DECIMAL(38,9)[]"}, duckDBTextRows(t, path, values), table)
 		}
 
 		t.Cleanup(func() {
@@ -367,6 +369,32 @@ func TestPostgresNumericPrecision(t *testing.T) {
 		require.Len(t, tables, 1)
 		assert.Equal(t, []string{"[1.500000000] DECIMAL(38,9)[]", "[0.123456789] DECIMAL(38,9)[]"},
 			duckDBTextRows(t, path, `SELECT a::VARCHAR || ' ' || typeof(a) FROM main."`+tables[0]+`" ORDER BY id`))
+	})
+
+	t.Run("cdc multiple tables create the overridden decimal", func(t *testing.T) {
+		exec(t, `CREATE TABLE multi_typed (id int PRIMARY KEY, v numeric(20,12), u numeric); INSERT INTO multi_typed VALUES (1, 1.123456789012, 1.123456789012345678);
+			CREATE PUBLICATION multi_typed_pub FOR TABLE multi_typed;`)
+		for columns, want := range map[string]string{
+			"v:decimal(38,18),u:decimal(38,18)": "1.123456789012000000 DECIMAL(38,18) 1.123456789012345678 DECIMAL(38,18)",
+			"v:decimal(12,4),u:decimal(12,4)":   "1.1235 DECIMAL(12,4) 1.1235 DECIMAL(12,4)",
+		} {
+			path := filepath.Join(t.TempDir(), "multi.duckdb")
+			run := func() error {
+				return load(t, path, "", columns, func(cfg *config.IngestConfig) {
+					cfg.SourceURI = "postgres+cdc://" + strings.TrimPrefix(sourceURI, "postgres://") + "&publication=multi_typed_pub&dest_schema=main"
+					cfg.SourceTables = []string{"public.multi_typed"}
+					cfg.DestTable = ""
+					cfg.IncrementalStrategy = config.StrategyMerge
+				})
+			}
+			require.NoError(t, run())
+			exec(t, `INSERT INTO multi_typed VALUES (2, 1.123456789012, 1.123456789012345678)`)
+			require.NoError(t, run())
+			tables := duckDBTextRows(t, path, `SELECT table_name FROM information_schema.tables WHERE table_name LIKE '%multi_typed' AND table_schema = 'main'`)
+			require.Len(t, tables, 1)
+			assert.Equal(t, []string{want, want}, duckDBTextRows(t, path, `SELECT concat_ws(' ', v::VARCHAR, typeof(v), u::VARCHAR, typeof(u)) FROM main."`+tables[0]+`" ORDER BY id`))
+			exec(t, `DELETE FROM multi_typed WHERE id = 2; SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE NOT active`)
+		}
 	})
 
 	t.Run("cdc snapshot of a declared NaN", func(t *testing.T) {

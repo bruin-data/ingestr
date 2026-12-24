@@ -81,16 +81,17 @@ func TestDeclaredNumericRejectsNaN(t *testing.T) {
 		overrides, err := postgres.ParseColumnOverrides(columns, "")
 		require.NoError(t, err)
 		col := declared
-		overrides.ApplyTable(&col)
-		overrides.ApplyRead(&col)
+		overrides.ApplyCDC(&col)
 		return col
 	}
 	for name, decode := range decoders {
 		t.Run(name, func(t *testing.T) {
 			_, err := decode("NaN", declared)
 			require.EqualError(t, err, want)
-			_, err = decode("NaN", override("v:decimal(20,4)"))
-			require.EqualError(t, err, want)
+			wider := override("v:decimal(20,4)")
+			assert.Equal(t, schema.Column{Name: "v", DataType: schema.TypeDecimal, Precision: 20, Scale: 4, NumericCheck: schema.NumericOverridden}, wider)
+			_, err = decode("NaN", wider)
+			require.ErrorContains(t, err, "NaN cannot be stored as DECIMAL(20,4)")
 			_, err = decode("19.90", declared)
 			require.NoError(t, err)
 

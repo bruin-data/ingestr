@@ -121,6 +121,17 @@ func (o ColumnOverrides) ApplyRead(col *schema.Column) {
 	col.NumericCheck = schema.NumericOverriddenDeclared
 }
 
+// ApplyCDC applies --columns to a CDC column. Multi-table loads create the
+// target from this schema, so decimal overrides must already be in it.
+func (o ColumnOverrides) ApplyCDC(col *schema.Column) {
+	o.ApplyTable(col)
+	if override, ok := o.get(col.Name); ok && col.NumericCheck == schema.NumericCastChecked && override.DataType == schema.TypeDecimal {
+		applyNumericOverride(col, override)
+		return
+	}
+	o.ApplyRead(col)
+}
+
 func applyNumericOverride(col *schema.Column, override schemaevolution.ColumnOverride) {
 	switch override.DataType {
 	case schema.TypeString:
@@ -128,6 +139,9 @@ func applyNumericOverride(col *schema.Column, override schemaevolution.ColumnOve
 	case schema.TypeDecimal:
 		if col.DataType == schema.TypeArray {
 			col.ArrayType = schema.TypeDecimal
+		}
+		if col.Precision == 0 {
+			col.Precision, col.Scale = defaultNumericPrecision, defaultNumericScale
 		}
 		*col = override.ApplyToColumn(*col)
 	case schema.TypeFloat32, schema.TypeFloat64:
