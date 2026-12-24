@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -572,8 +573,8 @@ func (s *StripeSource) readTableFromEvents(ctx context.Context, tableName, event
 	tc := tables[tableName]
 	config.Debug("[STRIPE] Reading %s from events (type filter: %s)", tableName, eventTypeFilter)
 
-	fetchCtx, cancelFetch := context.WithCancel(ctx)
-	defer cancelFetch()
+	fetchCtx, cancelFetch := context.WithCancelCause(ctx)
+	defer cancelFetch(nil)
 
 	params := &stripe.EventListParams{}
 	params.Context = fetchCtx
@@ -600,6 +601,10 @@ func (s *StripeSource) readTableFromEvents(ctx context.Context, tableName, event
 			for id := range objectIDs {
 				obj, err := s.fetchObjectByID(fetchCtx, tableName, id)
 				if err != nil {
+					if !isUnreadableObjectErr(err) {
+						cancelFetch(fmt.Errorf("failed to fetch %s %s: %w", tableName, id, err))
+						return
+					}
 					config.Debug("[STRIPE] Failed to fetch %s %s: %v (skipping)", tableName, id, err)
 					continue
 				}
@@ -681,7 +686,7 @@ func (s *StripeSource) readTableFromEvents(ctx context.Context, tableName, event
 			return nil
 		case <-fetchCtx.Done():
 			record.Release()
-			return fetchCtx.Err()
+			return context.Cause(fetchCtx)
 		}
 	}
 
@@ -690,7 +695,7 @@ func (s *StripeSource) readTableFromEvents(ctx context.Context, tableName, event
 			rowBytes := arrowconv.RowBytes(obj)
 			if len(items) > 0 && accBytes+rowBytes > opts.MaxBatchBytes {
 				if err := flush(); err != nil {
-					cancelFetch()
+					cancelFetch(nil)
 					return err
 				}
 			}
@@ -702,12 +707,12 @@ func (s *StripeSource) readTableFromEvents(ctx context.Context, tableName, event
 		reachedLimit := opts.Limit > 0 && totalSent >= opts.Limit
 		if len(items) >= batchSize || reachedLimit {
 			if err := flush(); err != nil {
-				cancelFetch()
+				cancelFetch(nil)
 				return err
 			}
 		}
 		if reachedLimit {
-			cancelFetch()
+			cancelFetch(nil)
 			for range objects {
 			}
 			changedCount := <-changedCountCh
@@ -716,8 +721,8 @@ func (s *StripeSource) readTableFromEvents(ctx context.Context, tableName, event
 		}
 	}
 
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if fetchCtx.Err() != nil {
+		return context.Cause(fetchCtx)
 	}
 
 	if err := flush(); err != nil {
@@ -736,6 +741,22 @@ func (s *StripeSource) readTableFromEvents(ctx context.Context, tableName, event
 	}
 	config.Debug("[STRIPE] Total %d %s records re-fetched from %d changed IDs", totalSent, tableName, changedCount)
 	return nil
+}
+
+// isUnreadableObjectErr reports whether Stripe answered that this one object cannot
+// be read, for example because it was deleted after the event. Other errors (network,
+// rate limit, server, invalid key) say nothing about the object and must fail the load.
+func isUnreadableObjectErr(err error) bool {
+	var se *stripe.Error
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.HTTPStatusCode {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *StripeSource) fetchObjectByID(ctx context.Context, tableName, id string) (map[string]interface{}, error) {
@@ -1533,9 +1554,18 @@ func (s *StripeSource) readPaymentRecords(ctx context.Context, opts source.ReadO
 
 				pr, err := fetchPaymentRecord(fetchCtx, id)
 				if err != nil {
-					if fetchCtx.Err() == nil {
-						config.Debug("[STRIPE] Skipping payment_record for payment_intent %s: %v", id, err)
+					if fetchCtx.Err() != nil {
+						return
 					}
+					if !isUnreadableObjectErr(err) {
+						select {
+						case errChan <- fmt.Errorf("failed to fetch payment_record %s: %w", id, err):
+						default:
+						}
+						cancelFetch()
+						return
+					}
+					config.Debug("[STRIPE] Skipping payment_record for payment_intent %s: %v", id, err)
 					return
 				}
 
@@ -1625,12 +1655,12 @@ func (s *StripeSource) readPaymentRecords(ctx context.Context, opts source.ReadO
 
 func fetchPaymentRecord(ctx context.Context, id string) (map[string]interface{}, error) {
 	path := fmt.Sprintf("/v1/payment_records/%s", id)
-	params := &stripe.RawParams{Params: stripe.Params{Context: ctx}}
-	resp, err := stripe.RawRequest(http.MethodGet, path, "", params)
-	if err != nil {
+	// stripe.RawRequest panics when the connection fails or the context is cancelled.
+	var obj stripe.APIResource
+	if err := stripe.GetBackend(stripe.APIBackend).Call(http.MethodGet, path, stripe.Key, &stripe.Params{Context: ctx}, &obj); err != nil {
 		return nil, err
 	}
-	return parseRawResponse(resp.RawJSON)
+	return parseRawResponse(obj.LastResponse.RawJSON)
 }
 
 func (s *StripeSource) readPaymentLinks(ctx context.Context, opts source.ReadOptions, batchSize int, intervalStart, intervalEnd *time.Time, results chan<- source.RecordBatchResult) error {
