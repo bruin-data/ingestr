@@ -668,7 +668,7 @@ func (s *GoogleSearchConsoleSource) querySearchAnalytics(ctx context.Context, si
 	if err != nil {
 		return nil, err
 	}
-	defer httpResp.Body.Close()
+	defer func() { _ = httpResp.Body.Close() }()
 	respBody, err := io.ReadAll(io.LimitReader(httpResp.Body, 256<<20))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read search analytics response: %w", err)
