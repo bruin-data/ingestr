@@ -60,18 +60,17 @@ func TestBuildCDCMergeSQL_UnchangedCols(t *testing.T) {
 	}
 
 	got := d.buildCDCMergeSQL(opts, []bool{false}, map[string]bool{"config_data": true, "o'name": true, "id": true, "_cdc_lsn": true}, "")
-	require.Contains(t, got, `TRY(CAST(json_parse(lower(COALESCE(NULLIF(s."_cdc_unchanged_cols", ''), '[]'))) AS ARRAY(VARCHAR))) AS "__ingestr_unchanged_arr" FROM "iceberg"."_bruin_staging"."orders_stage" AS s LEFT JOIN "iceberg"."analytics"."orders" AS t ON t."id" = s."id" WHERE t."_cdc_lsn" IS NULL OR s."_cdc_lsn" >= t."_cdc_lsn") AS _changes`)
-	require.Contains(t, got, `max_by(ROW("CONFIG_DATA"), COALESCE("_cdc_lsn", '')) FILTER (WHERE "_cdc_deleted" = false AND NOT COALESCE(contains("__ingestr_unchanged_arr", 'config_data'), false)) AS "__ingestr_v_0"`)
+	require.Contains(t, got, `TRY(CAST(json_parse(lower(COALESCE(NULLIF(s."_cdc_unchanged_cols", ''), '[]'))) AS ARRAY(VARCHAR))) AS "__ingestr_unchanged_arr" FROM "iceberg"."_bruin_staging"."orders_stage" AS s) AS _changes`)
+	require.Equal(t, 1, strings.Count(got, `"iceberg"."analytics"."orders"`))
+	require.Contains(t, got, `max_by(ROW("CONFIG_DATA", COALESCE("_cdc_lsn", '')), COALESCE("_cdc_lsn", '')) FILTER (WHERE "_cdc_deleted" = false AND NOT COALESCE(contains("__ingestr_unchanged_arr", 'config_data'), false)) AS "__ingestr_v_0"`)
 	require.Contains(t, got, `NOT COALESCE(contains("__ingestr_unchanged_arr", 'o''name'), false)`)
-	require.Contains(t, got, `"__ingestr_v_0"[1] AS "CONFIG_DATA", "__ingestr_v_0" IS NOT NULL AS "__ingestr_mat_1"`)
+	require.Contains(t, got, `"__ingestr_v_0"[1] AS "CONFIG_DATA", "__ingestr_v_0"[2] AS "__ingestr_lsn_1"`)
 	require.Contains(t, got, `max_by(ROW("_cdc_lsn", "qty"), COALESCE("_cdc_lsn", ''))`)
-	require.Contains(t, got, `UPDATE SET "CONFIG_DATA" = CASE WHEN s."__ingestr_mat_1" THEN s."CONFIG_DATA" ELSE t."CONFIG_DATA" END, "o'name" = CASE WHEN s."__ingestr_mat_2" THEN s."o'name" ELSE t."o'name" END, "qty" = s."qty", "_cdc_lsn" = s."_cdc_lsn"`)
+	require.Contains(t, got, `UPDATE SET "CONFIG_DATA" = CASE WHEN s."__ingestr_lsn_1" >= COALESCE(t."_cdc_lsn", '') THEN s."CONFIG_DATA" ELSE t."CONFIG_DATA" END, "o'name" = CASE WHEN s."__ingestr_lsn_2" >= COALESCE(t."_cdc_lsn", '') THEN s."o'name" ELSE t."o'name" END, "qty" = s."qty", "_cdc_lsn" = s."_cdc_lsn"`)
 	require.Equal(t, 2, strings.Count(got, `WHEN MATCHED AND (t."id" > 0) AND (t."_cdc_lsn" IS NULL`))
 	require.Contains(t, got, `INSERT ("id", "CONFIG_DATA", "o'name", "qty", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at") VALUES`)
 
-	// Without a change that left out a column, the target is only read by the MERGE itself.
 	got = d.buildCDCMergeSQL(opts, []bool{false}, nil, "")
-	require.NotContains(t, got, "JOIN")
 	require.NotContains(t, got, "_cdc_unchanged_cols")
 	require.Contains(t, got, `UPDATE SET "CONFIG_DATA" = s."CONFIG_DATA", "o'name" = s."o'name", "qty" = s."qty"`)
 }
@@ -90,10 +89,10 @@ func TestBuildCDCMergeSQL_HardDelete(t *testing.T) {
 	}, []bool{true, false}, map[string]bool{"payload": true}, "")
 
 	const on = ` ON IF(t."tenant" IS NULL, ARRAY[], ARRAY[t."tenant"]) = IF(s."tenant" IS NULL, ARRAY[], ARRAY[s."tenant"]) AND t."tenant" IS NOT DISTINCT FROM s."tenant" AND t."id" = s."id"`
-	require.Equal(t, 2, strings.Count(strings.ReplaceAll(got, "\n", " "), on))
+	require.Equal(t, 1, strings.Count(strings.ReplaceAll(got, "\n", " "), on))
 	require.Contains(t, got, `GROUP BY "tenant", "id"`)
 	require.Contains(t, got, "WHEN MATCHED AND (t.\"tenant\" = 'acme') AND s.\"_cdc_deleted\" = true AND (t.\"_cdc_lsn\" IS NULL OR s.\"_cdc_lsn\" >= t.\"_cdc_lsn\") THEN\n  DELETE")
-	require.Contains(t, got, "WHEN MATCHED AND (t.\"tenant\" = 'acme') AND s.\"_cdc_deleted\" = false AND (t.\"_cdc_lsn\" IS NULL OR s.\"_cdc_lsn\" > t.\"_cdc_lsn\") THEN\n  UPDATE SET \"payload\" = CASE WHEN s.\"__ingestr_mat_2\" THEN s.\"payload\" ELSE t.\"payload\" END, \"_cdc_lsn\" = s.\"_cdc_lsn\", \"_cdc_deleted\" = s.\"_cdc_deleted\", \"_cdc_synced_at\" = s.\"_cdc_synced_at\"")
+	require.Contains(t, got, "WHEN MATCHED AND (t.\"tenant\" = 'acme') AND s.\"_cdc_deleted\" = false AND (t.\"_cdc_lsn\" IS NULL OR s.\"_cdc_lsn\" > t.\"_cdc_lsn\") THEN\n  UPDATE SET \"payload\" = CASE WHEN s.\"__ingestr_lsn_2\" >= COALESCE(t.\"_cdc_lsn\", '') THEN s.\"payload\" ELSE t.\"payload\" END, \"_cdc_lsn\" = s.\"_cdc_lsn\", \"_cdc_deleted\" = s.\"_cdc_deleted\", \"_cdc_synced_at\" = s.\"_cdc_synced_at\"")
 	require.Contains(t, got, "WHEN NOT MATCHED AND s.\"_cdc_deleted\" = false THEN\n  INSERT (\"tenant\", \"id\", \"payload\", \"_cdc_lsn\", \"_cdc_deleted\", \"_cdc_synced_at\") VALUES (s.\"tenant\", s.\"id\", s.\"payload\", s.\"_cdc_lsn\", s.\"_cdc_deleted\", s.\"_cdc_synced_at\")")
 }
 
@@ -276,6 +275,30 @@ func TestMergeCDC_Errors(t *testing.T) {
 			Columns:      []string{"id", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at"},
 		})
 		require.ErrorIs(t, err, source.ErrConnectorLeaseLost)
+	})
+
+	t.Run("target lock lost while the staged changes are checked", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+
+		expectStagedNullKeyCheck(mock)
+		mock.ExpectQuery("SELECT DISTINCT u.name FROM").WillReturnRows(sqlmock.NewRows([]string{"name"}))
+		errLost := errors.New("target lock lost")
+		err = d.mergeCDCLocked(t.Context(), destination.MergeOptions{
+			TargetTable:  "orders",
+			StagingTable: "stage",
+			PrimaryKeys:  []string{"id"},
+			Columns:      []string{"id", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at", "_cdc_unchanged_cols"},
+		}, "", func() error {
+			if mock.ExpectationsWereMet() == nil {
+				return errLost
+			}
+			return nil
+		})
+		require.ErrorIs(t, err, errLost)
 	})
 
 	t.Run("incarnation changed before merge", func(t *testing.T) {

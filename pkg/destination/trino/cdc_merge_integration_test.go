@@ -146,6 +146,29 @@ func TestTrinoCDCMergeNullKeys(t *testing.T) {
 	}
 }
 
+func TestTrinoCDCMergeKeepsNewerCopies(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping Trino integration test in short mode")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	dest, _ := connectIcebergForCDC(t, ctx, "cdc_copies")
+
+	// Older versions added a row with a NULL key again on every run, so its copies can have different LSNs.
+	require.NoError(t, dest.Exec(ctx, "CREATE TABLE cdc_copies.target (id BIGINT, val VARCHAR, note VARCHAR, "+cdcMetaDDL+")"))
+	require.NoError(t, dest.Exec(ctx, "INSERT INTO cdc_copies.target VALUES (NULL, 'v1', 'n1', '010', false, CURRENT_TIMESTAMP), (NULL, 'v3', 'n3', '030', false, CURRENT_TIMESTAMP)"))
+	require.NoError(t, dest.Exec(ctx, "CREATE TABLE cdc_copies.stage (id BIGINT, val VARCHAR, note VARCHAR, "+cdcMetaDDL+`, "_cdc_unchanged_cols" VARCHAR)`))
+	require.NoError(t, dest.Exec(ctx, "INSERT INTO cdc_copies.stage VALUES (NULL, 'v2', 'n2', '020', false, CURRENT_TIMESTAMP, '[]'), (NULL, 'v4', NULL, '040', false, CURRENT_TIMESTAMP, '[\"note\"]')"))
+	require.NoError(t, dest.MergeTable(ctx, destination.MergeOptions{
+		TargetTable:  "cdc_copies.target",
+		StagingTable: "cdc_copies.stage",
+		PrimaryKeys:  []string{"id"},
+		Columns:      append([]string{"id", "val", "note"}, destination.CDCMetadataColumns()...),
+	}))
+	require.Equal(t, []string{"v4|n2|040", "v4|n3|040"}, queryStrings(t, ctx, dest,
+		`SELECT concat_ws('|', val, note, "_cdc_lsn") AS r FROM cdc_copies.target ORDER BY r`))
+}
+
 func queryStrings(t *testing.T, ctx context.Context, dest *TrinoDestination, query string) []string {
 	t.Helper()
 	rows, err := dest.db.QueryContext(ctx, query)

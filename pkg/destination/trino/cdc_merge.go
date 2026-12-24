@@ -65,15 +65,6 @@ func (d *TrinoDestination) mergeCDCLocked(
 	incarnationPred string,
 	verifyLocks func() error,
 ) error {
-	if err := source.ConnectorLeaseLoss(ctx); err != nil {
-		return err
-	}
-	if verifyLocks != nil {
-		if err := verifyLocks(); err != nil {
-			return err
-		}
-	}
-
 	startMerge := time.Now()
 	stagingFQN := qualifyTrinoTable(d.parseTableName(opts.StagingTable))
 	nullKeys, err := d.stagedNullKeys(ctx, stagingFQN, opts.PrimaryKeys)
@@ -87,8 +78,16 @@ func (d *TrinoDestination) mergeCDCLocked(
 		}
 	}
 	mergeSQL := d.buildCDCMergeSQL(opts, nullKeys, unchangedCols, incarnationPred)
-	config.Debug("[TRINO CDC MERGE] Executing: %s", mergeSQL)
 
+	if err := source.ConnectorLeaseLoss(ctx); err != nil {
+		return err
+	}
+	if verifyLocks != nil {
+		if err := verifyLocks(); err != nil {
+			return err
+		}
+	}
+	config.Debug("[TRINO CDC MERGE] Executing: %s", mergeSQL)
 	if _, err := d.db.ExecContext(ctx, mergeSQL); err != nil {
 		config.LogFailedQuery(mergeSQL, err)
 		return fmt.Errorf("failed to execute Trino CDC merge: %w", err)
@@ -158,9 +157,12 @@ func (d *TrinoDestination) buildCDCMergeSQL(opts destination.MergeOptions, nullK
 	}
 	onCondition := strings.Join(onConditions, " AND ")
 
+	lsnCol := quoteIdentifier(destination.CDCLSNColumn)
+	deletedCol := quoteIdentifier(destination.CDCDeletedColumn)
+	syncedAtCol := quoteIdentifier(destination.CDCSyncedAtColumn)
 	hasActiveCol := uniqueTrinoAlias("__ingestr_has_active", opts.Columns)
 	activeLSNCol := uniqueTrinoAlias("__ingestr_active_lsn", opts.Columns)
-	materializedCols := make(map[string]string, len(unchangedCols))
+	valueLSNCols := make(map[string]string, len(unchangedCols))
 	var updateSets, dataCols []string
 	insertCols := make([]string, len(destColumns))
 	insertVals := make([]string, len(destColumns))
@@ -174,18 +176,15 @@ func (d *TrinoDestination) buildCDCMergeSQL(opts destination.MergeOptions, nullK
 		if !destination.IsCDCColumn(col) {
 			dataCols = append(dataCols, col)
 			if unchangedCols[strings.ToLower(col)] {
-				materialized := uniqueTrinoAlias(fmt.Sprintf("__ingestr_mat_%d", i), opts.Columns)
-				materializedCols[col] = materialized
-				updateSets = append(updateSets, fmt.Sprintf("%s = CASE WHEN s.%s THEN s.%s ELSE t.%s END", q, materialized, q, q))
+				valueLSN := uniqueTrinoAlias(fmt.Sprintf("__ingestr_lsn_%d", i), opts.Columns)
+				valueLSNCols[col] = valueLSN
+				updateSets = append(updateSets, fmt.Sprintf("%s = CASE WHEN s.%s >= COALESCE(t.%s, '') THEN s.%s ELSE t.%s END", q, valueLSN, lsnCol, q, q))
 				continue
 			}
 		}
 		updateSets = append(updateSets, fmt.Sprintf("%s = s.%s", q, q))
 	}
 
-	lsnCol := quoteIdentifier(destination.CDCLSNColumn)
-	deletedCol := quoteIdentifier(destination.CDCDeletedColumn)
-	syncedAtCol := quoteIdentifier(destination.CDCSyncedAtColumn)
 	whenMatched := "WHEN MATCHED AND "
 	if pred := strings.TrimSpace(opts.IncrementalPredicate); pred != "" {
 		whenMatched += "(" + pred + ") AND "
@@ -193,12 +192,12 @@ func (d *TrinoDestination) buildCDCMergeSQL(opts destination.MergeOptions, nullK
 
 	stagingFQN := qualifyTrinoTable(d.parseTableName(opts.StagingTable))
 	var latestChanges string
-	if opts.CDCHardDelete && len(materializedCols) == 0 {
+	if opts.CDCHardDelete && len(valueLSNCols) == 0 {
 		latestChanges = buildCDCLatestChangeSource(stagingFQN, opts.PrimaryKeys, opts.Columns, incarnationPred)
 	} else {
 		latestChanges = buildCDCMergeSource(
-			stagingFQN, targetFQN, onCondition,
-			opts.PrimaryKeys, opts.Columns, dataCols, materializedCols, hasActiveCol, activeLSNCol, incarnationPred,
+			stagingFQN,
+			opts.PrimaryKeys, opts.Columns, dataCols, valueLSNCols, hasActiveCol, activeLSNCol, incarnationPred,
 		)
 	}
 
@@ -255,16 +254,15 @@ func buildCDCLatestChangeSource(stagingFQN string, primaryKeys, allColumns []str
 }
 
 // buildCDCMergeSource returns one row per key, with the CDC columns of its latest change and the data of its
-// latest change that is not a delete. The columns in materializedCols take the latest value that a change
-// has for them, and a flag tells whether there is one.
+// latest change that is not a delete. The columns in valueLSNCols take the latest value that a change has
+// for them, together with the LSN of that change.
 //
 // All of this is one aggregation: Trino limits the stages of a query, so they must not grow with the number
-// of columns. The flags are computed here because Trino fails to compile a MERGE with a longer expression
-// for each of several hundred columns.
+// of columns.
 func buildCDCMergeSource(
-	stagingFQN, targetFQN, onCondition string,
+	stagingFQN string,
 	primaryKeys, allColumns, dataCols []string,
-	materializedCols map[string]string,
+	valueLSNCols map[string]string,
 	hasActiveCol, activeLSNCol, incarnationPred string,
 ) string {
 	lsnCol := quoteIdentifier(destination.CDCLSNColumn)
@@ -289,7 +287,7 @@ func buildCDCMergeSource(
 	var columnAggregates []string
 	for i, col := range dataCols {
 		q := quoteIdentifier(col)
-		materialized, ok := materializedCols[col]
+		valueLSN, ok := valueLSNCols[col]
 		if !ok {
 			activeCols = append(activeCols, q)
 			selectCols = append(selectCols, fmt.Sprintf("%s[%d] AS %s", active, len(activeCols), q))
@@ -297,22 +295,18 @@ func buildCDCMergeSource(
 		}
 		value := uniqueTrinoAlias(fmt.Sprintf("__ingestr_v_%d", i), allColumns)
 		columnAggregates = append(columnAggregates, fmt.Sprintf(
-			"max_by(ROW(%s), %s) FILTER (WHERE %s = false AND NOT COALESCE(contains(%s, %s), false)) AS %s",
-			q, lsnOrder, deletedCol, unchangedArr, escapeString(strings.ToLower(col)), value,
+			"max_by(ROW(%s, %s), %s) FILTER (WHERE %s = false AND NOT COALESCE(contains(%s, %s), false)) AS %s",
+			q, lsnOrder, lsnOrder, deletedCol, unchangedArr, escapeString(strings.ToLower(col)), value,
 		))
-		selectCols = append(selectCols, fmt.Sprintf("%s[1] AS %s, %s IS NOT NULL AS %s", value, q, value, materialized))
+		selectCols = append(selectCols, fmt.Sprintf("%s[1] AS %s, %s[2] AS %s", value, q, value, valueLSN))
 	}
 
 	changes := stagingFQN
-	if len(materializedCols) > 0 {
-		// A change older than the target must not provide the value of a column that a newer one left out.
+	if len(valueLSNCols) > 0 {
 		stagedCols := slices.Concat(primaryKeys, dataCols, []string{destination.CDCLSNColumn, destination.CDCDeletedColumn, destination.CDCSyncedAtColumn})
-		for i, col := range stagedCols {
-			stagedCols[i] = "s." + quoteIdentifier(col)
-		}
 		changes = fmt.Sprintf(
-			"(SELECT %s, %s AS %s FROM %s AS s LEFT JOIN %s AS t ON %s WHERE t.%s IS NULL OR s.%s >= t.%s) AS _changes",
-			strings.Join(stagedCols, ", "), unchangedColumnsArray("s"), unchangedArr, stagingFQN, targetFQN, onCondition, lsnCol, lsnCol, lsnCol,
+			"(SELECT %s, %s AS %s FROM %s AS s) AS _changes",
+			strings.Join(quoteColumns(stagedCols), ", "), unchangedColumnsArray("s"), unchangedArr, stagingFQN,
 		)
 	}
 	aggregates := append([]string{
