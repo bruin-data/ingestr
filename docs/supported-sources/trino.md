@@ -125,6 +125,15 @@ On catalogs backed by a database such as PostgreSQL, Trino only runs `MERGE` on 
 CALL pg.system.execute(query => 'ALTER TABLE shop.orders ADD PRIMARY KEY (id)')
 ```
 
+### How `scd2` writes versions
+
+`scd2` closes old versions and inserts new ones with a single `MERGE`. On Iceberg that is one commit: queries never see a key without its current version or with two, and a load that fails leaves the table as it was. Run the same command again to finish it. If two loads change the same table at once, Iceberg rejects one of them with a commit conflict. Run that one again.
+
+- **Connectors.** `scd2` needs `MERGE`. Memory tables and ordinary Hive tables don't support it, so the load fails before it changes the target. A PostgreSQL table needs a primary key that includes `_scd_valid_from`, such as `(id, _scd_valid_from)`, because the table holds several versions of each key.
+- **NULL keys.** NULL counts as a key value, as in `merge`.
+- **Duplicate keys.** If a load has several different rows for one key, all of them become current versions, and every later load that still has them closes them and inserts them again. Make sure that `--primary-key` is unique in the source.
+- **Tables written by older versions.** If a failed load left a key without a current version, the next load that has the key inserts one. The time in between stays uncovered. Older versions of ingestr also added a version of rows with a NULL key on every load. These stay in the table as closed versions.
+
 ### Duplicate keys in `replace`
 
 Outside CDC, `replace` with `--primary-key` works on every catalog, including those without `MERGE`. It keeps one row per key: the one with the greatest `--incremental-key`, where NULL counts as lowest, or any of them without an incremental key. NULL counts as a key value here too.
@@ -217,7 +226,7 @@ When the column can't be changed, the load fails with an error that names the co
 
 A source column with a narrower type than the target always loads, and the target keeps its type. The type also stays with `--schema-contract freeze`, which fails the load, and `--schema-contract discard_value`, which stores NULL in the column for the rows of that load.
 
-`--schema-contract discard_row` widens the column with `append` and `merge`, but drops the rows of that load that have a value in it. The next load keeps them. With `scd2`, `delete+insert` and every CDC load, dropping rows would close, delete or miss rows in the target, so the load fails before it changes anything. Run it once with `--schema-contract evolve` to widen the column and keep the rows. Setting the wider type with `--columns` doesn't help, because `discard_row` drops the rows then too.
+`--schema-contract discard_row` widens the column with `append` and `merge`, but drops the rows of that load that have a value in it. The next load keeps them. With `scd2`, `delete+insert` and every CDC load, dropping rows would close, delete or miss rows in the target, so the load fails before it changes anything. Run it once with `--schema-contract evolve` to widen the column and keep the rows. Setting the wider type with `--columns` doesn't help, because `discard_row` drops the rows then too. `scd2` also fails this way when the source has a new column.
 
 ## CDC destination notes
 
