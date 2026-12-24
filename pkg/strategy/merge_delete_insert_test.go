@@ -16,6 +16,7 @@ import (
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/bruin-data/ingestr/pkg/transformer"
+	"github.com/stretchr/testify/require"
 )
 
 func TestMergeStrategy_Validate(t *testing.T) {
@@ -674,4 +675,28 @@ func TestIntervalTracker_Decimal128_MinMax(t *testing.T) {
 	if minF != 1 || maxF != 7 {
 		t.Fatalf("Min/Max = %v/%v, want 1/7", minF, maxF)
 	}
+}
+
+type checkedDestination struct {
+	*fakeDestination
+	checked []destination.DeleteInsertCheckOptions
+}
+
+func (d *checkedDestination) CheckDeleteInsert(_ context.Context, opts destination.DeleteInsertCheckOptions) error {
+	d.checked = append(d.checked, opts)
+	return errors.New("table cannot do it")
+}
+
+func TestDeleteInsertStrategy_ChecksDestinationBeforeAnyWork(t *testing.T) {
+	job, src, dest := minimalJob()
+	job.Config.IncrementalKey = "ID"
+	checked := &checkedDestination{fakeDestination: dest}
+	job.Destination = checked
+
+	require.ErrorContains(t, (&DeleteInsertStrategy{}).Execute(t.Context(), job), "table cannot do it")
+	require.Empty(t, dest.calls)
+	require.False(t, src.readCalled)
+	require.Len(t, checked.checked, 1)
+	require.Equal(t, job.Config.DestTable, checked.checked[0].TargetTable)
+	require.Equal(t, "id", checked.checked[0].IncrementalKey)
 }

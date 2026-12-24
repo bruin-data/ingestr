@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/bruin-data/ingestr/pkg/destination"
-	"github.com/bruin-data/ingestr/pkg/schema"
 )
 
 type recordedTrinoRequest struct {
@@ -26,15 +25,15 @@ type recordedTrinoRequest struct {
 
 func TestDeleteInsertTransactional(t *testing.T) {
 	tests := []struct {
-		name               string
-		failInsert         bool
-		cancelInsert       bool
-		incrementalKeyType schema.DataType
-		intervalStart      interface{}
-		intervalEnd        interface{}
-		primaryKeys        []string
-		wantDelete         string
-		wantSelect         string
+		name          string
+		failInsert    bool
+		cancelInsert  bool
+		keyType       string
+		intervalStart interface{}
+		intervalEnd   interface{}
+		primaryKeys   []string
+		wantDelete    string
+		wantSelect    string
 	}{
 		{name: "commit"},
 		{name: "rollback after insert failure", failInsert: true},
@@ -48,11 +47,11 @@ func TestDeleteInsertTransactional(t *testing.T) {
 			wantSelect: `SELECT "id", "updated_at", "value" FROM (SELECT "id", "updated_at", "value", ROW_NUMBER() OVER (PARTITION BY "id", "value" ORDER BY "updated_at" DESC) AS __bruin_dedup_rn FROM "hive"."stage"."events") AS _numbered WHERE __bruin_dedup_rn = 1`,
 		},
 		{
-			name:               "date incremental key casts bounds",
-			incrementalKeyType: schema.TypeDate,
-			intervalStart:      "2024-01-01",
-			intervalEnd:        "2024-01-02",
-			wantDelete:         `EXECUTE IMMEDIATE 'DELETE FROM "hive"."prod"."events" WHERE "updated_at" >= CAST(? AS DATE) AND "updated_at" <= CAST(? AS DATE)' USING '2024-01-01', '2024-01-02'`,
+			name:          "date incremental key",
+			keyType:       "date",
+			intervalStart: "2024-01-01",
+			intervalEnd:   "2024-01-02",
+			wantDelete:    `DELETE FROM "hive"."prod"."events" WHERE "updated_at" >= DATE '2024-01-01' AND "updated_at" <= DATE '2024-01-02'`,
 		},
 	}
 
@@ -72,6 +71,31 @@ func TestDeleteInsertTransactional(t *testing.T) {
 			)
 			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
+				keyType := tt.keyType
+				if keyType == "" {
+					keyType = "bigint"
+				}
+				varchar := func(name string) string {
+					return fmt.Sprintf(`{"name":%q,"type":"varchar","typeSignature":{"rawType":"varchar","arguments":[]}}`, name)
+				}
+				switch {
+				case strings.Contains(string(body), "information_schema.columns"):
+					_, _ = fmt.Fprintf(w, `{"id":"columns","nextUri":%q,"stats":{"state":"QUEUED"}}`, server.URL+"/columns")
+					return
+				case r.URL.Path == "/columns":
+					_, _ = fmt.Fprintf(w, `{"id":"columns","stats":{"state":"FINISHED"},"columns":[%s,%s,%s],"data":[["updated_at",%q,"YES"]]}`,
+						varchar("column_name"), varchar("data_type"), varchar("is_nullable"), keyType)
+					return
+				case strings.Contains(string(body), "system.metadata.catalogs"):
+					_, _ = fmt.Fprintf(w, `{"id":"connector","nextUri":%q,"stats":{"state":"QUEUED"}}`, server.URL+"/connector")
+					return
+				case r.URL.Path == "/connector":
+					_, _ = fmt.Fprintf(w, `{"id":"connector","stats":{"state":"FINISHED"},"columns":[%s],"data":[["hive"]]}`, varchar("connector_name"))
+					return
+				case strings.HasPrefix(string(body), "EXPLAIN MERGE"):
+					_, _ = io.WriteString(w, `{"id":"explain","stats":{"state":"FAILED"},"error":{"message":"Modifying Hive table rows is only supported for transactional tables","errorName":"NOT_SUPPORTED","errorType":"USER_ERROR"}}`)
+					return
+				}
 				mu.Lock()
 				requestIndex := len(requests)
 				requests = append(requests, recordedTrinoRequest{
@@ -142,14 +166,13 @@ func TestDeleteInsertTransactional(t *testing.T) {
 				primaryKeys = []string{"id"}
 			}
 			err = dest.DeleteInsertTable(callCtx, destination.DeleteInsertOptions{
-				StagingTable:       "stage.events",
-				TargetTable:        "prod.events",
-				IncrementalKey:     "updated_at",
-				IncrementalKeyType: tt.incrementalKeyType,
-				IntervalStart:      intervalStart,
-				IntervalEnd:        intervalEnd,
-				Columns:            []string{"id", "updated_at", "value"},
-				PrimaryKeys:        primaryKeys,
+				StagingTable:   "stage.events",
+				TargetTable:    "prod.events",
+				IncrementalKey: "updated_at",
+				IntervalStart:  intervalStart,
+				IntervalEnd:    intervalEnd,
+				Columns:        []string{"id", "updated_at", "value"},
+				PrimaryKeys:    primaryKeys,
 			})
 			if tt.cancelInsert {
 				if err == nil || !errors.Is(err, context.Canceled) {
@@ -195,7 +218,7 @@ func TestDeleteInsertTransactional(t *testing.T) {
 			}
 			wantDelete := tt.wantDelete
 			if wantDelete == "" {
-				wantDelete = `EXECUTE IMMEDIATE 'DELETE FROM "hive"."prod"."events" WHERE "updated_at" >= ? AND "updated_at" <= ?' USING 10, 20`
+				wantDelete = `DELETE FROM "hive"."prod"."events" WHERE "updated_at" >= BIGINT '10' AND "updated_at" <= BIGINT '20'`
 			}
 			if got[2].body != wantDelete {
 				t.Errorf("delete request body = %q, want %q", got[2].body, wantDelete)

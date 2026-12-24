@@ -99,23 +99,7 @@ ingestr ingest \
 Ingestr creates new tables with `WITH (format_version = 3)` and writes JSON values as `VARIANT`. Existing tables must already use Iceberg format version 3 and their corresponding JSON columns must be `VARIANT`; ingestr does not upgrade tables or columns implicitly.
 
 ## Supported write dispositions
-When using Trino as a destination, ingestr supports `replace`, `append`, `merge`, `delete+insert`, and `scd2`. For `delete+insert`, ingestr starts a Trino `READ WRITE` transaction and rolls it back if either statement fails:
-
-```bash
-ingestr ingest \
-    --source-uri 'postgresql://user:pass@localhost:5432/sourcedb' \
-    --source-table 'public.events' \
-    --dest-uri 'trino://admin@localhost:8080/hive/default' \
-    --dest-table 'default.events' \
-    --incremental-key 'partition_id' \
-    --incremental-strategy 'delete+insert'
-```
-
-Transaction and `DELETE` support depend on the Trino catalog connector and target table. ingestr enables the strategy by default and returns the error from Trino when the catalog or table does not support it. Verify compatibility for your deployment before using this strategy.
-
-The Hive connector supports multi-statement writes by default when `hive.single-statement-writes=false`. For ordinary non-transactional Hive tables, `DELETE` only works when its predicate selects complete partitions. This means the target table must already have compatible partitioning, the incremental key must be a partition column, and the interval bounds must cover complete partition values. Trino transactional Hive tables allow row-level deletes, but do not support writes in the explicit multi-statement transaction required by this strategy.
-
-The Iceberg connector does **not** support multi-statement writes in current Trino versions. Iceberg snapshot atomicity applies to each individual statement, not to a `DELETE` and `INSERT` spanning one Trino transaction. Iceberg and other unsupported connectors reject the operation with an error such as `Catalog only supports writes using autocommit`.
+When using Trino as a destination, ingestr supports `replace`, `append`, `merge`, `delete+insert`, and `scd2`. `delete+insert` [depends on the connector and the table](#delete-insert).
 
 `merge` treats NULL as a key value: a row whose primary key, or part of a composite key, is NULL updates the existing row with the same key instead of being inserted again. If the target already holds several rows for such a key, all of them are updated and none are removed.
 
@@ -153,6 +137,32 @@ Long table names are shortened to make room for the suffix. If a step fails, ing
 - **PostgreSQL views.** A table that a view depends on can't be dropped. `replace` then fails, keeps the previous table under its name so the view still works, and leaves the new rows in `<table>__ingestr_new_<id>`. Each failed run leaves one such table.
 - **Two `replace` runs at the same time.** Each run has its own table for its new rows, so the target always ends up with the complete rows of one run. The other run can fail, in which case run it again. Connectors that can't rename tables don't have this protection, so don't overlap runs there.
 - **Connectors that can't rename tables at all.** ingestr copies the tables instead of renaming them. The table is then missing for as long as the copy takes, and the previous one is kept as the backup until the copy is complete.
+
+### `delete+insert`
+
+`delete+insert` replaces all rows in an interval of the incremental key, both ends included, in one commit. See [how the interval is chosen](/getting-started/incremental-loading.md#delete-insert).
+
+```bash
+ingestr ingest \
+    --source-uri 'postgresql://user:pass@localhost:5432/sourcedb' \
+    --source-table 'public.events' \
+    --dest-uri 'trino://admin@localhost:8080/iceberg/sales' \
+    --dest-table 'sales.events' \
+    --incremental-key 'event_date' \
+    --incremental-strategy 'delete+insert'
+```
+
+| Target table | How the interval is replaced |
+|---|---|
+| Iceberg, Delta Lake, transactional Hive tables | One `MERGE` that deletes the old rows and inserts the new ones |
+| Hive tables partitioned by the incremental key | `DELETE` and `INSERT` in one transaction. The interval has to cover whole partitions. This needs `hive.single-statement-writes=false`, which is the default |
+| Other Hive tables, PostgreSQL, memory and other connectors | Not supported. The load fails before it changes anything |
+
+- **Failed loads.** Readers see the old or the new rows of the interval, never a mix. The exception is a Hive interval of several partitions: while Hive commits, a query can see old and new partitions. If a load fails or is stopped, run it again: the result is the same as if it had worked the first time. This doesn't hold for rows whose incremental key is NULL. They belong to no interval, so every load inserts them again.
+- **Two loads into the same table at the same time.** If they replace the same interval, Iceberg accepts one of them and the other fails with a commit conflict. Run that one again. Loads of different intervals can conflict too if the table isn't partitioned by the incremental key.
+- **Duplicate rows** are kept, unless you set `--primary-key`. Then only the row with the greatest incremental key is kept for each primary key of the load.
+- **Large tables.** Partition the table by the incremental key, or by a transform of it such as `day(event_time)`. Trino then only reads the partitions of the interval.
+- **Deleted rows on Iceberg** stay in the data files and are marked in delete files, as with `merge`. Run `ALTER TABLE ... EXECUTE optimize` from time to time to rewrite them.
 
 ### How rows are inserted
 
@@ -242,7 +252,7 @@ Trino automatically handles most SQL data type conversions. When used as a desti
 - JSON types are converted to `VARCHAR` by default, or to Iceberg v3 `VARIANT` with `json_type=variant`
 - Binary types are converted to TEXT/VARCHAR
 - When a source column's type changes, [the target column is widened if the connector allows it](#when-a-column-s-type-changes)
-- Timestamps without a time zone are treated as UTC, whatever the Trino server's own time zone. ingestr sets its session time zone to UTC. If the server overrides this with `sql.forced-session-time-zone`, `delete+insert` on a timestamp key without a time zone uses that zone for the interval bounds
+- Timestamps without a time zone are treated as UTC, whatever the Trino server's own time zone. This also holds if the server sets `sql.forced-session-time-zone`
 
 ## Limitations
 

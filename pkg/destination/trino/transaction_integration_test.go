@@ -102,6 +102,16 @@ func TestDeleteInsertStrategyHiveTransaction(t *testing.T) {
 			Networks:     []string{testNetwork.Name},
 			Files: []testcontainers.ContainerFile{
 				{
+					// The server ignores the client's time zone.
+					Reader: strings.NewReader(`coordinator=true
+node-scheduler.include-coordinator=true
+discovery.uri=http://localhost:8080
+sql.forced-session-time-zone=America/New_York
+`),
+					ContainerFilePath: "/etc/trino/config.properties",
+					FileMode:          0o644,
+				},
+				{
 					Reader:            strings.NewReader(hiveCatalogProperties),
 					ContainerFilePath: "/etc/trino/catalog/hive.properties",
 					FileMode:          0o644,
@@ -168,7 +178,7 @@ func TestDeleteInsertStrategyHiveTransaction(t *testing.T) {
 		{id: 20, value: "new", partitionID: 2},
 	}, readHiveTransactionTestRows(t, ctx, dest))
 
-	t.Run("timestamp bounds are UTC on a New York server", func(t *testing.T) {
+	t.Run("timestamp bounds are UTC on a server that forces New York time", func(t *testing.T) {
 		for _, statement := range []string{
 			"CREATE TABLE hive.ingestr_it.ts_target (id BIGINT, ts TIMESTAMP(3)) WITH (format = 'ORC', partitioned_by = ARRAY['ts'])",
 			`INSERT INTO hive.ingestr_it.ts_target VALUES
@@ -202,6 +212,31 @@ func TestDeleteInsertStrategyHiveTransaction(t *testing.T) {
 				"1 2024-03-09 21:00:00.000", "2 2024-03-09 23:59:59.999", "30 2024-03-10 00:00:00.000",
 				"40 2024-03-10 02:30:00.000", "50 2024-03-10 23:59:59.999", "6 2024-03-11 00:00:00.000",
 			}, got)
+		}
+	})
+
+	t.Run("depends on the table", func(t *testing.T) {
+		for _, statement := range []string{
+			"CREATE TABLE hive.ingestr_it.plain (id BIGINT, value VARCHAR, partition_id BIGINT) WITH (format = 'ORC')",
+			"CREATE TABLE hive.ingestr_it.acid (id BIGINT, value VARCHAR, partition_id BIGINT) WITH (format = 'ORC', transactional = true)",
+			"INSERT INTO hive.ingestr_it.acid VALUES (1, 'keep', 1), (2, 'old', 2), (3, 'keep', 3)",
+		} {
+			require.NoError(t, dest.Exec(ctx, statement))
+		}
+		check := func(table string) error {
+			return dest.CheckDeleteInsert(ctx, destination.DeleteInsertCheckOptions{TargetTable: "ingestr_it." + table, IncrementalKey: "partition_id"})
+		}
+		require.NoError(t, check("target"))
+		require.NoError(t, check("acid"))
+		require.ErrorContains(t, check("plain"), "nothing was changed")
+
+		acid := opts
+		acid.TargetTable = "hive.ingestr_it.acid"
+		for range 2 {
+			require.NoError(t, dest.DeleteInsertTable(ctx, acid))
+			require.Equal(t, []hiveTransactionTestRow{
+				{id: 1, value: "keep", partitionID: 1}, {id: 20, value: "new", partitionID: 2}, {id: 3, value: "keep", partitionID: 3},
+			}, readHiveTransactionTestTableRows(t, ctx, dest, "acid"))
 		}
 	})
 
