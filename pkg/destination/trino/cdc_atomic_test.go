@@ -272,6 +272,7 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 		expectTargetLockAcquire(mock, "iceberg", "analytics", "t1", "single-tok")
 		expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+marker)
 		expectNoSnapshotRefs(mock, "iceberg", "analytics", "t1")
+		expectStagedNullKeyCheck(mock)
 		mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."t1" AS t`).WillReturnResult(sqlmock.NewResult(0, 1))
 		expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+marker)
 		expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+marker)
