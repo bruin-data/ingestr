@@ -3,10 +3,12 @@ package zoom
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	ingestrhttp "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/source"
@@ -59,5 +61,63 @@ func TestZoomByteCap(t *testing.T) {
 	}
 	if offR != onR || offR != 50 {
 		t.Fatalf("row mismatch off=%d on=%d", offR, onR)
+	}
+}
+
+func TestZoomFailedParticipants(t *testing.T) {
+	tests := []struct {
+		status  int
+		wantErr bool
+	}{
+		{status: http.StatusBadRequest, wantErr: false},
+		{status: http.StatusNotFound, wantErr: false},
+		{status: http.StatusUnauthorized, wantErr: true},
+		{status: http.StatusTooManyRequests, wantErr: true},
+		{status: http.StatusInternalServerError, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(http.StatusText(tt.status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/users":
+					_, _ = fmt.Fprint(w, `{"users":[{"id":"user"}]}`)
+				case "/report/users/user/meetings":
+					_, _ = fmt.Fprint(w, `{"meetings":[{"id":1},{"id":2},{"id":3}]}`)
+				case "/report/meetings/2/participants":
+					w.WriteHeader(tt.status)
+				default:
+					_, _ = fmt.Fprint(w, `{"participants":[{"id":"participant"}]}`)
+				}
+			}))
+			defer srv.Close()
+
+			s := &ZoomSource{client: ingestrhttp.New(ingestrhttp.WithBaseURL(srv.URL), ingestrhttp.WithDisableRetry())}
+			start := time.Now().Add(-48 * time.Hour)
+			results, err := s.read(context.Background(), "participants", source.ReadOptions{IntervalStart: &start})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var rows int64
+			for res := range results {
+				if res.Err != nil {
+					err = res.Err
+					continue
+				}
+				rows += res.Batch.NumRows()
+				res.Batch.Release()
+			}
+
+			if tt.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "report/meetings/2/participants") {
+					t.Fatalf("err = %v with %d rows, want an error that names the meeting", err, rows)
+				}
+				return
+			}
+			if err != nil || rows != 2 {
+				t.Fatalf("err = %v with %d rows, want the participants of the 2 other meetings", err, rows)
+			}
+		})
 	}
 }
