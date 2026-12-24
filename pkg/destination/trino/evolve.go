@@ -62,7 +62,7 @@ func (d *TrinoDestination) CheckSchemaEvolution(ctx context.Context, load schema
 	if err != nil {
 		return err
 	}
-	if load.Contract != schemaevolution.ContractDiscardRow || len(plan.typeChanges) == 0 {
+	if load.Contract != schemaevolution.ContractDiscardRow {
 		return nil
 	}
 
@@ -71,17 +71,32 @@ func (d *TrinoDestination) CheckSchemaEvolution(ctx context.Context, load schema
 	case load.CDC:
 		effect = "changes from the CDC source would be lost for good"
 	case load.Strategy == config.StrategySCD2:
-		effect = "scd2 would close the current versions of these rows as if they were deleted from the source"
+		effect = "scd2 would close the current versions of these rows as if they were deleted from the source, or miss their changes with an incremental key"
 	case load.Strategy == config.StrategyDeleteInsert:
 		effect = "delete+insert would delete these rows from the target without inserting them again"
 	default:
 		return nil
 	}
-	change := plan.typeChanges[0]
-	return fmt.Errorf(
-		"cannot change column %q of Trino table %s from %s to %s with --schema-contract discard_row: it drops every row that has a value in this column, and %s; run the load once with --schema-contract evolve, which changes the type and keeps the rows, or use another contract mode",
-		change.column.Name, plan.table.fqn(), change.from, change.to, effect,
-	)
+	if len(plan.typeChanges) > 0 {
+		change := plan.typeChanges[0]
+		return fmt.Errorf(
+			"cannot change column %q of Trino table %s from %s to %s with --schema-contract discard_row: it drops every row that has a value in this column, and %s; run the load once with --schema-contract evolve, which changes the type and keeps the rows, or use another contract mode",
+			change.column.Name, plan.table.fqn(), change.from, change.to, effect,
+		)
+	}
+	if load.Strategy != config.StrategySCD2 {
+		return nil
+	}
+	contract := schemaevolution.SchemaContract{Mode: load.Contract}
+	for _, violation := range schemaevolution.ApplyContract(contract, load.Comparison).Violations {
+		if violation.ChangeType == schemaevolution.ChangeAddColumn {
+			return fmt.Errorf(
+				"cannot add column %q to Trino table %s with --schema-contract discard_row: it drops every row that has a value in this column, and %s; run the load once with --schema-contract evolve, which adds the column and keeps the rows, or use another contract mode",
+				violation.ColumnName, plan.table.fqn(), effect,
+			)
+		}
+	}
+	return nil
 }
 
 // ApplySchemaEvolution widens columns before it adds any, because connectors refuse many type changes.

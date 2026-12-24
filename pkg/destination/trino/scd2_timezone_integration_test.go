@@ -17,7 +17,7 @@ import (
 )
 
 type scd2ZoneVersion struct {
-	id       int64
+	id       string
 	val      string
 	from, to string
 	current  bool
@@ -46,14 +46,15 @@ func TestTrinoSCD2NonUTCServer(t *testing.T) {
 
 func testSCD2ZonePipeline(t *testing.T, ctx context.Context, destURI string, db *sql.DB) {
 	type row struct {
-		ID  int64  `json:"id"`
+		ID  *int64 `json:"id"`
 		Val string `json:"val"`
 	}
+	id := func(n int64) *int64 { return &n }
 	runs := [][]row{
-		{{1, "a"}, {2, "b"}, {3, "c"}},
-		{{1, "a"}, {2, "b2"}},
-		{{1, "a"}, {2, "b2"}, {3, "c"}},
-		{{1, "a2"}, {3, "c"}},
+		{{nil, "n"}, {id(1), "a"}, {id(2), "b"}, {id(3), "c"}},
+		{{nil, "n"}, {id(1), "a"}, {id(2), "b2"}},
+		{{nil, "n"}, {id(1), "a"}, {id(2), "b2"}, {id(3), "c"}},
+		{{nil, "n2"}, {id(1), "a2"}, {id(3), "c"}},
 	}
 	var before, after []time.Time
 	for _, rows := range runs {
@@ -91,12 +92,13 @@ func testSCD2ZonePipeline(t *testing.T, ctx context.Context, destURI string, db 
 	}
 	var history []string
 	for _, v := range got {
-		history = append(history, fmt.Sprintf("%d %s %d..%d %t", v.id, v.val, runOf(v.from), runOf(v.to), v.current))
+		history = append(history, fmt.Sprintf("%s %s %d..%d %t", v.id, v.val, runOf(v.from), runOf(v.to), v.current))
 	}
 	require.Equal(t, []string{
 		"1 a 0..3 false", "1 a2 3..-1 true",
 		"2 b 0..1 false", "2 b2 1..3 false",
 		"3 c 0..1 false", "3 c 2..-1 true",
+		"NULL n 0..3 false", "NULL n2 3..-1 true",
 	}, history)
 }
 
@@ -129,9 +131,9 @@ _scd_valid_from %[2]s, _scd_valid_to %[2]s, _scd_is_current BOOLEAN)`, table, co
 		}))
 		start := "2024-01-01 00:00:00.000000"
 		require.Equal(t, []scd2ZoneVersion{
-			{1, "old", start, at, false},
-			{1, "new", at, "", true},
-			{2, "gone", start, at, false},
+			{"1", "old", start, at, false},
+			{"1", "new", at, "", true},
+			{"2", "gone", start, at, false},
 		}, readSCD2ZoneVersions(t, ctx, db, target, columnType))
 	}
 }
@@ -145,7 +147,7 @@ func readSCD2ZoneVersions(t *testing.T, ctx context.Context, db *sql.DB, table, 
 		return fmt.Sprintf("coalesce(CAST(CAST(%s AS TIMESTAMP(6)) AS VARCHAR), '')", column)
 	}
 	rows, err := db.QueryContext(ctx, fmt.Sprintf(
-		"SELECT id, val, %s, %s, _scd_is_current FROM iceberg.scd2zone.%s ORDER BY id, _scd_valid_from",
+		"SELECT coalesce(CAST(id AS VARCHAR), 'NULL'), val, %s, %s, _scd_is_current FROM iceberg.scd2zone.%s ORDER BY 1, _scd_valid_from",
 		utc("_scd_valid_from"), utc("_scd_valid_to"), table,
 	))
 	require.NoError(t, err)
