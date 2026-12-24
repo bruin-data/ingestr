@@ -7,14 +7,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/internal/output"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/source"
 )
@@ -22,10 +23,12 @@ import (
 const (
 	trinoCDCInternalTablePrefix       = "__ingestr_cdc_"
 	trinoCDCBatchJournalTable         = "__ingestr_cdc_batch_journal"
-	defaultTrinoAtomicJournalTTL      = 30 * time.Second
+	defaultTrinoAtomicJournalTTL      = trinoCDCLeaseTTL
 	defaultTrinoAtomicJournalRenewIv  = 8 * time.Second
 	minTrinoAtomicOrphanMaxAge        = 5 * time.Minute
-	trinoAtomicJournalConflictRetries = 6
+	trinoAtomicJournalConflictRetries = 20
+	trinoAtomicJournalTrimKeep        = 15 * time.Minute
+	trinoAtomicJournalTrimTimeout     = time.Minute
 	trinoAtomicJournalPlaceholderStep = -1
 	trinoAtomicSnapshotAncestryLimit  = 64
 	trinoAtomicCommittedOwner         = "committed"
@@ -83,16 +86,16 @@ type trinoAtomicJournalEntry struct {
 }
 
 type trinoAtomicJournalHeartbeat struct {
-	d             *TrinoDestination
-	journalFQN    string
-	batchID       string
-	ownerToken    string
-	ttl           time.Duration
-	renewIv       time.Duration
-	lastRenewNano atomic.Int64
-	stopCh        chan struct{}
-	stoppedCh     chan struct{}
-	stopOnce      sync.Once
+	d          *TrinoDestination
+	journalFQN string
+	batchID    string
+	ownerToken string
+	ttl        time.Duration
+	renewIv    time.Duration
+	renewed    atomic.Pointer[leaseInstant]
+	ctx        context.Context
+	cancel     context.CancelFunc
+	stoppedCh  chan struct{}
 }
 
 func (d *TrinoDestination) maybeRecoverInterruptedAtomicBatches(ctx context.Context, tableHints ...string) (context.Context, error) {
@@ -161,7 +164,7 @@ func (d *TrinoDestination) collectAtomicRecoveryCatalogs(tableHints ...string) [
 	return catalogs
 }
 
-func (d *TrinoDestination) MergeCDCTablesAtomically(ctx context.Context, merges []destination.CDCAtomicTableMerge) error {
+func (d *TrinoDestination) MergeCDCTablesAtomically(ctx context.Context, merges []destination.CDCAtomicTableMerge) (retErr error) {
 	if len(merges) == 0 {
 		return nil
 	}
@@ -235,6 +238,18 @@ func (d *TrinoDestination) MergeCDCTablesAtomically(ctx context.Context, merges 
 		lockTables = append(lockTables, merge.Options.TargetTable)
 	}
 
+	batchID, err := generateTrinoAtomicHex(8)
+	if err != nil {
+		return err
+	}
+	journalFQN := qualifyTrinoTable(batchCatalog, trinoCDCLeaseSchema, trinoCDCBatchJournalTable)
+	// Deferred first, so that it runs after the locks are released.
+	defer func() {
+		if retErr == nil {
+			d.trimAtomicBatchJournal(ctx, batchCatalog, journalFQN, batchID)
+		}
+	}()
+
 	releaseLocks, verifyLocks, err := d.acquireCDCTargetLocks(ctx, lockTables...)
 	if err != nil {
 		return err
@@ -245,17 +260,12 @@ func (d *TrinoDestination) MergeCDCTablesAtomically(ctx context.Context, merges 
 		return fmt.Errorf("ensure Trino CDC staging schema: %w", err)
 	}
 
-	batchID, err := generateTrinoAtomicHex(8)
-	if err != nil {
-		return err
-	}
 	ownerToken, err := generateTrinoAtomicHex(12)
 	if err != nil {
 		return err
 	}
 	createdAtMS := time.Now().UnixMilli()
 
-	journalFQN := qualifyTrinoTable(batchCatalog, trinoCDCLeaseSchema, trinoCDCBatchJournalTable)
 	journalTTL := d.effectiveAtomicJournalTTL()
 	journalRenewIv := d.effectiveAtomicJournalRenewIv(journalTTL)
 	if err := d.ensureAtomicBatchJournalTable(ctx, journalFQN); err != nil {
@@ -264,12 +274,13 @@ func (d *TrinoDestination) MergeCDCTablesAtomically(ctx context.Context, merges 
 	// The placeholder row (step_ord -1) keeps this batch's bak_/shd_ tables referenced while they are
 	// built, so the orphan sweep of a concurrent process cannot drop them during a long clone phase.
 	placeholder := []*trinoAtomicTargetPlan{{index: trinoAtomicJournalPlaceholderStep}}
+	journalSent := leaseNow()
 	if err := d.insertAtomicBatchJournalRows(ctx, journalFQN, batchID, ownerToken, journalTTL.Milliseconds(), placeholder); err != nil {
 		return err
 	}
 	journalWritten := true
 	journaledSteps := make(map[int]bool, len(plans))
-	hb := d.startAtomicJournalHeartbeat(journalFQN, batchID, ownerToken, journalTTL, journalRenewIv)
+	hb := d.startAtomicJournalHeartbeat(journalFQN, batchID, ownerToken, journalTTL, journalRenewIv, journalSent)
 
 	retainBackups := false
 	defer func() {
@@ -495,6 +506,12 @@ func (d *TrinoDestination) MergeCDCTablesAtomically(ctx context.Context, merges 
 				break
 			}
 			journaledSteps[plan.index] = true
+			// Writing the journal can take a while, so ownership is checked again right before the publish.
+			if err := errors.Join(source.ConnectorLeaseLoss(ctx), verifyLocks(), hb.verifyHealthy()); err != nil {
+				unmutatedJournalSteps = append(unmutatedJournalSteps, plan.index)
+				batchErr = err
+				break
+			}
 
 			publishGuards := make([]string, 0, 4)
 			if plan.incarnationPred != "" {
@@ -559,6 +576,8 @@ func (d *TrinoDestination) MergeCDCTablesAtomically(ctx context.Context, merges 
 		if commitErr != nil {
 			// The commit is idempotent, and re-running it also serializes against a first attempt
 			// that may still be running server-side.
+			cancel()
+			commitCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			committed, commitErr = d.commitAtomicBatchJournal(commitCtx, journalFQN, batchID, ownerToken)
 		}
 		switch {
@@ -748,7 +767,7 @@ func (d *TrinoDestination) execTrinoJournalUpdateCounted(ctx context.Context, up
 			config.LogFailedQuery(updateSQL, err)
 			return 0, fmt.Errorf("update Trino CDC atomic batch journal %s: %w", batchID, err)
 		}
-		if err := sleepWithContext(ctx, time.Duration(attempt+1)*50*time.Millisecond); err != nil {
+		if err := sleepBeforeJournalRetry(ctx, attempt); err != nil {
 			return 0, err
 		}
 	}
@@ -932,7 +951,7 @@ func (d *TrinoDestination) ensureAtomicBatchJournalTable(ctx context.Context, jo
 			config.LogFailedQuery(createSQL, err)
 			return fmt.Errorf("ensure Trino CDC atomic batch journal: %w", err)
 		}
-		if err := sleepWithContext(ctx, time.Duration(attempt+1)*50*time.Millisecond); err != nil {
+		if err := sleepBeforeJournalRetry(ctx, attempt); err != nil {
 			return err
 		}
 	}
@@ -1006,7 +1025,7 @@ func (d *TrinoDestination) insertAtomicBatchJournalRows(
 		if scanErr := d.db.QueryRowContext(ctx, checkSQL).Scan(&existing); scanErr == nil && existing >= int64(len(plans)) {
 			return nil
 		}
-		if err := sleepWithContext(ctx, time.Duration(attempt+1)*50*time.Millisecond); err != nil {
+		if err := sleepBeforeJournalRetry(ctx, attempt); err != nil {
 			return err
 		}
 	}
@@ -1038,7 +1057,7 @@ func (d *TrinoDestination) updateAtomicBatchJournalExpiry(
 			config.LogFailedQuery(updateSQL, err)
 			return fmt.Errorf("update Trino CDC atomic batch journal %s: %w", batchID, err)
 		}
-		if err := sleepWithContext(ctx, time.Duration(attempt+1)*50*time.Millisecond); err != nil {
+		if err := sleepBeforeJournalRetry(ctx, attempt); err != nil {
 			return err
 		}
 	}
@@ -1066,7 +1085,7 @@ func (d *TrinoDestination) deleteAtomicBatchJournalStepRow(ctx context.Context, 
 			config.LogFailedQuery(deleteSQL, err)
 			return fmt.Errorf("delete Trino CDC atomic batch journal step %s/%d: %w", batchID, stepOrd, err)
 		}
-		if err := sleepWithContext(ctx, time.Duration(attempt+1)*50*time.Millisecond); err != nil {
+		if err := sleepBeforeJournalRetry(ctx, attempt); err != nil {
 			return err
 		}
 	}
@@ -1084,16 +1103,29 @@ func (d *TrinoDestination) deleteAtomicBatchJournalRows(ctx context.Context, jou
 			config.LogFailedQuery(deleteSQL, err)
 			return fmt.Errorf("delete Trino CDC atomic batch journal %s: %w", batchID, err)
 		}
-		if err := sleepWithContext(ctx, time.Duration(attempt+1)*50*time.Millisecond); err != nil {
+		if err := sleepBeforeJournalRetry(ctx, attempt); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// trimAtomicBatchJournal tidies up the journal after one in eight batches. Every load reads the journal, and each
+// batch adds about ten small files to it.
+func (d *TrinoDestination) trimAtomicBatchJournal(ctx context.Context, catalog, journalFQN, batchID string) {
+	if batchID[0] != '0' && batchID[0] != '1' {
+		return
+	}
+	_, _ = boundedCall(ctx, trinoAtomicJournalTrimTimeout, func(ctx context.Context) (struct{}, error) {
+		d.trimBookkeepingTable(ctx, catalog, journalFQN, trinoAtomicJournalTrimKeep, true)
+		return struct{}{}, nil
+	})
+}
+
 func (d *TrinoDestination) startAtomicJournalHeartbeat(
 	journalFQN, batchID, ownerToken string,
 	ttl, renewIv time.Duration,
+	written leaseInstant,
 ) *trinoAtomicJournalHeartbeat {
 	hb := &trinoAtomicJournalHeartbeat{
 		d:          d,
@@ -1102,10 +1134,10 @@ func (d *TrinoDestination) startAtomicJournalHeartbeat(
 		ownerToken: ownerToken,
 		ttl:        ttl,
 		renewIv:    renewIv,
-		stopCh:     make(chan struct{}),
 		stoppedCh:  make(chan struct{}),
 	}
-	hb.lastRenewNano.Store(time.Now().UnixNano())
+	hb.ctx, hb.cancel = context.WithCancel(context.Background())
+	hb.renewed.Store(&written)
 	go hb.loop()
 	return hb
 }
@@ -1117,41 +1149,33 @@ func (hb *trinoAtomicJournalHeartbeat) loop() {
 
 	for {
 		select {
-		case <-hb.stopCh:
+		case <-hb.ctx.Done():
 			return
 		case <-ticker.C:
 		}
-		timeout := min(hb.ttl/2, 10*time.Second)
-		if timeout <= 0 {
-			timeout = time.Second
-		}
-		renewCtx, cancel := context.WithTimeout(context.Background(), timeout)
-		err := hb.d.updateAtomicBatchJournalExpiry(renewCtx, hb.journalFQN, hb.batchID, hb.ownerToken, hb.ttl.Milliseconds())
-		cancel()
+		sent := leaseNow()
+		_, err := boundedCall(hb.ctx, min(hb.ttl/2, trinoCDCLeaseStatement), func(ctx context.Context) (struct{}, error) {
+			return struct{}{}, hb.d.updateAtomicBatchJournalExpiry(ctx, hb.journalFQN, hb.batchID, hb.ownerToken, hb.ttl.Milliseconds())
+		})
 		if err == nil {
-			hb.lastRenewNano.Store(time.Now().UnixNano())
+			hb.renewed.Store(&sent)
 		} else {
 			config.Debug("[TRINO] CDC batch journal heartbeat failed for %s: %v", hb.batchID, err)
 		}
 	}
 }
 
+// verifyHealthy applies the same limit as the lock: the batch gives up in the first half of the time after
+// which another run may roll it back.
 func (hb *trinoAtomicJournalHeartbeat) verifyHealthy() error {
-	last := time.Unix(0, hb.lastRenewNano.Load())
-	maxAge := hb.ttl * 3 / 4
-	if maxAge <= 0 {
-		maxAge = hb.ttl
-	}
-	if time.Since(last) >= maxAge {
-		return fmt.Errorf("trino CDC atomic batch journal %s lease could not be renewed before expiry", hb.batchID)
+	if since := hb.renewed.Load().until(leaseNow()); since > hb.ttl/2 {
+		return fmt.Errorf("trino CDC atomic batch journal %s lease could not be renewed before expiry: Trino confirmed no heartbeat for %s; run the same command again to continue", hb.batchID, since.Round(time.Second))
 	}
 	return nil
 }
 
 func (hb *trinoAtomicJournalHeartbeat) stop() {
-	hb.stopOnce.Do(func() {
-		close(hb.stopCh)
-	})
+	hb.cancel()
 	<-hb.stoppedCh
 }
 
@@ -1184,7 +1208,7 @@ func (d *TrinoDestination) recoverInterruptedAtomicBatchesForCatalog(ctx context
 		_ = rows.Close()
 
 		for _, batchID := range batchIDs {
-			if err := d.recoverSingleExpiredAtomicBatch(ctx, batchCatalog, journalFQN, batchID); err != nil {
+			if err := d.recoverSingleExpiredAtomicBatch(ctx, batchCatalog, journalFQN, batchID, hintKeys); err != nil {
 				// A stuck batch on another target must not fail this unrelated call; any write to that
 				// target settles the batch strictly under its target lock.
 				if d.atomicBatchTouchesTargets(ctx, journalFQN, batchID, hintKeys) {
@@ -1306,7 +1330,9 @@ func (d *TrinoDestination) settlePendingAtomicBatchesForTargets(
 		}
 	}
 	recoveryCtx := context.WithValue(ctx, atomicRecoveryCtxKey{}, true)
-	deadline := time.Now().Add(d.effectiveAtomicJournalTTL() + 15*time.Second)
+	start := time.Now()
+	deadline := start.Add(d.effectiveAtomicJournalTTL() + 15*time.Second)
+	noticed := false
 	for {
 		var live []string
 		for _, cat := range catalogs {
@@ -1320,7 +1346,7 @@ func (d *TrinoDestination) settlePendingAtomicBatchesForTargets(
 					live = append(live, b.batchID)
 					continue
 				}
-				if err := d.recoverSingleExpiredAtomicBatchHolding(recoveryCtx, cat, journalFQN, b.batchID, heldKeys); err != nil {
+				if err := d.recoverSingleExpiredAtomicBatchHolding(recoveryCtx, cat, journalFQN, b.batchID, heldKeys, heldKeys); err != nil {
 					return err
 				}
 			}
@@ -1335,6 +1361,13 @@ func (d *TrinoDestination) settlePendingAtomicBatchesForTargets(
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("trino CDC target is still journaled by in-flight atomic batch(es) %s", strings.Join(live, ", "))
+		}
+		if !noticed && time.Since(start) >= trinoCDCLeaseNotice {
+			noticed = true
+			output.Warnf(
+				"Waiting for CDC batch %s, which another run did not finish. Its changes are rolled back once it expires, in at most %s, and this run continues\n",
+				strings.Join(live, ", "), time.Until(deadline).Round(time.Second),
+			)
 		}
 		if err := sleepWithContext(ctx, d.effectiveAtomicJournalRenewIv(d.effectiveAtomicJournalTTL())/4+50*time.Millisecond); err != nil {
 			return err
@@ -1418,16 +1451,17 @@ func (d *TrinoDestination) atomicBatchTouchesTargets(ctx context.Context, journa
 	return false
 }
 
-func (d *TrinoDestination) recoverSingleExpiredAtomicBatch(ctx context.Context, batchCatalog, journalFQN, batchID string) error {
-	return d.recoverSingleExpiredAtomicBatchHolding(ctx, batchCatalog, journalFQN, batchID, nil)
+func (d *TrinoDestination) recoverSingleExpiredAtomicBatch(ctx context.Context, batchCatalog, journalFQN, batchID string, wantedKeys map[string]struct{}) error {
+	return d.recoverSingleExpiredAtomicBatchHolding(ctx, batchCatalog, journalFQN, batchID, nil, wantedKeys)
 }
 
 // recoverSingleExpiredAtomicBatchHolding recovers one expired batch; heldKeys are canonical target keys
-// whose target locks the caller already holds, so they are not re-acquired.
+// whose target locks the caller already holds, so they are not re-acquired. It only waits for the locks of a
+// batch that involves one of wantedKeys: the owner of any other batch may be gone, and its lock not yet expired.
 func (d *TrinoDestination) recoverSingleExpiredAtomicBatchHolding(
 	ctx context.Context,
 	batchCatalog, journalFQN, batchID string,
-	heldKeys map[string]struct{},
+	heldKeys, wantedKeys map[string]struct{},
 ) error {
 	entries, err := d.loadAtomicBatchJournalEntries(ctx, journalFQN, batchID)
 	if err != nil || len(entries) == 0 {
@@ -1445,18 +1479,22 @@ func (d *TrinoDestination) recoverSingleExpiredAtomicBatchHolding(
 
 	entriesBeforeClaim := entries
 	lockTables := make([]string, 0, len(entries))
+	lockPoll := trinoCDCLockNoWait
 	for _, e := range entries {
 		if e.stepOrd < 0 {
 			continue
 		}
 		key := destination.CDCTargetKey(strings.ToLower(e.targetCatalog), strings.ToLower(e.targetSchema), strings.ToLower(e.targetName))
+		if _, wanted := wantedKeys[key]; wanted {
+			lockPoll = trinoCDCTargetLockPoll
+		}
 		if _, held := heldKeys[key]; held {
 			continue
 		}
 		lockTables = append(lockTables, qualifyTrinoTable(e.targetCatalog, e.targetSchema, e.targetName))
 	}
 	if len(lockTables) > 0 {
-		releaseLocks, _, err := d.acquireCDCTargetLockLeases(ctx, trinoCDCLeaseTTL, trinoCDCLeaseHeartbeat, trinoCDCLeaseCheck, trinoCDCTargetLockPoll, lockTables...)
+		releaseLocks, _, err := d.acquireCDCTargetLockLeases(ctx, trinoCDCLeaseTTL, trinoCDCLeaseHeartbeat, trinoCDCLeaseRetry, lockPoll, lockTables...)
 		if err != nil {
 			return err
 		}
@@ -1735,7 +1773,7 @@ func (d *TrinoDestination) restoreAtomicTargetEntry(
 			config.LogFailedQuery(rbSQL, execErr)
 			return fmt.Errorf("restore Trino CDC target %s from backup %s: %w", targetFQN, backupFQN, execErr)
 		}
-		if err := sleepWithContext(ctx, time.Duration(attempt+1)*50*time.Millisecond); err != nil {
+		if err := sleepBeforeJournalRetry(ctx, attempt); err != nil {
 			return err
 		}
 	}
@@ -1933,6 +1971,13 @@ func formatTrinoBoolLiteral(v bool) string {
 		return "TRUE"
 	}
 	return "FALSE"
+}
+
+// sleepBeforeJournalRetry waits longer after each attempt. All batches of a catalog share the journal, and the
+// random part keeps two of them from colliding again and again.
+func sleepBeforeJournalRetry(ctx context.Context, attempt int) error {
+	wait := min(time.Duration(attempt+1)*50*time.Millisecond, 500*time.Millisecond)
+	return sleepWithContext(ctx, wait/2+mathrand.N(wait))
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {

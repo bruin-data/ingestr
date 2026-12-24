@@ -242,6 +242,30 @@ func TestMergeTable_FencedNonCDC(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestMergeTableChecksItsLockRightBeforeTheWrite(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+
+	expectStagedNullKeyCheck(mock)
+	lost := errors.New("lock lost during the NULL key query")
+	err = d.mergeTableLocked(t.Context(), destination.MergeOptions{
+		TargetTable:  "orders",
+		StagingTable: "_bruin_staging.orders_stage",
+		PrimaryKeys:  []string{"id"},
+		Columns:      []string{"id", "val"},
+	}, "", func() error {
+		if mock.ExpectationsWereMet() == nil {
+			return lost
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, lost)
+}
+
 func TestMergeCDC_Errors(t *testing.T) {
 	t.Parallel()
 
@@ -383,24 +407,14 @@ func expectTargetLockAcquire(mock sqlmock.Sqlmock, catalog, schemaName, tableNam
 	lockFQN := qualifyTrinoTable(catalog, trinoCDCLeaseSchema, lockName)
 	mock.ExpectExec(regexp.QuoteMeta(`CREATE SCHEMA IF NOT EXISTS "` + catalog + `"."` + trinoCDCLeaseSchema + `"`)).
 		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec(regexp.QuoteMeta(`CREATE TABLE ` + lockFQN + ` AS SELECT CAST('` + token + `' AS VARCHAR) AS "owner", CURRENT_TIMESTAMP AS "heartbeat"`)).
+	mock.ExpectExec(`^MERGE INTO ` + regexp.QuoteMeta(lockFQN) + `(.|\s)* SET "owner" = '` + token + `', "heartbeat" = `).
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT MAX("owner") FROM ` + lockFQN)).
-		WillReturnRows(sqlmock.NewRows([]string{"owner"}).AddRow(token))
 }
 
 func expectTargetLockRelease(mock sqlmock.Sqlmock, catalog, schemaName, tableName, token string) {
-	lockName := targetLockTableName(catalog, schemaName, tableName)
-	lockFQN := qualifyTrinoTable(catalog, trinoCDCLeaseSchema, lockName)
-	releasedFQN := qualifyTrinoTable(catalog, trinoCDCLeaseSchema, lockName+"_released_"+token)
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT MAX("owner") FROM ` + lockFQN)).
-		WillReturnRows(sqlmock.NewRows([]string{"owner"}).AddRow(token))
-	mock.ExpectExec(regexp.QuoteMeta(`ALTER TABLE ` + lockFQN + ` RENAME TO ` + releasedFQN)).
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT MAX("owner") FROM ` + releasedFQN)).
-		WillReturnRows(sqlmock.NewRows([]string{"owner"}).AddRow(token))
-	mock.ExpectExec(regexp.QuoteMeta(`DROP TABLE IF EXISTS ` + releasedFQN)).
-		WillReturnResult(sqlmock.NewResult(0, 0))
+	lockFQN := qualifyTrinoTable(catalog, trinoCDCLeaseSchema, targetLockTableName(catalog, schemaName, tableName))
+	mock.ExpectExec(`^UPDATE ` + regexp.QuoteMeta(lockFQN) + ` SET "owner" = 'released', .* WHERE "owner" = '` + token + `'$`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
 }
 
 func expectIncarnationLookup(mock sqlmock.Sqlmock, catalog, schemaName, tableName string, hasLSN bool, comment string) {

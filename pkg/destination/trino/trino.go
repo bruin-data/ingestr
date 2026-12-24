@@ -116,7 +116,12 @@ func (d *TrinoDestination) PrepareTable(ctx context.Context, opts destination.Pr
 	startCreate := time.Now()
 	createSQL := buildCreateTableSQL(catalog, schemaName, tableName, opts.Schema.Columns, d.jsonType)
 	config.Debug("[TRINO] CREATE SQL: %s", createSQL)
-	if _, err := d.db.ExecContext(ctx, createSQL); err != nil {
+	_, err = d.db.ExecContext(ctx, createSQL)
+	if !opts.DropFirst && isTrinoAlreadyExists(err) {
+		// IF NOT EXISTS does not cover a table that another run creates at the same moment.
+		_, err = d.db.ExecContext(ctx, createSQL)
+	}
+	if err != nil {
 		config.LogFailedQuery(createSQL, err)
 		return fmt.Errorf("failed to create table: %w", err)
 	}
@@ -1209,17 +1214,6 @@ func (d *TrinoDestination) mergeTableLocked(
 	incarnationPred string,
 	verifyLocks func() error,
 ) error {
-	if opts.CDCExpectedIncarnation != "" {
-		if err := source.ConnectorLeaseLoss(ctx); err != nil {
-			return err
-		}
-	}
-	if verifyLocks != nil {
-		if err := verifyLocks(); err != nil {
-			return err
-		}
-	}
-
 	startMerge := time.Now()
 	stagingCatalog, stagingSchema, stagingName := d.parseTableName(opts.StagingTable)
 	targetCatalog, targetSchema, targetName := d.parseTableName(opts.TargetTable)
@@ -1259,6 +1253,14 @@ WHEN NOT MATCHED THEN INSERT (%s) VALUES (%s)`,
 		strings.Join(insertVals, ", "),
 	)
 
+	if err := source.ConnectorLeaseLoss(ctx); err != nil {
+		return err
+	}
+	if verifyLocks != nil {
+		if err := verifyLocks(); err != nil {
+			return err
+		}
+	}
 	config.Debug("[TRINO MERGE] Executing: %s", mergeSQL)
 
 	if _, err := d.db.ExecContext(ctx, mergeSQL); err != nil {

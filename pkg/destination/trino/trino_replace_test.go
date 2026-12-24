@@ -208,5 +208,26 @@ func TestIsTrinoCommitConflict_RecognizesIcebergValidationConflicts(t *testing.T
 	conflict := errors.New(`trino: query failed (200 OK): "EXTERNAL: Failed to commit the transaction during write: Found conflicting files that can contain records matching (ref(name="owner_token") < "committed")"`)
 	require.True(t, isTrinoCommitConflict(conflict))
 	require.True(t, isDefinitelyUnappliedTrinoPublishError(conflict))
+	require.True(t, isTrinoCommitConflict(errors.New("Failed to commit the transaction during write: Found new conflicting delete files that can apply to records matching true: [a.parquet]")))
+	require.True(t, isTrinoCommitConflict(errors.New("Failed to commit the transaction during write: Found conflicting deleted files that can contain records matching true: [a.parquet]")))
 	require.False(t, isTrinoCommitConflict(errors.New("Error reading response: connection reset by peer")))
+}
+
+func TestPrepareTableWhenAnotherRunCreatesItAtTheSameTime(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+
+	mock.ExpectExec(`CREATE SCHEMA IF NOT EXISTS`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(`CREATE TABLE IF NOT EXISTS`).WillReturnError(errors.New("USER_ERROR: Table analytics.orders already exists"))
+	mock.ExpectExec(`CREATE TABLE IF NOT EXISTS`).WillReturnResult(sqlmock.NewResult(0, 0))
+
+	require.NoError(t, d.PrepareTable(t.Context(), destination.PrepareOptions{
+		Table:  "analytics.orders",
+		Schema: &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}},
+	}))
+	require.NoError(t, mock.ExpectationsWereMet())
 }

@@ -335,15 +335,17 @@ func (d *TrinoDestination) trinoTargetMetadata(ctx context.Context, table string
 	if err != nil {
 		return trinoTargetMeta{}, false, err
 	}
+	// Trino's names are lower case. With lower() around the columns, it would read the comment of every table in
+	// the catalog.
 	existsSQL := fmt.Sprintf(
 		`SELECT t.table_catalog, t.table_schema, t.table_name, tc.comment
 		FROM %s.information_schema.tables AS t
 		LEFT JOIN system.metadata.table_comments AS tc
 		  ON tc.catalog_name = t.table_catalog AND tc.schema_name = t.table_schema AND tc.table_name = t.table_name
-		WHERE lower(t.table_schema) = lower(%s) AND lower(t.table_name) = lower(%s) AND t.table_type = 'BASE TABLE'`,
+		WHERE t.table_schema = %s AND t.table_name = %s AND t.table_type = 'BASE TABLE'`,
 		quoteIdentifier(catalog),
-		escapeString(schemaName),
-		escapeString(tableName),
+		escapeString(strings.ToLower(schemaName)),
+		escapeString(strings.ToLower(tableName)),
 	)
 	var actualCatalog, actualSchema, actualTable string
 	var tableComment sql.NullString
@@ -1029,6 +1031,8 @@ func isTrinoCommitConflict(err error) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "ref hash is out of date") ||
 		strings.Contains(msg, "found conflicting files") ||
+		strings.Contains(msg, "found conflicting deleted files") ||
+		strings.Contains(msg, "found new conflicting delete files") ||
 		strings.Contains(msg, "cannot commit") ||
 		strings.Contains(msg, "commitfailedexception") ||
 		strings.Contains(msg, "iceberg_commit_error")

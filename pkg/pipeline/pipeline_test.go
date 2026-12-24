@@ -687,6 +687,29 @@ func TestConnectorLeaseContextCancelsWithLossCause(t *testing.T) {
 	}
 }
 
+func TestLeaseLossIsNotReportedAsCancellation(t *testing.T) {
+	loss := errors.Join(source.ErrConnectorLeaseLost, errors.New("no heartbeat; run the command again"))
+	lease := &mockConnectorLease{done: make(chan struct{}), err: loss}
+	close(lease.done)
+	cancelled := fmt.Errorf("ingestion failed: %w", context.Canceled)
+
+	err := withLeaseLoss(cancelled, loss)
+	require.NotErrorIs(t, err, context.Canceled, "the CLI reports cancellations without a reason")
+	require.ErrorIs(t, err, source.ErrConnectorLeaseLost)
+	require.ErrorContains(t, err, "no heartbeat; run the command again")
+	require.ErrorContains(t, err, "ingestion failed")
+
+	reported := fmt.Errorf("ingestion failed: %w", source.NewConnectorLeaseGuard(lease).Err())
+	require.Equal(t, 1, strings.Count(withLeaseLoss(reported, loss).Error(), "no heartbeat"))
+	require.Equal(t, 1, strings.Count(reported.Error(), source.ErrConnectorLeaseLost.Error()))
+
+	other := errors.New("source failed")
+	require.ErrorIs(t, withLeaseLoss(other, loss), other)
+	require.ErrorIs(t, withLeaseLoss(other, loss), loss)
+	require.Equal(t, loss.Error(), withLeaseLoss(nil, loss).Error())
+	require.Equal(t, cancelled, withLeaseLoss(cancelled, nil), "a run that the user cancels still reports it")
+}
+
 func TestConnectorLeaseContextNormalStopLeavesRunContextActive(t *testing.T) {
 	lease := &mockConnectorLease{done: make(chan struct{})}
 	ctx, stop := connectorLeaseContext(context.Background(), lease)
