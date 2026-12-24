@@ -212,7 +212,10 @@ func testHiveTypes(ctx context.Context, t *testing.T, dest *TrinoDestination) {
 		for _, s := range []strategy.WriteStrategy{&strategy.DeleteInsertStrategy{}, &strategy.AppendStrategy{}, &strategy.ReplaceStrategy{}} {
 			err := run(t, s, cfg, []hiveTypesRow{row("5", "02:30:00.000400")})
 			require.ErrorContains(t, err, `key column "at" has timestamps with microseconds`)
-			require.Equal(t, stored, query(t, "ms", read))
 		}
+		cfg.PrimaryKeys = []string{"id"} // makes replace remove duplicates first
+		err := run(t, &strategy.ReplaceStrategy{}, cfg, []hiveTypesRow{row("5", "02:30:00.000400")})
+		require.ErrorContains(t, err, `key column "at" has timestamps with microseconds`)
+		require.Equal(t, stored, query(t, "ms", read))
 	})
 }

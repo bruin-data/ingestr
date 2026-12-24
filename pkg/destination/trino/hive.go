@@ -287,6 +287,16 @@ func (d *TrinoDestination) noteRoundedKeys(ctx context.Context, table string, ba
 	return d.rejectRoundedKeys(ctx, table, table)
 }
 
+// copyRoundedKeys is for replace, which removes duplicates by merging into a second staging table.
+func (d *TrinoDestination) copyRoundedKeys(from, to string) {
+	d.hiveMicrosecondColumns.Range(func(key, _ any) bool {
+		if staged := key.(stagedColumn); staged.table == from {
+			d.hiveMicrosecondColumns.Store(stagedColumn{to, staged.column}, true)
+		}
+		return true
+	})
+}
+
 // rejectRoundedKeys fails if Hive would round one of the keys or the column that partitions the target.
 // Rows with different keys could then replace each other, and a delete+insert could delete rows next to
 // its interval, because it finds rows by the partition they were stored in.

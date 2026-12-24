@@ -346,14 +346,22 @@ func TestHiveRejectsRoundedKeys(t *testing.T) {
 				}
 			}
 
+			columns := &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}, {Name: "at", DataType: schema.TypeTimestampTZ}}}
+			err := dest.SwapTable(t.Context(), destination.SwapOptions{StagingTable: "sch.stage", TargetTable: "sch.tbl", PrimaryKeys: []string{"at"}, Schema: columns})
+			if tt.rejected {
+				require.ErrorContains(t, err, "can only store milliseconds", "replace of unique keys")
+			} else {
+				require.NotContains(t, fmt.Sprint(err), "can only store milliseconds", "replace of unique keys")
+			}
+
 			// These have no key, but a rounded partition would mislead the next delete+insert.
 			partitioned := tt.server.partitionedBy != ""
+			_ = dest.MergeTable(t.Context(), destination.MergeOptions{StagingTable: "sch.stage", TargetTable: "sch.stage_dedup", PrimaryKeys: []string{"id"}, Columns: []string{"id", "at"}, TargetEmpty: true})
 			before = len(tt.server.queries)
 			for name, err := range map[string]error{
-				"append": write("sch.tbl"),
-				"replace": dest.SwapTable(t.Context(), destination.SwapOptions{StagingTable: "sch.stage", TargetTable: "sch.tbl", Schema: &schema.TableSchema{
-					Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}, {Name: "at", DataType: schema.TypeTimestampTZ}},
-				}}),
+				"append":                write("sch.tbl"),
+				"replace":               dest.SwapTable(t.Context(), destination.SwapOptions{StagingTable: "sch.stage", TargetTable: "sch.tbl", Schema: columns}),
+				"deduplicating replace": dest.SwapTable(t.Context(), destination.SwapOptions{StagingTable: "sch.stage_dedup", TargetTable: "sch.tbl", PrimaryKeys: []string{"id"}, Schema: columns}),
 			} {
 				if partitioned && tt.rejected {
 					require.ErrorContains(t, err, "can only store milliseconds", name)

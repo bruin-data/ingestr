@@ -342,7 +342,7 @@ func (d *TrinoDestination) SwapTable(ctx context.Context, opts destination.SwapO
 	if ctx, err = d.withHiveTypes(ctx, opts.TargetTable, opts.StagingTable); err != nil {
 		return err
 	}
-	if err := d.rejectRoundedKeys(ctx, qualifyTrinoTable(d.parseTableName(opts.StagingTable)), qualifyTrinoTable(d.parseTableName(opts.TargetTable))); err != nil {
+	if err := d.rejectRoundedKeys(ctx, qualifyTrinoTable(d.parseTableName(opts.StagingTable)), qualifyTrinoTable(d.parseTableName(opts.TargetTable)), opts.PrimaryKeys...); err != nil {
 		return err
 	}
 	startSwap := time.Now()
@@ -1193,9 +1193,11 @@ func (d *TrinoDestination) MergeTable(ctx context.Context, opts destination.Merg
 	if ctx, err = d.withHiveTypes(ctx, opts.TargetTable, opts.StagingTable); err != nil {
 		return err
 	}
-	if err := d.rejectRoundedKeys(ctx, qualifyTrinoTable(d.parseTableName(opts.StagingTable)), qualifyTrinoTable(d.parseTableName(opts.TargetTable)), opts.PrimaryKeys...); err != nil {
+	stagingFQN, targetFQN := qualifyTrinoTable(d.parseTableName(opts.StagingTable)), qualifyTrinoTable(d.parseTableName(opts.TargetTable))
+	if err := d.rejectRoundedKeys(ctx, stagingFQN, targetFQN, opts.PrimaryKeys...); err != nil {
 		return err
 	}
+	d.copyRoundedKeys(stagingFQN, targetFQN)
 	if opts.CDCExpectedIncarnation == "" {
 		if opts.TargetEmpty {
 			return d.insertDeduplicated(ctx, opts)
