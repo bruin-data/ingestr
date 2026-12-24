@@ -129,6 +129,7 @@ func TestDeleteInsertTransactional(t *testing.T) {
 				t.Fatalf("Connect() error = %v", err)
 			}
 			defer func() { _ = dest.Close(t.Context()) }()
+			dest.hiveCatalogs = map[string]*hiveTypes{"hive": nil}
 			if !dest.SupportsDeleteInsertStrategy() {
 				t.Fatal("SupportsDeleteInsertStrategy() = false, want true")
 			}

@@ -40,6 +40,11 @@ type TrinoDestination struct {
 	insertSlotsOnce         sync.Once
 	insertSlots             chan struct{}
 	connectorNames          sync.Map
+	hiveMu                  sync.Mutex
+	hiveCatalogs            map[string]*hiveTypes // nil for catalogs of another connector
+	hiveTimestampPartitions sync.Map              // table to the timestamp columns that partition it
+	hiveMicrosecondColumns  sync.Map              // stagedColumn to true
+	targetIsHive            atomic.Bool
 	beforeAtomicPublishStep func(step int, targetTable string) error
 }
 
@@ -93,6 +98,10 @@ func (d *TrinoDestination) PrepareTable(ctx context.Context, opts destination.Pr
 		return err
 	}
 
+	if ctx, err = d.withHiveTypes(ctx, opts.Table); err != nil {
+		return err
+	}
+
 	catalog, schemaName, tableName := d.parseTableName(opts.Table)
 	if err := d.ensureSchemaExists(ctx, catalog, schemaName); err != nil {
 		return fmt.Errorf("failed to ensure schema exists: %w", err)
@@ -114,7 +123,7 @@ func (d *TrinoDestination) PrepareTable(ctx context.Context, opts destination.Pr
 	}
 
 	startCreate := time.Now()
-	createSQL := buildCreateTableSQL(catalog, schemaName, tableName, opts.Schema.Columns, d.jsonType)
+	createSQL := buildCreateTableSQL(catalog, schemaName, tableName, opts.Schema.Columns, &Dialect{jsonType: d.jsonType, hive: hiveTypesFrom(ctx)})
 	config.Debug("[TRINO] CREATE SQL: %s", createSQL)
 	_, err = d.db.ExecContext(ctx, createSQL)
 	if !opts.DropFirst && isTrinoAlreadyExists(err) {
@@ -238,6 +247,10 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 	startTotal := time.Now()
 
 	catalog, schemaName, tableName := d.parseTableName(opts.Table)
+	ctx, err := d.withHiveTypes(ctx, opts.Table)
+	if err != nil {
+		return err
+	}
 
 	guardPred := ""
 	verifyLocks := func() error { return nil }
@@ -324,6 +337,12 @@ func (d *TrinoDestination) SwapTable(ctx context.Context, opts destination.SwapO
 	}
 	var err error
 	if ctx, err = d.maybeRecoverInterruptedAtomicBatches(ctx, opts.TargetTable, opts.StagingTable); err != nil {
+		return err
+	}
+	if ctx, err = d.withHiveTypes(ctx, opts.TargetTable, opts.StagingTable); err != nil {
+		return err
+	}
+	if err := d.rejectRoundedKeys(ctx, qualifyTrinoTable(d.parseTableName(opts.StagingTable)), qualifyTrinoTable(d.parseTableName(opts.TargetTable)), opts.PrimaryKeys...); err != nil {
 		return err
 	}
 	startSwap := time.Now()
@@ -1171,6 +1190,14 @@ func (d *TrinoDestination) MergeTable(ctx context.Context, opts destination.Merg
 	if destination.HasCDCDeletedColumn(opts.Columns) {
 		return d.mergeCDC(ctx, opts)
 	}
+	if ctx, err = d.withHiveTypes(ctx, opts.TargetTable, opts.StagingTable); err != nil {
+		return err
+	}
+	stagingFQN, targetFQN := qualifyTrinoTable(d.parseTableName(opts.StagingTable)), qualifyTrinoTable(d.parseTableName(opts.TargetTable))
+	if err := d.rejectRoundedKeys(ctx, stagingFQN, targetFQN, opts.PrimaryKeys...); err != nil {
+		return err
+	}
+	d.copyRoundedKeys(stagingFQN, targetFQN)
 	if opts.CDCExpectedIncarnation == "" {
 		if opts.TargetEmpty {
 			return d.insertDeduplicated(ctx, opts)
@@ -1376,6 +1403,13 @@ func (d *TrinoDestination) DeleteInsertTable(ctx context.Context, opts destinati
 	targetFQN := fmt.Sprintf("%s.%s.%s", quoteIdentifier(targetCatalog), quoteIdentifier(targetSchema), quoteIdentifier(targetName))
 	quotedIncrementalKey := quoteIdentifier(opts.IncrementalKey)
 
+	ctx, err := d.withHiveTypes(ctx, opts.TargetTable, opts.StagingTable)
+	if err != nil {
+		return err
+	}
+	if err := d.rejectRoundedKeys(ctx, stagingFQN, targetFQN, append([]string{opts.IncrementalKey}, opts.PrimaryKeys...)...); err != nil {
+		return err
+	}
 	tx, err := d.BeginTransaction(ctx)
 	if err != nil {
 		return err
@@ -1422,12 +1456,20 @@ func (d *TrinoDestination) DeleteInsertTable(ctx context.Context, opts destinati
 
 func (d *TrinoDestination) SCD2Table(ctx context.Context, opts destination.SCD2Options) error {
 	startOp := time.Now()
+	ctx, err := d.withHiveTypes(ctx, opts.TargetTable, opts.StagingTable)
+	if err != nil {
+		return err
+	}
 
 	stagingCatalog, stagingSchema, stagingName := d.parseTableName(opts.StagingTable)
 	targetCatalog, targetSchema, targetName := d.parseTableName(opts.TargetTable)
 
 	stagingFQN := fmt.Sprintf("%s.%s.%s", quoteIdentifier(stagingCatalog), quoteIdentifier(stagingSchema), quoteIdentifier(stagingName))
 	targetFQN := fmt.Sprintf("%s.%s.%s", quoteIdentifier(targetCatalog), quoteIdentifier(targetSchema), quoteIdentifier(targetName))
+
+	if err := d.rejectRoundedKeys(ctx, stagingFQN, targetFQN, opts.PrimaryKeys...); err != nil {
+		return err
+	}
 
 	// Build column comparison for change detection (excluding metadata columns and PKs)
 	nonPKColumns := filterSCD2Columns(opts.Columns, destination.SCD2NonDataColumns(opts.PrimaryKeys))
@@ -1556,6 +1598,10 @@ func (d *TrinoDestination) GetTableSchema(ctx context.Context, table string) (*s
 	if err != nil {
 		return nil, err
 	}
+	if ctx, err = d.withHiveTypes(ctx, table); err != nil {
+		return nil, err
+	}
+	d.targetIsHive.Store(hiveTypesFrom(ctx) != nil)
 
 	found, err := d.readTableSchema(ctx, table, catalog, schemaName, tableName)
 	if err != nil || found != nil {
@@ -1770,14 +1816,14 @@ func qualifyTrinoTable(catalog, schemaName, table string) string {
 	return fmt.Sprintf("%s.%s.%s", quoteIdentifier(catalog), quoteIdentifier(schemaName), quoteIdentifier(table))
 }
 
-func buildCreateTableSQL(catalog, schemaName, table string, columns []schema.Column, jsonType jsonTypeMode) string {
-	return buildCreateTableSQLWithOptions(catalog, schemaName, table, columns, jsonType, true, "")
+func buildCreateTableSQL(catalog, schemaName, table string, columns []schema.Column, dialect *Dialect) string {
+	return buildCreateTableSQLWithOptions(catalog, schemaName, table, columns, dialect, true, "")
 }
 
-func buildCreateTableSQLWithOptions(catalog, schemaName, table string, columns []schema.Column, jsonType jsonTypeMode, ifNotExists bool, lsnComment string) string {
+func buildCreateTableSQLWithOptions(catalog, schemaName, table string, columns []schema.Column, dialect *Dialect, ifNotExists bool, lsnComment string) string {
 	var colDefs []string
 	for _, col := range columns {
-		colType := mapDataTypeToTrino(col, jsonType)
+		colType := dialect.TypeName(col)
 		def := fmt.Sprintf("%s %s", quoteIdentifier(col.Name), colType)
 		if lsnComment != "" && strings.EqualFold(col.Name, destination.CDCLSNColumn) {
 			def += " COMMENT " + escapeString(lsnComment)
@@ -1798,7 +1844,7 @@ func buildCreateTableSQLWithOptions(catalog, schemaName, table string, columns [
 	if lsnComment != "" {
 		sqlStr += "\nCOMMENT " + escapeString(lsnComment)
 	}
-	if jsonType.normalized() == jsonTypeVariant {
+	if dialect.jsonType.normalized() == jsonTypeVariant {
 		sqlStr += "\nWITH (format_version = 3)"
 	}
 

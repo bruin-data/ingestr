@@ -33,11 +33,11 @@ func TestBuildCreateTableSQLJSONTypes(t *testing.T) {
 		{Name: "payload", DataType: schema.TypeJSON},
 	}
 
-	varcharSQL := buildCreateTableSQL("iceberg", "events", "records", columns, jsonTypeVarchar)
+	varcharSQL := buildCreateTableSQL("iceberg", "events", "records", columns, &Dialect{})
 	require.Contains(t, varcharSQL, `"payload" VARCHAR`)
 	require.NotContains(t, varcharSQL, "format_version")
 
-	variantSQL := buildCreateTableSQL("iceberg", "events", "records", columns, jsonTypeVariant)
+	variantSQL := buildCreateTableSQL("iceberg", "events", "records", columns, &Dialect{jsonType: jsonTypeVariant})
 	require.Contains(t, variantSQL, `"payload" VARIANT`)
 	require.Contains(t, variantSQL, "WITH (format_version = 3)")
 }

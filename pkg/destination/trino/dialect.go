@@ -10,6 +10,7 @@ import (
 // Dialect implements the destination.Dialect interface for Trino.
 type Dialect struct {
 	jsonType jsonTypeMode
+	hive     *hiveTypes
 }
 
 func (d *Dialect) Name() string {
@@ -35,7 +36,7 @@ func (d *Dialect) SupportsAlterType() bool {
 }
 
 func (d *Dialect) TypeName(col schema.Column) string {
-	return mapDataTypeToTrino(col, d.jsonType)
+	return d.hive.name(mapDataTypeToTrino(col, d.jsonType))
 }
 
 func (d *Dialect) QuoteIdentifier(name string) string {

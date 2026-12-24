@@ -111,7 +111,7 @@ func writeTexts(t *testing.T, server *limitedTrino, texts ...string) error {
 	db, err := sql.Open("trino", strings.Replace(httpServer.URL, "http://", "http://test@", 1))
 	require.NoError(t, err)
 	defer func() { _ = db.Close() }()
-	d := &TrinoDestination{db: db, catalog: "cat", schema: "sch"}
+	d := &TrinoDestination{db: db, catalog: "cat", schema: "sch", hiveCatalogs: map[string]*hiveTypes{"cat": nil}}
 
 	records := make(chan source.RecordBatchResult, 1)
 	records <- source.RecordBatchResult{Batch: textBatch(0, texts...)}
@@ -144,7 +144,7 @@ func repeated(n int, text string) []string {
 func TestWriteSplitsInserts(t *testing.T) {
 	t.Parallel()
 
-	fixed := newInsertStatement(`"cat"."sch"."tbl"`, textSchema, nil, jsonTypeVarchar).fixedLength
+	fixed := newInsertStatement(`"cat"."sch"."tbl"`, textSchema, nil, &Dialect{}).fixedLength
 	oneEmptyRow := fixed + len(`[0,""]`)
 	const nextEmptyRow = len(`,[1,""]`)
 	at := func(limit int) string { return strings.Repeat("x", limit-oneEmptyRow) }
@@ -210,7 +210,7 @@ func TestWriteRowTooLargeForServer(t *testing.T) {
 	server := &limitedTrino{queryLimit: 1000, headerLimit: 10}
 	err := writeTexts(t, server, "a", strings.Repeat("x", 2000), "b")
 	require.ErrorContains(t, err, `table "cat"."sch"."tbl"`)
-	require.ErrorContains(t, err, fmt.Sprintf("INSERT has %d characters", 2000+len(`[1,""]`)+newInsertStatement(`"cat"."sch"."tbl"`, textSchema, nil, jsonTypeVarchar).fixedLength))
+	require.ErrorContains(t, err, fmt.Sprintf("INSERT has %d characters", 2000+len(`[1,""]`)+newInsertStatement(`"cat"."sch"."tbl"`, textSchema, nil, &Dialect{}).fixedLength))
 	require.ErrorContains(t, err, "limit is 1000 (query.max-length)")
 	require.ErrorContains(t, err, `column "v" with 2002 characters`)
 	require.ErrorContains(t, err, "431")
@@ -282,7 +282,7 @@ func TestInsertStatement(t *testing.T) {
 		{Name: `a"b`, Type: arrow.FixedWidthTypes.Date32},
 		{Name: "Ref", Type: arrow.BinaryTypes.String},
 	}, nil)
-	stmt := newInsertStatement(`"c"."s"."t"`, arrowSchema, map[string]bool{"ref": true}, jsonTypeVarchar)
+	stmt := newInsertStatement(`"c"."s"."t"`, arrowSchema, map[string]bool{"ref": true}, &Dialect{})
 	rows := []insertRow{{json: `[1,"2024-01-01",null]`}, {json: `[2,null,null]`}}
 	want := `INSERT INTO "c"."s"."t" ("id", "a""b", "Ref")
 SELECT c0, CAST(c1 AS DATE), CAST(c2 AS UUID)

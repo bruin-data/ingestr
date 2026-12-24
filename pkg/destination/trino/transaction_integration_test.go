@@ -107,6 +107,11 @@ func TestDeleteInsertStrategyHiveTransaction(t *testing.T) {
 					FileMode:          0o644,
 				},
 				{
+					Reader:            strings.NewReader(hiveCatalogProperties + "hive.timestamp-precision=NANOSECONDS\n"),
+					ContainerFilePath: "/etc/trino/catalog/hive_ns.properties",
+					FileMode:          0o644,
+				},
+				{
 					Reader:            strings.NewReader(hdfsSiteXML),
 					ContainerFilePath: "/etc/trino/hdfs-site.xml",
 					FileMode:          0o644,
@@ -238,6 +243,8 @@ func TestDeleteInsertStrategyHiveTransaction(t *testing.T) {
 		require.NoError(t, dest.db.QueryRowContext(ctx, "SHOW CREATE TABLE hive.ingestr_it.replace_partitioned").Scan(&ddl))
 		require.Contains(t, ddl, "partitioned_by = ARRAY['partition_id']")
 	})
+
+	t.Run("types Hive lacks", func(t *testing.T) { testHiveTypes(ctx, t, dest) })
 
 	sourcePath := filepath.Join(t.TempDir(), "source.duckdb")
 	sourceDialect := duckdb.NewDialect()

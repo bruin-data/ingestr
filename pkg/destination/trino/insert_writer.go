@@ -113,7 +113,11 @@ func (w *insertWriter) read(records <-chan source.RecordBatchResult) error {
 			if batchSchema := result.Batch.Schema(); current == nil || !current.Equal(batchSchema) {
 				w.flush()
 				current = batchSchema
-				w.stmt = newInsertStatement(w.table, current, w.uuidColumns, w.d.jsonType)
+				w.stmt = newInsertStatement(w.table, current, w.uuidColumns, &Dialect{jsonType: w.d.jsonType, hive: hiveTypesFrom(w.ctx)})
+			}
+			if err := w.d.noteRoundedKeys(w.ctx, w.table, result.Batch); err != nil {
+				result.Batch.Release()
+				return err
 			}
 			w.addBatch(result.Batch)
 			result.Batch.Release()

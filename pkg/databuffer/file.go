@@ -8,9 +8,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -319,6 +321,11 @@ func castArrayToType(ctx context.Context, arr arrow.Array, target arrow.DataType
 		}
 	}
 
+	// Arrow writes 24:00:00, a valid time in PostgreSQL, as 00:00:00.
+	if times, ok := arr.(*array.Time64); ok && target.ID() == arrow.STRING && slices.Contains(times.Time64Values(), endOfDay(times)) {
+		return castEndOfDayTimes(times), nil
+	}
+
 	// For numeric → timestamp, cast to string first so the string→timestamp
 	// path can detect the unit via dateparse (seconds vs milliseconds vs micros).
 	if target.ID() == arrow.TIMESTAMP && arrowconv.IsNumeric(arr.DataType()) {
@@ -389,6 +396,26 @@ func castArrayToType(ctx context.Context, arr arrow.Array, target arrow.DataType
 	}
 
 	return nil, err
+}
+
+func endOfDay(times *array.Time64) arrow.Time64 {
+	return arrow.Time64(24 * time.Hour / times.DataType().(*arrow.Time64Type).Unit.Multiplier())
+}
+
+func castEndOfDayTimes(times *array.Time64) arrow.Array {
+	builder := array.NewStringBuilder(memory.DefaultAllocator)
+	defer builder.Release()
+	for i := range times.Len() {
+		switch text := times.ValueStr(i); {
+		case times.IsNull(i):
+			builder.AppendNull()
+		case times.Value(i) == endOfDay(times):
+			builder.Append("24" + text[len("00"):])
+		default:
+			builder.Append(text)
+		}
+	}
+	return builder.NewArray()
 }
 
 func castVariableListToList(ctx context.Context, values array.VarLenListLike, target *arrow.ListType, safe bool) (arrow.Array, error) {

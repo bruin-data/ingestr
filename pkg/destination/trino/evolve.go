@@ -15,6 +15,9 @@ import (
 )
 
 func (d *TrinoDestination) NormalizeSchemaEvolutionSourceColumn(source, dest schema.Column) schema.Column {
+	if d.targetIsHive.Load() {
+		source = hiveSourceColumn(source, dest)
+	}
 	if d.jsonType.normalized() != jsonTypeVariant {
 		if source.DataType == schema.TypeJSON && dest.DataType == schema.TypeString {
 			source.DataType = schema.TypeString
@@ -58,6 +61,10 @@ func (d *TrinoDestination) NormalizeSchemaEvolutionSourceColumn(source, dest sch
 
 // CheckSchemaEvolution fails before any row is read when the table can't take the changes.
 func (d *TrinoDestination) CheckSchemaEvolution(ctx context.Context, load schemaevolution.SchemaEvolutionLoad) error {
+	ctx, err := d.withHiveTypes(ctx, load.Table)
+	if err != nil {
+		return err
+	}
 	plan, err := d.planSchemaEvolution(ctx, load.Table, load.Comparison)
 	if err != nil {
 		return err
@@ -132,6 +139,10 @@ func (d *TrinoDestination) ApplySchemaEvolutionIfIncarnation(ctx context.Context
 
 // applySchemaEvolution calls check right before every statement that changes the table.
 func (d *TrinoDestination) applySchemaEvolution(ctx context.Context, table string, comparison *schemaevolution.SchemaComparison, check func() error) ([]string, error) {
+	ctx, err := d.withHiveTypes(ctx, table)
+	if err != nil {
+		return nil, err
+	}
 	plan, err := d.planSchemaEvolution(ctx, table, comparison)
 	if err != nil {
 		return nil, err
@@ -141,7 +152,7 @@ func (d *TrinoDestination) applySchemaEvolution(ctx context.Context, table strin
 			return nil, err
 		}
 	}
-	return destination.ApplyEvolution(ctx, &checkedTrino{d, check}, &Dialect{jsonType: d.jsonType}, plan.table.fqn(), plan.rest)
+	return destination.ApplyEvolution(ctx, &checkedTrino{d, check}, &Dialect{jsonType: d.jsonType, hive: hiveTypesFrom(ctx)}, plan.table.fqn(), plan.rest)
 }
 
 type checkedTrino struct {
@@ -192,7 +203,7 @@ func (d *TrinoDestination) planSchemaEvolution(ctx context.Context, table string
 		return plan, nil
 	}
 
-	dialect := &Dialect{jsonType: d.jsonType}
+	dialect := &Dialect{jsonType: d.jsonType, hive: hiveTypesFrom(ctx)}
 	var typeChanges []schemaevolution.SchemaChange
 	for _, change := range comparison.Changes {
 		if change.Type != schemaevolution.ChangeWidenType && change.Type != schemaevolution.ChangeOverrideType {
@@ -236,7 +247,7 @@ func (d *TrinoDestination) planSchemaEvolution(ctx context.Context, table string
 // two loads that need different types could undo each other's change and round values. If another load's
 // change to the table makes the statement fail, it is tried again.
 func (d *TrinoDestination) widenColumn(ctx context.Context, table trinoTable, change trinoTypeChange, check func() error) error {
-	ddl := (&Dialect{jsonType: d.jsonType}).AlterColumnTypeSQL(table.fqn(), change.column.Name, change.column)
+	ddl := (&Dialect{jsonType: d.jsonType, hive: hiveTypesFrom(ctx)}).AlterColumnTypeSQL(table.fqn(), change.column.Name, change.column)
 	var before map[string]string
 	var alterErr error
 	for {

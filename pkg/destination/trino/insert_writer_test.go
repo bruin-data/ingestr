@@ -117,7 +117,7 @@ func (f *gatedTrino) open() *TrinoDestination {
 	db, err := sql.Open("trino", strings.Replace(f.server.URL, "http://", "http://test@", 1))
 	require.NoError(f.t, err)
 	f.t.Cleanup(func() { _ = db.Close() })
-	return &TrinoDestination{db: db, catalog: "cat", schema: "sch"}
+	return &TrinoDestination{db: db, catalog: "cat", schema: "sch", hiveCatalogs: map[string]*hiveTypes{"cat": nil}}
 }
 
 // rowsSource sends n rows in batches of the given size and leaves the channel open if asked to.

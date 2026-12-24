@@ -241,8 +241,45 @@ Managed CDC is built for the Iceberg connector. Other connectors that support `M
 Trino automatically handles most SQL data type conversions. When used as a destination:
 - JSON types are converted to `VARCHAR` by default, or to Iceberg v3 `VARIANT` with `json_type=variant`
 - Binary types are converted to TEXT/VARCHAR
+- Hive tables store timestamps with a time zone, UUIDs and times [as other types](#hive-tables)
 - When a source column's type changes, [the target column is widened if the connector allows it](#when-a-column-s-type-changes)
 - Timestamps without a time zone are treated as UTC, whatever the Trino server's own time zone. ingestr sets its session time zone to UTC. If the server overrides this with `sql.forced-session-time-zone`, `delete+insert` on a timestamp key without a time zone uses that zone for the interval bounds
+
+### Hive tables
+
+Hive has no type for timestamps with a time zone, UUIDs and times. In a catalog that uses Trino's Hive connector, ingestr stores them like this, also inside arrays. This includes ingestr's own `_ingestr_loaded_at`, `_scd_valid_from` and `_scd_valid_to`. Other connectors keep the original types.
+
+| Source type | Stored as | Example |
+|---|---|---|
+| Timestamp with time zone | `timestamp`, in UTC | `2024-03-10 01:30:00-05:00` becomes `2024-03-10 06:30:00`. **The original offset is lost** |
+| UUID | `varchar`, in lower case | `a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11` |
+| Time | `varchar`, always with six digits after the second, so that it sorts correctly | `09:05:00.000000` |
+
+Tables you created yourself also work, for example with `varchar(36)` or `char(36)` for UUIDs. If a table has no `_ingestr_loaded_at` column, the first load adds it, and older rows have NULL there. Use `--no-load-timestamp` to leave it out.
+
+`merge` and `scd2` need a transactional table, which ingestr doesn't create. Create it before the first load, with `WITH (format = 'ORC', transactional = true)`. For `scd2`, add the columns `_scd_valid_from timestamp`, `_scd_valid_to timestamp` and `_scd_is_current boolean`. CDC is not supported on Hive.
+
+ingestr recognizes a Hive catalog by its connector, not by its name. If the Trino user can't read `system.metadata.catalogs`, ingestr looks at the catalog's session properties instead, which needs no privileges. Keep `--staging-dataset` in the same catalog as the target.
+
+#### Timestamp precision
+
+ingestr writes microseconds. A Hive catalog accepts a single precision, which is milliseconds unless `hive.timestamp-precision` says otherwise, so ingestr sets the session property `<catalog>.timestamp_precision` to `MICROSECONDS` for its own statements. A catalog set to `NANOSECONDS` stays that way.
+
+**Other Trino sessions still read with the catalog's precision, and round to milliseconds by default.** To see the microseconds, run `SET SESSION <catalog>.timestamp_precision = 'MICROSECONDS'`, or set `hive.timestamp-precision=MICROSECONDS` in the catalog.
+
+Timestamps are rounded to milliseconds, with a warning, in these cases:
+
+- The connection sets `<catalog>.timestamp_precision` to `MILLISECONDS`.
+- The catalog uses milliseconds and the user may not set the session property.
+- The table is partitioned by a timestamp column. Hive only supports milliseconds there, and that applies to all timestamps of the table.
+
+In these cases, a load fails if the incremental key of `delete+insert`, a primary key or the timestamp column that partitions the table has microseconds. Different keys could become equal, and a later `DELETE` or `MERGE` could lose rows. Keys that are exact in milliseconds, such as dates and hours, work as usual.
+
+Trino's file formats have limits of their own:
+
+- **Avro** only stores milliseconds. ingestr doesn't warn about this.
+- **ORC**, Trino's default, returns timestamps with a fraction in the last second before 1970 one second late.
+- **Parquet, Avro and RCBinary** move timestamps by an hour if they fall into the hour that the clocks skip in the Trino server's time zone. Run Trino in UTC to avoid that, or set `hive.parquet.time-zone=UTC` or `hive.rcfile.time-zone=UTC` in the catalog. Avro has no such setting.
 
 ## Limitations
 

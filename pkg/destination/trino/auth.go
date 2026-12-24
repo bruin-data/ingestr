@@ -162,6 +162,7 @@ func buildAndRegisterCustomClient(q url.Values) (string, *transactionRegistry, e
 	// Without a session zone Trino uses the server's, which shifts timestamps that have
 	// no zone when they meet ones that do. ingestr treats those as UTC.
 	var rt http.RoundTripper = &headerRoundTripper{base: transport, headers: http.Header{timeZoneHeader: {"UTC"}}}
+	rt = &hiveSessionRoundTripper{base: rt}
 	transactions := newTransactionRegistry()
 	rt = &transactionRoundTripper{base: rt, registry: transactions}
 	if headers != nil {
