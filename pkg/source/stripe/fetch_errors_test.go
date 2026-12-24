@@ -38,6 +38,11 @@ func serveObjects(t *testing.T, failStatus int) {
 			_, _ = fmt.Fprintf(w, `{"id":%q}`, id)
 		}
 	}))
+	useStripeServer(t, srv)
+}
+
+func useStripeServer(t *testing.T, srv *httptest.Server) {
+	t.Helper()
 	t.Cleanup(srv.Close)
 
 	originalKey := stripego.Key

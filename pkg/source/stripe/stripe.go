@@ -608,6 +608,13 @@ func (s *StripeSource) readTableFromEvents(ctx context.Context, tableName, event
 					config.Debug("[STRIPE] Failed to fetch %s %s: %v (skipping)", tableName, id, err)
 					continue
 				}
+				if tableName == "invoice" {
+					// The invoice was readable, so no error here may skip it.
+					if err := completeInvoiceLines(fetchCtx, obj); err != nil {
+						cancelFetch(err)
+						return
+					}
+				}
 				select {
 				case objects <- obj:
 				case <-fetchCtx.Done():
@@ -1438,8 +1445,65 @@ func (s *StripeSource) readInvoices(ctx context.Context, opts source.ReadOptions
 		if !iter.Next() {
 			return nil, false, "", iter.Err()
 		}
-		return extractRawListItems(iter.InvoiceList().LastResponse.RawJSON)
+		invoices, hasMore, lastID, err := extractRawListItems(iter.InvoiceList().LastResponse.RawJSON)
+		if err != nil {
+			return nil, false, "", err
+		}
+		for _, inv := range invoices {
+			if err := completeInvoiceLines(ctx, inv); err != nil {
+				return nil, false, "", err
+			}
+		}
+		return invoices, hasMore, lastID, nil
 	})
+}
+
+// completeInvoiceLines fetches the lines that Stripe left out of the invoice.
+// Invoices embed only the first lines and set lines.has_more when there are others.
+func completeInvoiceLines(ctx context.Context, inv map[string]interface{}) error {
+	lines, _ := inv["lines"].(map[string]interface{})
+	hasMore, _ := lines["has_more"].(bool)
+	if !hasMore {
+		return nil
+	}
+
+	invoiceID, _ := inv["id"].(string)
+	data, _ := lines["data"].([]interface{})
+	var cursor string
+	if len(data) > 0 {
+		last, _ := data[len(data)-1].(map[string]interface{})
+		cursor, _ = last["id"].(string)
+	}
+
+	for hasMore {
+		if cursor == "" {
+			return fmt.Errorf("failed to paginate lines for invoice %s: missing cursor", invoiceID)
+		}
+
+		params := &stripe.InvoiceListLinesParams{Invoice: stripe.String(invoiceID)}
+		params.Context = ctx
+		params.Limit = stripe.Int64(int64(defaultBatchSize))
+		params.StartingAfter = stripe.String(cursor)
+
+		iter := invoice.ListLines(params)
+		if err := iter.Err(); err != nil {
+			return fmt.Errorf("failed to fetch lines for invoice %s: %w", invoiceID, err)
+		}
+
+		var items []map[string]interface{}
+		var err error
+		items, hasMore, cursor, err = extractRawListItems(iter.InvoiceLineItemList().LastResponse.RawJSON)
+		if err != nil {
+			return fmt.Errorf("failed to parse lines for invoice %s: %w", invoiceID, err)
+		}
+		for _, item := range items {
+			data = append(data, item)
+		}
+	}
+
+	lines["data"] = data
+	lines["has_more"] = false
+	return nil
 }
 
 func (s *StripeSource) readInvoiceItems(ctx context.Context, opts source.ReadOptions, batchSize int, intervalStart, intervalEnd *time.Time, results chan<- source.RecordBatchResult) error {
