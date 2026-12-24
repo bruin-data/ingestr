@@ -12,6 +12,7 @@ import (
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
+	"github.com/trinodb/trino-go-client/trino"
 )
 
 // singleCommitMergeConnectors apply a MERGE in one commit and don't enforce keys. The connectors for
@@ -73,7 +74,11 @@ func (d *TrinoDestination) checkDeleteInsertTable(ctx context.Context, table, ke
 // swap an interval with one MERGE.
 func (d *TrinoDestination) checkIntervalMerge(ctx context.Context, table, incrementalKey string) error {
 	catalog, schemaName, tableName := d.parseTableName(table)
-	if name := d.connectorName(ctx, catalog); name != "" && !slices.Contains(singleCommitMergeConnectors, name) {
+	if name := d.connectorName(ctx, catalog); name == "" {
+		if err := d.checkPropertiesTable(ctx, table); err != nil {
+			return err
+		}
+	} else if !slices.Contains(singleCommitMergeConnectors, name) {
 		return fmt.Errorf("the %s connector does not support replacing rows in one commit", name)
 	}
 	key := quoteIdentifier(incrementalKey)
@@ -85,6 +90,18 @@ func (d *TrinoDestination) checkIntervalMerge(ctx context.Context, table, increm
 		return fmt.Errorf("failed to plan a MERGE: %w", err)
 	}
 	return nil
+}
+
+// checkPropertiesTable recognizes singleCommitMergeConnectors if the user isn't allowed to see the
+// connector's name: they have a $properties table for every table, and the connectors for databases don't.
+func (d *TrinoDestination) checkPropertiesTable(ctx context.Context, table string) error {
+	catalog, schemaName, tableName := d.parseTableName(table)
+	_, err := d.db.ExecContext(ctx, "EXPLAIN SELECT 1 FROM "+qualifyTrinoTable(catalog, schemaName, tableName+"$properties"))
+	var trinoErr *trino.ErrTrino
+	if errors.As(err, &trinoErr) && (trinoErr.ErrorName == "TABLE_NOT_FOUND" || trinoErr.ErrorName == "PERMISSION_DENIED") {
+		return fmt.Errorf("the connector does not support replacing rows in one commit, or this user can't read its name in system.metadata.catalogs: %v", err)
+	}
+	return err
 }
 
 func (d *TrinoDestination) DeleteInsertTable(ctx context.Context, opts destination.DeleteInsertOptions) error {
