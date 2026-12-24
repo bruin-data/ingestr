@@ -113,15 +113,15 @@ type insertStatement struct {
 	fixedLength int // of prefix and suffix
 }
 
-func newInsertStatement(table string, arrowSchema *arrow.Schema, uuidColumns map[string]bool, jsonType jsonTypeMode) insertStatement {
+func newInsertStatement(table string, arrowSchema *arrow.Schema, uuidColumns map[string]bool, dialect *Dialect) insertStatement {
 	stmt := insertStatement{table: table}
 	var refs, values, wireTypes []string
 	for i, field := range arrowSchema.Fields() {
-		wireType, decode := insertColumnType(field.Type, jsonType, uuidColumns[strings.ToLower(field.Name)])
+		wireType, decode := insertColumnType(field.Type, dialect.jsonType, uuidColumns[strings.ToLower(field.Name)])
 		ref := fmt.Sprintf("c%d", i)
 		stmt.columns = append(stmt.columns, field.Name)
 		refs = append(refs, ref)
-		values = append(values, fmt.Sprintf(decode, ref))
+		values = append(values, fmt.Sprintf(dialect.hive.name(decode), ref))
 		wireTypes = append(wireTypes, ref+" "+wireType)
 	}
 	stmt.prefix = fmt.Sprintf("INSERT INTO %s (%s)\nSELECT %s\nFROM UNNEST(CAST(json_parse('[", table, strings.Join(quoteColumns(stmt.columns), ", "), strings.Join(values, ", "))

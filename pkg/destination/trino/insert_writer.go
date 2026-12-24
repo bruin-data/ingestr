@@ -113,7 +113,7 @@ func (w *insertWriter) read(records <-chan source.RecordBatchResult) error {
 			if batchSchema := result.Batch.Schema(); current == nil || !current.Equal(batchSchema) {
 				w.flush()
 				current = batchSchema
-				w.stmt = newInsertStatement(w.table, current, w.uuidColumns, w.d.jsonType)
+				w.stmt = newInsertStatement(w.table, current, w.uuidColumns, &Dialect{jsonType: w.d.jsonType, hive: hiveTypesFrom(w.ctx)})
 			}
 			w.addBatch(result.Batch)
 			result.Batch.Release()

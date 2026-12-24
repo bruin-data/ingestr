@@ -1006,6 +1006,33 @@ func TestCastRecordToSchema_NestedArrowJSONPreservesSlicedOffsets(t *testing.T) 
 	assert.True(t, jsonValues.IsNull(1))
 }
 
+func TestCastRecordToSchema_EndOfDayTimeToString(t *testing.T) {
+	for _, unit := range []arrow.TimeUnit{arrow.Microsecond, arrow.Nanosecond} {
+		t.Run(unit.String(), func(t *testing.T) {
+			sourceType := &arrow.Time64Type{Unit: unit}
+			builder := array.NewTime64Builder(memory.DefaultAllocator, sourceType)
+			defer builder.Release()
+			perSecond := arrow.Time64(time.Second / unit.Multiplier())
+			builder.AppendValues([]arrow.Time64{0, 24 * 3600 * perSecond, 3600 * perSecond}, nil)
+			builder.AppendNull()
+			times := builder.NewArray()
+			defer times.Release()
+			record := array.NewRecordBatch(arrow.NewSchema([]arrow.Field{{Name: "t", Type: sourceType, Nullable: true}}, nil), []arrow.Array{times}, 4)
+			defer record.Release()
+
+			casted, err := CastRecordToSchema(record, arrow.NewSchema([]arrow.Field{{Name: "t", Type: arrow.BinaryTypes.String, Nullable: true}}, nil), true)
+			require.NoError(t, err)
+			defer casted.Release()
+			texts := casted.Column(0).(*array.String)
+			fraction := texts.Value(0)[len("00:00:00"):]
+			assert.Equal(t, "00:00:00"+fraction, texts.Value(0))
+			assert.Equal(t, "24:00:00"+fraction, texts.Value(1))
+			assert.Equal(t, "01:00:00"+fraction, texts.Value(2))
+			assert.True(t, texts.IsNull(3))
+		})
+	}
+}
+
 func TestCastRecordToSchema_PrimitiveVariableListsRemainArrays(t *testing.T) {
 	for _, sourceType := range []arrow.DataType{
 		arrow.ListOf(arrow.PrimitiveTypes.Int32),

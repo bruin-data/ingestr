@@ -264,6 +264,7 @@ func connectFakeTrino(t *testing.T, f *fakeTrino) *TrinoDestination {
 	require.NoError(t, dest.Connect(t.Context(), fmt.Sprintf("trino://user@%s/cat/public", strings.TrimPrefix(server.URL, "http://"))))
 	t.Cleanup(func() { _ = dest.Close(t.Context()) })
 	dest.atomicRecoveryEnabled = false
+	dest.hiveCatalogs = map[string]*hiveTypes{"cat": nil}
 	return dest
 }
 
@@ -474,6 +475,7 @@ func TestReplaceAtTheSameTime(t *testing.T) {
 						}
 						defer func() { _ = dest.Close(t.Context()) }()
 						dest.atomicRecoveryEnabled = false
+						dest.hiveCatalogs = map[string]*hiveTypes{"cat": nil}
 						return dest.SwapTable(t.Context(), destination.SwapOptions{
 							StagingTable: "_bruin_staging.stg_" + user, TargetTable: "public.people",
 							Schema: &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}},

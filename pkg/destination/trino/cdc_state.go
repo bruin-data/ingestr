@@ -70,7 +70,7 @@ func (d *TrinoDestination) ValidateManagedCDCState() error {
 	if strings.TrimSpace(d.catalog) == "" {
 		return errors.New("trino managed CDC requires a catalog")
 	}
-	return nil
+	return d.rejectHiveCDC()
 }
 
 func (d *TrinoDestination) RequiresSerializedCDCRuns() bool { return true }
@@ -742,7 +742,7 @@ func (d *TrinoDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Context, cl
 		schemaName,
 		tableName,
 		targetSchema.Columns,
-		d.jsonType,
+		&Dialect{jsonType: d.jsonType},
 		false,
 		trinoIncarnationCommentPrefix+marker,
 	)
