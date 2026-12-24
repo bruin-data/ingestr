@@ -808,7 +808,7 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 			return fmt.Errorf("schema evolution failed: %w", err)
 		}
 		if evolutionPlan != nil && evolutionPlan.FinalSchema != nil {
-			p.keepUnboundedDecimals(evolutionPlan.FinalSchema, fullSchema)
+			p.keepArrayDecimals(evolutionPlan.FinalSchema, fullSchema)
 			destSchema = evolutionPlan.FinalSchema
 		}
 	}
@@ -1201,37 +1201,24 @@ func applyExtractReadSchemaOverrides(tableSchema *schema.TableSchema, columnsSpe
 	return nil
 }
 
-// unboundedStagingDecimal returns the precision and scale that stage a source
-// decimal for a column without a precision. It leaves room for 38 integer digits,
-// because the declared precision may come from an override that the values exceed.
-// A source without decimals fits the default staging type.
-func unboundedStagingDecimal(src schema.Column) (precision, scale int) {
-	if src.Scale <= 0 && src.Precision <= 38 {
-		return 0, 0
-	}
-	return min(max(38, src.Precision-src.Scale)+src.Scale, 76), src.Scale
-}
-
-// keepUnboundedDecimals gives target columns without a decimal precision a
-// staging type that keeps the source's scale. Otherwise they would be staged as
-// DECIMAL(38,0), which drops every decimal. Arrays get the source's element type,
-// and are only covered for sources that report rounding.
-func (p *Pipeline) keepUnboundedDecimals(final, sourceSchema *schema.TableSchema) {
-	if final == nil || sourceSchema == nil {
+// keepArrayDecimals gives unbounded numeric[] target columns the source's
+// element type for staging. Without a precision they would be staged as
+// DECIMAL(38,0)[], which drops every decimal.
+func (p *Pipeline) keepArrayDecimals(final, sourceSchema *schema.TableSchema) {
+	if p.decimalLoss == nil || final == nil || sourceSchema == nil {
 		return
+	}
+	isDecimalArray := func(col schema.Column) bool {
+		return col.DataType == schema.TypeArray && col.ArrayType == schema.TypeDecimal
 	}
 	for i := range final.Columns {
 		col := &final.Columns[i]
-		isArray := p.decimalLoss != nil && col.DataType == schema.TypeArray && col.ArrayType == schema.TypeDecimal
-		if col.Precision > 0 || (col.DataType != schema.TypeDecimal && !isArray) {
+		if !isDecimalArray(*col) || col.Precision > 0 {
 			continue
 		}
 		for _, src := range sourceSchema.Columns {
-			if strings.EqualFold(src.Name, col.Name) && src.DataType == col.DataType && src.ArrayType == col.ArrayType {
+			if strings.EqualFold(src.Name, col.Name) && isDecimalArray(src) {
 				col.Precision, col.Scale = src.Precision, src.Scale
-				if !isArray {
-					col.Precision, col.Scale = unboundedStagingDecimal(src)
-				}
 			}
 		}
 	}
@@ -2001,7 +1988,7 @@ func (p *Pipeline) runMultiTable(ctx context.Context, src source.MultiTableSourc
 			}
 			if plan != nil {
 				evolutionPlans[table.Name] = plan
-				p.keepUnboundedDecimals(plan.FinalSchema, table.Schema)
+				p.keepArrayDecimals(plan.FinalSchema, table.Schema)
 				p.warnNarrowDecimalColumns(table, plan.FinalSchema)
 			}
 		}
@@ -2353,8 +2340,32 @@ func buildFinalSchema(destinationSchema, sourceSchema *schema.TableSchema, compa
 	finalSchema := schemaevolution.BuildFinalSchema(destinationSchema, comparison)
 	if finalSchema != nil && sourceSchema != nil {
 		finalSchema.IncrementalKey = sourceSchema.IncrementalKey
+		keepUnboundedDecimals(finalSchema, sourceSchema)
 	}
 	return finalSchema
+}
+
+// keepUnboundedDecimals gives target columns without a decimal precision a
+// staging type that keeps the source's scale. Otherwise they would be staged as
+// DECIMAL(38,0), which drops every decimal. It leaves room for 38 integer digits,
+// because values can have more digits than an override declares. A source that
+// fits DECIMAL(38,0) keeps the default: a DuckDB HUGEINT can have 39 digits.
+func keepUnboundedDecimals(final, sourceSchema *schema.TableSchema) {
+	unbounded := schema.Column{DataType: schema.TypeDecimal, Precision: 38}
+	for i := range final.Columns {
+		col := &final.Columns[i]
+		if col.DataType != schema.TypeDecimal || col.Precision > 0 {
+			continue
+		}
+		for _, src := range sourceSchema.Columns {
+			if src.DataType != schema.TypeDecimal || !strings.EqualFold(src.Name, col.Name) {
+				continue
+			}
+			if precision, scale := schemaevolution.MergeDecimalPrecision(src, unbounded); precision > 38 {
+				col.Precision, col.Scale = precision, scale
+			}
+		}
+	}
 }
 
 func (p *Pipeline) setupIngestrColumns(ctx context.Context, sourceSchema *schema.TableSchema) (*schema.TableSchema, error) {

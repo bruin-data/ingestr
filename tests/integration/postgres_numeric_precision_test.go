@@ -481,20 +481,24 @@ func TestPostgresNumericPrecision(t *testing.T) {
 	t.Run("values above the declared precision into an unbounded Postgres column", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "wide.duckdb")
 		db := openDuckDBForTest(t, path)
-		_, err := db.Exec(`CREATE TABLE wide AS SELECT 1 AS id, 1234567890.12::DOUBLE AS f, 1234.567::DECIMAL(12,3) AS d, 123456::BIGINT AS n,
-			170141183460469231731687303715884105727::HUGEINT AS h`)
+		_, err := db.Exec(`CREATE TABLE wide AS
+			SELECT 1 AS id, 1234567890.12::DOUBLE AS f, 1234.567::DECIMAL(12,3) AS d, 123456::BIGINT AS n, 170141183460469231731687303715884105727::HUGEINT AS h
+			UNION ALL SELECT 2, -1234567890.12, -1234.567, -123456, -170141183460469231731687303715884105727`)
 		require.NoError(t, err)
 		require.NoError(t, db.Close())
-		for _, strategy := range []config.IncrementalStrategy{config.StrategyAppend, config.StrategyMerge} {
+		for _, strategy := range []config.IncrementalStrategy{config.StrategyAppend, config.StrategyMerge, config.StrategyDeleteInsert} {
 			t.Run(string(strategy), func(t *testing.T) {
 				exec(t, `DROP TABLE IF EXISTS wide_dst; CREATE TABLE wide_dst (id int PRIMARY KEY, f numeric, d numeric, n numeric, h numeric)`)
 				require.NoError(t, load(t, "", "main.wide", "f:decimal(10,2),d:decimal(5,2),n:decimal(5,2)", func(cfg *config.IngestConfig) {
 					cfg.SourceURI, cfg.DestURI, cfg.DestTable = "duckdb:///"+path, sourceURI, "public.wide_dst"
-					cfg.IncrementalStrategy, cfg.PrimaryKeys = strategy, []string{"id"}
+					cfg.IncrementalStrategy, cfg.PrimaryKeys, cfg.IncrementalKey = strategy, []string{"id"}, "id"
 				}))
-				var row string
-				require.NoError(t, pool.QueryRow(ctx, `SELECT concat_ws(' ', f, d, n, h) FROM wide_dst`).Scan(&row))
-				assert.Equal(t, "1234567890.12 1234.56 123456.00 170141183460469231731687303715884105727", row)
+				var rows []string
+				require.NoError(t, pool.QueryRow(ctx, `SELECT array_agg(concat_ws(' ', f, d, n, h) ORDER BY id) FROM wide_dst`).Scan(&rows))
+				assert.Equal(t, []string{
+					"1234567890.12 1234.56 123456.00 170141183460469231731687303715884105727",
+					"-1234567890.12 -1234.56 -123456.00 -170141183460469231731687303715884105727",
+				}, rows)
 			})
 		}
 	})

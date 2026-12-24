@@ -15,6 +15,13 @@ func (d *PostgresDestination) NormalizeSchemaEvolutionSourceColumn(source, dest 
 	if dest.DataType != schema.TypeDecimal || dest.Precision > 0 {
 		return source
 	}
+	// Staging needs room for 38 integer digits. If the scale leaves less, let the
+	// comparison fail, because larger values could be stored as NULL.
+	if source.DataType == schema.TypeDecimal {
+		if _, _, err := schemaevolution.MergeDecimalPrecisionChecked(source, schema.Column{Precision: 38}); err != nil {
+			return source
+		}
+	}
 	switch source.DataType {
 	case schema.TypeDecimal, schema.TypeInt8, schema.TypeInt16, schema.TypeInt32, schema.TypeInt64:
 		source.DataType, source.Precision, source.Scale = dest.DataType, 0, 0

@@ -69,28 +69,39 @@ func TestWarnNarrowDecimalColumns(t *testing.T) {
 	}
 }
 
-func TestKeepUnboundedDecimals(t *testing.T) {
+func TestKeepArrayDecimals(t *testing.T) {
 	list := func(precision, scale int) schema.Column {
 		return schema.Column{Name: "v", DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: precision, Scale: scale}
 	}
-	decimal := func(precision, scale int) schema.Column {
-		return schema.Column{Name: "v", DataType: schema.TypeDecimal, Precision: precision, Scale: scale}
-	}
-	run := func(p *Pipeline, existing, source schema.Column) schema.Column {
+	run := func(p *Pipeline, existing schema.Column) schema.Column {
 		final := &schema.TableSchema{Columns: []schema.Column{existing}}
-		p.keepUnboundedDecimals(final, &schema.TableSchema{Columns: []schema.Column{source}})
+		p.keepArrayDecimals(final, &schema.TableSchema{Columns: []schema.Column{list(38, 18)}})
 		return final.Columns[0]
 	}
 	checked := &Pipeline{decimalLoss: numericguard.NewDestinationLoss(false)}
-	require.Equal(t, list(38, 18), run(checked, list(0, 0), list(38, 18)))
-	require.Equal(t, list(38, 9), run(checked, list(38, 9), list(38, 18)))
-	require.Equal(t, list(0, 0), run(&Pipeline{}, list(0, 0), list(38, 18)), "arrays of other sources keep their behaviour")
-	for _, p := range []*Pipeline{checked, {}} {
-		require.Equal(t, decimal(40, 2), run(p, decimal(0, 0), decimal(10, 2)), "values may exceed the declared precision")
-		require.Equal(t, decimal(76, 38), run(p, decimal(0, 0), decimal(76, 38)))
-		require.Equal(t, decimal(50, 0), run(p, decimal(0, 0), decimal(50, 0)))
-		require.Equal(t, decimal(0, 0), run(p, decimal(0, 0), decimal(38, 0)), "a HUGEINT can have 39 digits")
-		require.Equal(t, decimal(38, 9), run(p, decimal(38, 9), decimal(10, 2)))
-		require.Equal(t, decimal(0, 0), run(p, decimal(0, 0), schema.Column{Name: "v", DataType: schema.TypeInt64}))
+	require.Equal(t, list(38, 18), run(checked, list(0, 0)))
+	require.Equal(t, list(38, 9), run(checked, list(38, 9)))
+	require.Equal(t, list(0, 0), run(&Pipeline{}, list(0, 0)), "other sources keep their behaviour")
+}
+
+func TestKeepUnboundedDecimals(t *testing.T) {
+	decimal := func(precision, scale int) schema.Column {
+		return schema.Column{Name: "v", DataType: schema.TypeDecimal, Precision: precision, Scale: scale}
+	}
+	for name, tt := range map[string]struct{ existing, source, want schema.Column }{
+		"room above the declared precision": {decimal(0, 0), decimal(10, 2), decimal(40, 2)},
+		"more than 38 integer digits":       {decimal(0, 0), decimal(60, 10), decimal(60, 10)},
+		"highest scale":                     {decimal(0, 0), decimal(38, 38), decimal(76, 38)},
+		"wide without decimals":             {decimal(0, 0), decimal(50, 0), decimal(50, 0)},
+		"HUGEINT":                           {decimal(0, 0), decimal(38, 0), decimal(0, 0)},
+		"integer":                           {decimal(0, 0), schema.Column{Name: "v", DataType: schema.TypeInt64}, decimal(0, 0)},
+		"bounded":                           {decimal(38, 9), decimal(10, 2), decimal(38, 9)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			final := buildFinalSchema(
+				&schema.TableSchema{Columns: []schema.Column{tt.existing}},
+				&schema.TableSchema{Columns: []schema.Column{tt.source}}, nil)
+			require.Equal(t, tt.want, final.Columns[0])
+		})
 	}
 }
