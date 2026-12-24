@@ -14,6 +14,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
+	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/bruin-data/ingestr/pkg/source/postgres"
@@ -39,6 +40,7 @@ type Snapshot struct {
 	// reader can size its next batch's buffers instead of doubling them. Only
 	// a reader's own copy of the snapshot sets it.
 	batchDataHint []int
+	loss          *numericguard.Loss
 }
 
 func NewSnapshot(src *PostgresCDCSource, tableName string, tableSchema *schema.TableSchema, cdcConfig CDCConfig, slotSuffix string) (*Snapshot, error) {
@@ -49,6 +51,7 @@ func NewSnapshot(src *PostgresCDCSource, tableName string, tableSchema *schema.T
 
 	return &Snapshot{
 		source:      src,
+		loss:        src.loss,
 		tableName:   tableName,
 		tableSchema: tableSchema,
 		cdcConfig:   cdcConfig,
@@ -315,6 +318,7 @@ func (s *Snapshot) rowsToBatch(rows pgx.Rows, arrowSchema *arrow.Schema, columns
 			if err != nil {
 				return nil, 0, nil, fmt.Errorf("failed to convert snapshot column %q: %w", columns[i].Name, err)
 			}
+			recordNumericLoss(s.loss, s.tableName, columns[i], converted)
 			arrowconv.AppendValue(builders[i], converted)
 			if maxBatchBytes > 0 {
 				accBytes += arrowconv.ValueBytes(converted) + 8
@@ -386,6 +390,9 @@ func (s *Snapshot) rowsToBatch(rows pgx.Rows, arrowSchema *arrow.Schema, columns
 // PostgreSQL emits (non-default IntervalStyle, years past 9999). Date and
 // timestamp arrays stay binary, where pgx handles years past 9999.
 func snapshotTextColumn(col schema.Column) bool {
+	if postgres.IsCheckedNumeric(col) {
+		return true
+	}
 	switch col.DataType {
 	case schema.TypeString, schema.TypeInterval, schema.TypeTime:
 		return true
@@ -416,7 +423,7 @@ func convertValue(val interface{}, col schema.Column) (interface{}, error) {
 		if col.DataType != schema.TypeArray {
 			return val, nil
 		}
-		elemCol := schema.Column{Name: col.Name, DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale}
+		elemCol := arrayElementColumn(col)
 		out := make([]any, len(v))
 		for i, e := range v {
 			converted, err := convertValue(e, elemCol)
@@ -430,11 +437,8 @@ func convertValue(val interface{}, col schema.Column) (interface{}, error) {
 		if !v.Valid {
 			return nil, nil
 		}
-		if v.NaN {
-			return nil, fmt.Errorf("PostgreSQL numeric NaN is not representable as %s", col.DataType)
-		}
-		if v.InfinityModifier != pgtype.Finite {
-			return nil, fmt.Errorf("PostgreSQL numeric %s is not representable as %s", v.InfinityModifier, col.DataType)
+		if err := postgres.CheckFinite(v, col); err != nil {
+			return nil, err
 		}
 		if v.Int == nil {
 			return nil, fmt.Errorf("PostgreSQL numeric has no finite coefficient")

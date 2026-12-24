@@ -19,6 +19,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
+	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/schemainfer"
 	"github.com/bruin-data/ingestr/pkg/source"
@@ -35,6 +36,7 @@ type FileBuffer struct {
 	rowCount   int64
 	batchCount int64
 	bytesUsed  int64
+	decimals   *numericguard.Caster
 }
 
 // NewFileBuffer creates a new file-backed buffer using a temporary directory.
@@ -60,6 +62,11 @@ func NewFileBufferWithPath(path string) (*FileBuffer, error) {
 		baseDir:    path,
 		batchFiles: make([]string, 0),
 	}, nil
+}
+
+// CheckDecimals makes Reader cast decimals with c. Call it before Reader.
+func (b *FileBuffer) CheckDecimals(c *numericguard.Caster) {
+	b.decimals = c
 }
 
 // Append adds a record batch to the buffer by writing it to a separate Arrow IPC file.
@@ -189,7 +196,7 @@ func (b *FileBuffer) readAndCastBatch(path string, targetSchema *arrow.Schema, j
 		return record, nil
 	}
 
-	return CastRecordToSchemaWithOptions(record, targetSchema, CastOptions{Safe: true, JSONText: jsonText})
+	return CastRecordToSchemaWithOptions(record, targetSchema, CastOptions{Safe: true, JSONText: jsonText, Decimals: b.decimals})
 }
 
 // CastRecordToSchema creates a new record with the target schema, casting columns as needed.
@@ -204,10 +211,12 @@ func CastRecordToSchema(record arrow.RecordBatch, targetSchema *arrow.Schema, sa
 // cast to the JSON type is kept verbatim when it is valid JSON, which is what
 // a column typed json by --columns or by the destination holds; nil or false
 // quotes it into a JSON string scalar, which an inference merge of mixed-type
-// fields relies on.
+// fields relies on. Decimals, when set, takes over casts to a decimal type for
+// the columns it checks, so rounding is reported instead of silent.
 type CastOptions struct {
 	Safe     bool
 	JSONText func(column string) bool
+	Decimals *numericguard.Caster
 }
 
 func CastRecordToSchemaWithOptions(record arrow.RecordBatch, targetSchema *arrow.Schema, opts CastOptions) (arrow.RecordBatch, error) {
@@ -241,9 +250,10 @@ func CastRecordToSchemaWithOptions(record arrow.RecordBatch, targetSchema *arrow
 			continue
 		}
 
-		var casted arrow.Array
-		var err error
-		if opts.JSONText != nil && opts.JSONText(field.Name) && isJSONType(field.Type) && (isStringArray(existingCol) || isUnknownType(existingCol.DataType())) {
+		casted, handled, err := opts.Decimals.Cast(field.Name, existingCol, field.Type)
+		if handled {
+			// Cast by the caller's decimal rules.
+		} else if opts.JSONText != nil && opts.JSONText(field.Name) && isJSONType(field.Type) && (isStringArray(existingCol) || isUnknownType(existingCol.DataType())) {
 			casted = castJSONTextToJSON(existingCol, field.Type.(arrow.ExtensionType))
 		} else {
 			casted, err = castArrayToType(context.Background(), existingCol, field.Type, opts.Safe)

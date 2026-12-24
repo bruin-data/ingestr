@@ -131,7 +131,7 @@ func (s *PostgresCDCSource) readSnapshotChunk(ctx context.Context, table source.
 		return chunk, fmt.Errorf("failed to read snapshot chunk: %w", err)
 	}
 	defer rows.Close()
-	snapshot := &Snapshot{tableSchema: table.Schema, typeMap: typeMap}
+	snapshot := &Snapshot{tableName: table.Name, tableSchema: table.Schema, typeMap: typeMap, loss: s.loss}
 	arrowSchema := buildArrowSchema(table.Schema.Columns)
 	syncedAt := time.Now().UTC()
 	for {

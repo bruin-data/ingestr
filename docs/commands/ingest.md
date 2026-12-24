@@ -307,6 +307,8 @@ ingestr ingest \
 
 Supported types include `bigint`, `int`, `smallint`, `tinyint`, `float`, `double`, `decimal(p,s)`, `string`, `text`, `varchar(n)`, `boolean`, `date`, `timestamp`, `timestamp_ntz`, `json`, `uuid`, and `binary`.
 
+For most sources, the type is applied after a value has been read with its default type. PostgreSQL sources apply it to `numeric` columns while reading, so a wider type such as `decimal(38,18)`, or `string`, keeps digits that the default type would round away. See [Numeric columns](/supported-sources/postgres#numeric-columns).
+
 #### Sized string types
 
 String types accept an optional length, so you can create a bounded column such as `varchar(50)` instead of an unbounded text column:

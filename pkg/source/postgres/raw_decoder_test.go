@@ -90,7 +90,7 @@ func TestRowsToArrowRecordBatchUsesRawPostgresValues(t *testing.T) {
 		},
 	}
 
-	record, count, err := rowsToArrowRecordBatch(rows, buildArrowSchema(columns), columns, 25_000, 0)
+	record, count, err := rowsToArrowRecordBatch(rows, buildArrowSchema(columns), columns, 25_000, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestRowsToArrowRecordBatchHandlesBinaryPostgresValues(t *testing.T) {
 		}},
 	}
 
-	record, count, err := rowsToArrowRecordBatch(rows, buildArrowSchema(columns), columns, 1, 0)
+	record, count, err := rowsToArrowRecordBatch(rows, buildArrowSchema(columns), columns, 1, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +233,7 @@ func TestRowsToArrowRecordBatchReturnsErrorAfterFullBatch(t *testing.T) {
 	}
 	arrowSchema := buildArrowSchema(columns)
 
-	record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, 2, 0)
+	record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, 2, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +242,7 @@ func TestRowsToArrowRecordBatchReturnsErrorAfterFullBatch(t *testing.T) {
 		t.Fatalf("first batch row count = %d, want 2", count)
 	}
 
-	record, count, err = rowsToArrowRecordBatch(rows, arrowSchema, columns, 2, 0)
+	record, count, err = rowsToArrowRecordBatch(rows, arrowSchema, columns, 2, 0, nil)
 	if !errors.Is(err, readErr) {
 		t.Fatalf("second batch error = %v, want %v", err, readErr)
 	}

@@ -5,6 +5,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/bruin-data/ingestr/pkg/databuffer"
+	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/schema"
 )
 
@@ -15,6 +16,7 @@ type TypeCaster struct {
 	safe         bool
 	retarget     bool
 	jsonText     func(string) bool
+	decimals     *numericguard.Caster
 }
 
 func NewTypeCaster(targetSchema *arrow.Schema) *TypeCaster {
@@ -35,6 +37,12 @@ func (tc *TypeCaster) EnableJSONText() *TypeCaster {
 	return tc
 }
 
+// CheckDecimals makes the caster cast decimals with c, which reports rounding.
+func (tc *TypeCaster) CheckDecimals(c *numericguard.Caster) *TypeCaster {
+	tc.decimals = c
+	return tc
+}
+
 // EnableRetarget makes the caster follow mid-stream schema announcements
 // (RecordBatchResult.TableInfo): the announced columns become the new target
 // and target-only decoration columns (e.g. _ingestr_loaded_at) are preserved
@@ -50,7 +58,7 @@ func (tc *TypeCaster) Transform(batch arrow.RecordBatch) (arrow.RecordBatch, err
 		batch.Retain()
 		return batch, nil
 	}
-	return databuffer.CastRecordToSchemaWithOptions(batch, tc.targetSchema, databuffer.CastOptions{Safe: tc.safe, JSONText: tc.jsonText})
+	return databuffer.CastRecordToSchemaWithOptions(batch, tc.targetSchema, databuffer.CastOptions{Safe: tc.safe, JSONText: tc.jsonText, Decimals: tc.decimals})
 }
 
 func (tc *TypeCaster) OutputSchema(_ *arrow.Schema) *arrow.Schema {

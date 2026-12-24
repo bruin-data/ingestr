@@ -61,6 +61,11 @@ func Compare(source, dest *schema.TableSchema, opts *CompareOptions) (*SchemaCom
 	var changes []SchemaChange
 
 	for _, sourceColumn := range source.Columns {
+		override, hasOverride := overrides.Get(sourceColumn.Name)
+		if hasOverride && override.appliesToElements(sourceColumn) {
+			sourceColumn = override.ApplyToColumn(sourceColumn)
+			hasOverride = false
+		}
 		srcCol := normalizeColumn(sourceColumn)
 		lowerName := strings.ToLower(sourceColumn.Name)
 		destColumn, exists := destColumnMap[lowerName]
@@ -70,7 +75,7 @@ func Compare(source, dest *schema.TableSchema, opts *CompareOptions) (*SchemaCom
 		}
 
 		// Check for user override first
-		if override, hasOverride := overrides.Get(sourceColumn.Name); hasOverride {
+		if hasOverride {
 			newCol := override.ApplyToColumn(sourceColumn)
 			comparisonCol := normalizeColumn(newCol)
 			if exists && opts != nil && opts.NormalizeSourceColumn != nil {

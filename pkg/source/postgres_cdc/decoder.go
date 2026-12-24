@@ -13,6 +13,7 @@ import (
 
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
+	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source/postgres"
 	"github.com/jackc/pglogrepl"
@@ -68,6 +69,7 @@ type Decoder struct {
 	typeMap          *pgtype.Map
 	allowedUnknown   map[string]struct{}
 	memoryBudget     *byteBudget
+	loss             *numericguard.Loss
 }
 
 func NewDecoder(tableSchema *schema.TableSchema, schemaName, tableName string) *Decoder {
@@ -173,6 +175,7 @@ func (d *Decoder) handleRelation(data []byte) error {
 	if err != nil {
 		return err
 	}
+	rel.loss = d.loss
 
 	isTarget := rel.Namespace == d.targetSchema && rel.Name == d.targetTable
 	if isTarget {
@@ -362,13 +365,13 @@ func (d *Decoder) handleUpdate(data []byte) error {
 		return nil
 	}
 
-	var oldValues []interface{}
+	var old oldTuple
 
 	// Check for key ('K') or old tuple ('O') marker
 	if len(data) > 0 && (data[0] == 'K' || data[0] == 'O') {
 		data = data[1:]
 		var err error
-		oldValues, err = parseTupleData(data, rel, d.tableSchema, d.typeMap)
+		old, err = parseOldTuple(data, rel, d.tableSchema, d.typeMap)
 		if err != nil {
 			return fmt.Errorf("failed to parse old tuple: %w", err)
 		}
@@ -387,12 +390,15 @@ func (d *Decoder) handleUpdate(data []byte) error {
 		return fmt.Errorf("failed to parse new tuple: %w", err)
 	}
 	markMissingRelationColumnsUnchanged(values, rel)
+	if err := old.check(values, d.tableSchema); err != nil {
+		return err
+	}
 
 	return d.appendChange(Change{
 		Operation: "UPDATE",
 		LSN:       d.currentTxLSN,
 		Values:    values,
-		OldValues: oldValues,
+		OldValues: old.values,
 	})
 }
 
@@ -492,6 +498,9 @@ func convertTextValueWithDelim(text string, col schema.Column, typeMap *pgtype.M
 	if typeMap == nil {
 		typeMap = pgtype.NewMap()
 	}
+	if col.NumericCheck == schema.NumericOverriddenDeclared {
+		return convertDeclaredNumeric(text, col)
+	}
 	switch col.DataType {
 	case schema.TypeBoolean:
 		switch text {
@@ -554,6 +563,12 @@ func convertTextValueWithDelim(text string, col schema.Column, typeMap *pgtype.M
 		}
 		return nil, fmt.Errorf("invalid PostgreSQL time %q", text)
 	case schema.TypeDecimal:
+		if postgres.IsCheckedNumeric(col) {
+			if err := checkNumericText(text, col); err != nil {
+				return nil, err
+			}
+			return text, nil
+		}
 		if err := checkDecimalRange(text, col); err != nil {
 			return nil, err
 		}
@@ -580,7 +595,7 @@ func convertTextValueWithDelim(text string, col schema.Column, typeMap *pgtype.M
 		if !ok {
 			return nil, fmt.Errorf("invalid PostgreSQL array literal %q", text)
 		}
-		elemCol := schema.Column{DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale}
+		elemCol := arrayElementColumn(col)
 		out := make([]interface{}, len(elems))
 		for i, e := range elems {
 			if e.IsNull {
@@ -607,12 +622,13 @@ func decimalPrecision(col schema.Column) int {
 	return min(col.Precision, 76)
 }
 
-// checkDecimalRange rejects finite values that, rounded to the column's scale
+// checkDecimalRange rejects NaN, infinities and values that, rounded to the column's scale
 // as the Arrow layer does, do not fit its DECIMAL(p,s).
 func checkDecimalRange(text string, col schema.Column) error {
 	scaled, ok := arrowconv.ScaledDecimal(text, int32(col.Scale))
 	if !ok {
-		return nil
+		col.Precision = decimalPrecision(col)
+		return postgres.SpecialNumericError(text, col)
 	}
 	limit := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(decimalPrecision(col))), nil)
 	if scaled.Abs(scaled).Cmp(limit) >= 0 {

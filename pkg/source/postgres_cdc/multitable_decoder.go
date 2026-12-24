@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/jackc/pglogrepl"
@@ -60,6 +61,7 @@ type MultiTableDecoder struct {
 	msgXid      uint32 // xid carried by the message being decoded
 	walStart    pglogrepl.LSN
 	streamed    map[uint32]*changeSpool[streamedChange]
+	loss        *numericguard.Loss
 	streamedLow map[uint32]pglogrepl.LSN // lowest WAL position buffered per top-level xid
 }
 
@@ -316,6 +318,7 @@ func (d *MultiTableDecoder) handleRelation(data []byte) error {
 	if err != nil {
 		return err
 	}
+	rel.loss = d.loss
 
 	// Check if this is one of our target tables
 	tableName := fmt.Sprintf("%s.%s", rel.Namespace, rel.Name)
@@ -634,13 +637,13 @@ func (d *MultiTableDecoder) handleUpdate(data []byte) error {
 		return nil
 	}
 
-	var oldValues []interface{}
+	var old oldTuple
 
 	// Check for key ('K') or old tuple ('O') marker
 	if len(data) > 0 && (data[0] == 'K' || data[0] == 'O') {
 		data = data[1:]
 		var err error
-		oldValues, err = parseTupleData(data, rel, tableSchema, d.typeMap)
+		old, err = parseOldTuple(data, rel, tableSchema, d.typeMap)
 		if err != nil {
 			return fmt.Errorf("failed to parse old tuple: %w", err)
 		}
@@ -658,6 +661,9 @@ func (d *MultiTableDecoder) handleUpdate(data []byte) error {
 		return fmt.Errorf("failed to parse new tuple: %w", err)
 	}
 	markMissingRelationColumnsUnchanged(values, rel)
+	if err := old.check(values, tableSchema); err != nil {
+		return err
+	}
 
 	return d.appendChange(TableChange{
 		TableName: tableName,
@@ -665,7 +671,7 @@ func (d *MultiTableDecoder) handleUpdate(data []byte) error {
 			Operation: "UPDATE",
 			LSN:       d.currentTxLSN,
 			Values:    values,
-			OldValues: oldValues,
+			OldValues: old.values,
 		},
 	})
 }

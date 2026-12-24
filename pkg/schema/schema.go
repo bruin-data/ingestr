@@ -95,7 +95,28 @@ type Column struct {
 	SetValues  []string
 	// Spatial marks string columns that hold geometry values in the source.
 	Spatial bool
+	// NumericCheck makes decimal rounding and overflow visible for this column.
+	NumericCheck NumericCheck
 }
+
+// NumericCheck says how strictly a decimal column is handled. Any value but
+// NumericUnchecked makes casts warn when they round and fail when they
+// overflow. Only sources that opt in set it.
+type NumericCheck uint8
+
+const (
+	NumericUnchecked NumericCheck = iota
+	// NumericCastChecked leaves the source read alone and checks later casts.
+	NumericCastChecked
+	// NumericChecked also makes the source fail on values it cannot represent.
+	NumericChecked
+	// NumericOverridden is NumericChecked with the type taken from --columns.
+	NumericOverridden
+	// NumericOverriddenDeclared is NumericOverridden for a column with a declared
+	// precision. Precision and Scale keep the declaration, and finite values
+	// convert as a cast from DECIMAL(Precision,Scale) would.
+	NumericOverriddenDeclared
+)
 
 type TableSchema struct {
 	Name           string

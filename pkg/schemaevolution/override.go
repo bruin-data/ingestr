@@ -343,11 +343,19 @@ func overrideMatchConvention(schemaNaming string) naming.NamingConvention {
 	return naming.Get(naming.Direct)
 }
 
+// appliesToElements reports whether a decimal override sets the element type of
+// a decimal array instead of replacing the array. Only sources that read
+// arrays in the overridden type set NumericCheck.
+func (o ColumnOverride) appliesToElements(col schema.Column) bool {
+	return o.DataType == schema.TypeDecimal && col.DataType == schema.TypeArray &&
+		col.ArrayType == schema.TypeDecimal && col.NumericCheck != schema.NumericUnchecked
+}
+
 // ApplyToColumn applies the override to a column, returning the modified column.
 // A TypeUnknown override is treated as "no type change" (rename-only override),
 // so the column's existing type is preserved.
 func (o ColumnOverride) ApplyToColumn(col schema.Column) schema.Column {
-	if o.DataType != schema.TypeUnknown {
+	if o.DataType != schema.TypeUnknown && !o.appliesToElements(col) {
 		col.DataType = o.DataType
 	}
 	if o.Precision > 0 {

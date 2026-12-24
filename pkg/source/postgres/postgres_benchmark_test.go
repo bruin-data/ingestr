@@ -106,7 +106,7 @@ func BenchmarkPostgresJSONBToArrow(b *testing.B) {
 		for b.Loop() {
 			builder := array.NewBuilder(memory.DefaultAllocator, schema.JSONArrowType)
 			builder.Reserve(benchmarkPostgresBatchSize)
-			appendRaw := newPostgresRawAppender(builder, field, column, typeMap)
+			appendRaw := newPostgresRawAppender(builder, field, column, typeMap, nil)
 			for range benchmarkPostgresBatchSize {
 				if err := appendRaw(payload); err != nil {
 					b.Fatal(err)
@@ -151,7 +151,7 @@ func BenchmarkPostgresRowBatchToArrow(b *testing.B) {
 			rows := &syntheticBenchmarkRows{
 				fields: fields, values: values, typeMap: pgtype.NewMap(), rows: benchmarkPostgresBatchSize,
 			}
-			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, benchmarkPostgresBatchSize, 0)
+			record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, benchmarkPostgresBatchSize, 0, nil)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -289,7 +289,7 @@ func TestPostgresRawBatchMatchesLegacyForBenchmarkTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer legacy.Release()
-	optimized, _, err := rowsToArrowRecordBatch(rawRows, arrowSchema, columns, 1, 0)
+	optimized, _, err := rowsToArrowRecordBatch(rawRows, arrowSchema, columns, 1, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
