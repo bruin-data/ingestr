@@ -316,71 +316,74 @@ func TestTrinoCDCIntegration(t *testing.T) {
 		_ = dest.DropTable(ctx, "_bruin_staging.__ingestr_cdc_bak_hidden")
 	})
 
-	t.Run("run lease CTAS, heartbeat, contention, stale takeover, loss fencing, and release", func(t *testing.T) {
-		// Default timings acquire, contention, and clean release.
+	t.Run("run lease contention, heartbeat, trimming, stale takeover, loss fencing, and release", func(t *testing.T) {
+		// A held lock keeps others out, and a release frees it at once.
 		lease, err := dest.AcquireManagedCDCRunLease(ctx, "trino-default-lease-conn")
 		require.NoError(t, err)
-
 		contendCtx, contendCancel := context.WithTimeout(ctx, 3*time.Second)
 		_, err = dest.AcquireManagedCDCRunLease(contendCtx, "trino-default-lease-conn")
 		contendCancel()
-		require.Error(t, err)
-
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NoError(t, lease.Err())
+		require.NoError(t, lease.Release())
+		lease, err = dest.AcquireManagedCDCRunLease(ctx, "trino-default-lease-conn")
+		require.NoError(t, err)
 		require.NoError(t, lease.Release())
 
-		// Short timings: heartbeat keeps lease alive past TTL.
-		shortLease, err := dest.acquireManagedCDCRunLeaseWithTimings(
-			ctx,
-			"trino-short-lease-conn",
-			2*time.Second,
-			400*time.Millisecond,
-			200*time.Millisecond,
-			200*time.Millisecond,
+		// Heartbeats renew the lock, and trimming keeps its table small.
+		renewed, err := dest.acquireManagedCDCRunLeaseWithTimings(
+			ctx, "trino-short-lease-conn", trinoCDCLeaseTTL, 100*time.Millisecond, 100*time.Millisecond, 100*time.Millisecond,
 		)
 		require.NoError(t, err)
-		select {
-		case <-shortLease.Done():
-			t.Fatalf("lease lost unexpectedly during heartbeat window: %v", shortLease.Err())
-		case <-time.After(3 * time.Second):
-		}
-		require.NoError(t, shortLease.Err())
-		require.NoError(t, shortLease.Release())
+		held := renewed.(*trinoCDCRunLease)
+		first := held.renewed.Load()
+		require.Eventually(t, func() bool { return held.renewed.Load() != first }, 30*time.Second, 50*time.Millisecond)
+		held.trimKeep = 0
+		held.trim(ctx)
+		require.True(t, held.propertySet.Load(), "the metadata files of the lock table must be bounded")
+		var files int
+		require.NoError(t, dest.db.QueryRowContext(ctx, fmt.Sprintf(
+			`SELECT COUNT(*) FROM iceberg."_bruin_staging"."%s$files"`, held.name)).Scan(&files))
+		require.Less(t, files, 10)
+		require.NoError(t, renewed.Err())
+		require.NoError(t, renewed.Release())
 
-		// Stale lease takeover: seed an expired lease table and verify takeover succeeds.
-		expiredLease, err := dest.acquireManagedCDCRunLeaseWithTimings(
-			ctx,
-			"trino-stale-lease-conn",
-			2*time.Second,
-			400*time.Millisecond,
-			200*time.Millisecond,
-			200*time.Millisecond,
-		)
-		require.NoError(t, err)
-		// Forcefully leak it by replacing its table with a stale timestamp > TTL (2s).
-		typedLease := expiredLease.(*trinoCDCRunLease)
-		require.NoError(t, expiredLease.Release())
+		// Two runs that find an expired lock at the same time: only one gets it. The table has the many rows
+		// that older versions leave behind.
+		stale := held.fqn()
+		require.NoError(t, dest.Exec(ctx, "DROP TABLE "+stale))
 		require.NoError(t, dest.Exec(ctx, fmt.Sprintf(
-			`CREATE TABLE %s AS SELECT CAST('dead-owner' AS VARCHAR) AS "owner", CURRENT_TIMESTAMP - INTERVAL '10' SECOND AS "heartbeat"`,
-			typedLease.fqn(),
+			`CREATE TABLE %s AS SELECT CAST('dead-owner' AS VARCHAR) AS "owner", CURRENT_TIMESTAMP - n * INTERVAL '1' MINUTE AS "heartbeat" FROM UNNEST(SEQUENCE(1, 5)) AS s(n)`,
+			stale,
 		)))
+		var contenders sync.WaitGroup
+		var mu sync.Mutex
+		var winners []*trinoCDCRunLease
+		for range 3 {
+			contenders.Go(func() {
+				waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				won, err := dest.AcquireManagedCDCRunLease(waitCtx, "trino-short-lease-conn")
+				if err == nil {
+					mu.Lock()
+					winners = append(winners, won.(*trinoCDCRunLease))
+					mu.Unlock()
+				}
+			})
+		}
+		contenders.Wait()
+		require.Len(t, winners, 1)
+		var rows int
+		require.NoError(t, dest.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+stale).Scan(&rows))
+		require.Equal(t, 1, rows)
+		require.NoError(t, winners[0].Release())
 
-		takenOver, err := dest.acquireManagedCDCRunLeaseWithTimings(
-			ctx,
-			"trino-stale-lease-conn",
-			2*time.Second,
-			400*time.Millisecond,
-			200*time.Millisecond,
-			200*time.Millisecond,
-		)
-		require.NoError(t, err)
-		require.NoError(t, takenOver.Release())
-
-		// External takeover triggers ErrConnectorLeaseLost and blocks fenced destination operations.
+		// A lock table that disappears triggers ErrConnectorLeaseLost and blocks fenced destination operations.
 		watched, err := dest.acquireManagedCDCRunLeaseWithTimings(
 			ctx,
 			"trino-loss-lease-conn",
-			10*time.Second,
-			3*time.Second,
+			trinoCDCLeaseTTL,
+			500*time.Millisecond,
 			200*time.Millisecond,
 			200*time.Millisecond,
 		)
@@ -390,7 +393,7 @@ func TestTrinoCDCIntegration(t *testing.T) {
 
 		select {
 		case <-watched.Done():
-		case <-time.After(5 * time.Second):
+		case <-time.After(30 * time.Second):
 			t.Fatal("timed out waiting for lease loss notification after external drop")
 		}
 		require.ErrorIs(t, watched.Err(), source.ErrConnectorLeaseLost)

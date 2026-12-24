@@ -1086,10 +1086,7 @@ func TestConditionalSwapAndTruncate(t *testing.T) {
 
 		lockName := targetLockTableName("iceberg", "analytics", "orders")
 		mock.ExpectExec(`CREATE SCHEMA IF NOT EXISTS "iceberg"."_bruin_staging"`).WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectExec(`CREATE TABLE "iceberg"."_bruin_staging"."` + lockName + `"`).
-			WillReturnError(errors.New("Table already exists"))
-		mock.ExpectQuery(`FROM "iceberg"."_bruin_staging"."` + lockName + `"`).
-			WillReturnRows(sqlmock.NewRows([]string{"owner", "age"}).AddRow("other-holder", int64(1)))
+		mock.ExpectExec(`MERGE INTO "iceberg"."_bruin_staging"."` + lockName + `"`).WillReturnResult(sqlmock.NewResult(0, 0))
 
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()

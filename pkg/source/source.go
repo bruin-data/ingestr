@@ -46,6 +46,9 @@ func (g *ConnectorLeaseGuard) Err() error {
 		if cause == nil {
 			cause = errors.New("connector lease was lost")
 		}
+		if errors.Is(cause, ErrConnectorLeaseLost) {
+			return cause
+		}
 		return errors.Join(ErrConnectorLeaseLost, cause)
 	default:
 		return nil

@@ -309,9 +309,7 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 			if err := lease.Release(); err != nil {
 				retErr = errors.Join(retErr, err)
 			}
-			if leaseErr := lease.Err(); leaseErr != nil {
-				retErr = errors.Join(retErr, leaseErr)
-			}
+			retErr = withLeaseLoss(retErr, lease.Err())
 		}()
 	}
 	if managedPostgresCDC {
@@ -338,7 +336,7 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 		defer func() {
 			stopLeaseWatch()
 			if leaseErr := lease.Err(); leaseErr != nil {
-				retErr = errors.Join(retErr, fmt.Errorf("PostgreSQL CDC connector lease lost: %w", leaseErr))
+				retErr = withLeaseLoss(retErr, fmt.Errorf("PostgreSQL CDC connector lease lost: %w", leaseErr))
 			}
 		}()
 	}
@@ -1119,6 +1117,21 @@ func connectorLeaseContext(parent context.Context, lease source.ConnectorLease) 
 			close(stop)
 			<-done
 		})
+	}
+}
+
+// withLeaseLoss reports why the run lost its lease. The loss cancels the run, and that must not look as if the
+// user had cancelled it, which is reported without a reason.
+func withLeaseLoss(runErr, leaseErr error) error {
+	switch {
+	case leaseErr == nil:
+		return runErr
+	case errors.Is(runErr, context.Canceled):
+		return fmt.Errorf("%w (the run stopped with: %v)", leaseErr, runErr)
+	case errors.Is(runErr, leaseErr):
+		return runErr
+	default:
+		return errors.Join(runErr, leaseErr)
 	}
 }
 
