@@ -127,21 +127,29 @@ func TestIntervalBoundLiteral(t *testing.T) {
 
 func TestCheckIntervalMergeConnectors(t *testing.T) {
 	unsupported := &trino.ErrTrino{ErrorName: "NOT_SUPPORTED", Message: "no"}
+	const hidden = "or this user can't read its name in system.metadata.catalogs"
 	for _, tt := range []struct {
-		connector string
-		explains  bool
-		explain   error
-		wantErr   string
+		name       string
+		connector  string
+		properties error
+		explains   bool
+		explain    error
+		wantErr    string
 	}{
 		{connector: "iceberg", explains: true},
-		{connector: "", explains: true}, // the user may not see the connector
+		{name: "hidden name", explains: true},
+		{name: "hidden name of a database", properties: &trino.ErrTrino{ErrorName: "TABLE_NOT_FOUND"}, wantErr: hidden},
+		{name: "hidden name and properties", properties: &trino.ErrTrino{ErrorName: "PERMISSION_DENIED"}, wantErr: hidden},
 		{connector: "hive", explains: true, explain: unsupported, wantErr: "failed to plan a MERGE"},
 		{connector: "postgresql", wantErr: "the postgresql connector does not support replacing rows in one commit"},
 		{connector: "memory", wantErr: "the memory connector does not support replacing rows in one commit"},
 	} {
-		t.Run(tt.connector, func(t *testing.T) {
+		t.Run(tt.name+tt.connector, func(t *testing.T) {
 			d, mock := newEventsMock(t)
 			expectEventsConnector(mock, tt.connector)
+			if tt.connector == "" {
+				mock.ExpectExec(`EXPLAIN SELECT 1 FROM "lake"."prod"."events$properties"`).WillReturnResult(sqlmock.NewResult(0, 0)).WillReturnError(tt.properties)
+			}
 			if tt.explains {
 				mock.ExpectExec(explainEventsMerge).WillReturnResult(sqlmock.NewResult(0, 0)).WillReturnError(tt.explain)
 			}
