@@ -19,11 +19,18 @@ type rawTestRows struct {
 	rows         [][][]byte
 	index        int
 	valuesCalled bool
+	err          error
+	done         bool
 }
 
 func (r *rawTestRows) Close() {}
 
-func (r *rawTestRows) Err() error { return nil }
+func (r *rawTestRows) Err() error {
+	if r.done {
+		return r.err
+	}
+	return nil
+}
 
 func (r *rawTestRows) CommandTag() pgconn.CommandTag { return pgconn.CommandTag{} }
 
@@ -31,6 +38,7 @@ func (r *rawTestRows) FieldDescriptions() []pgconn.FieldDescription { return r.f
 
 func (r *rawTestRows) Next() bool {
 	if r.index >= len(r.rows) {
+		r.done = true
 		return false
 	}
 	r.index++
@@ -214,3 +222,31 @@ func binaryNumeric(weight int16, sign uint16, scale int16, digits ...uint16) []b
 }
 
 var _ pgx.Rows = (*rawTestRows)(nil)
+
+func TestRowsToArrowRecordBatchReturnsErrorAfterFullBatch(t *testing.T) {
+	readErr := errors.New("read failed")
+	columns := []schema.Column{{Name: "id", DataType: schema.TypeInt64, Nullable: true}}
+	rows := &rawTestRows{
+		fields: []pgconn.FieldDescription{{Name: "id", DataTypeOID: pgtype.Int8OID, Format: pgx.BinaryFormatCode}},
+		rows:   [][][]byte{{binaryInt64(1)}, {binaryInt64(2)}},
+		err:    readErr,
+	}
+	arrowSchema := buildArrowSchema(columns)
+
+	record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, 2, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Release()
+	if count != 2 {
+		t.Fatalf("first batch row count = %d, want 2", count)
+	}
+
+	record, count, err = rowsToArrowRecordBatch(rows, arrowSchema, columns, 2, 0, nil)
+	if !errors.Is(err, readErr) {
+		t.Fatalf("second batch error = %v, want %v", err, readErr)
+	}
+	if record != nil || count != 0 {
+		t.Fatalf("second batch = %v, %d rows, want nil, 0", record, count)
+	}
+}

@@ -22,72 +22,24 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	tcmysql "github.com/testcontainers/testcontainers-go/modules/mysql"
-	"github.com/testcontainers/testcontainers-go/network"
 	"github.com/testcontainers/testcontainers-go/wait"
 	_ "github.com/trinodb/trino-go-client/trino"
 )
 
-func startTrinoIcebergContainer(t *testing.T, ctx context.Context, defaultSchema string) (string, *sql.DB) {
+// openIcebergSchema creates a schema on the shared Trino server.
+func openIcebergSchema(t *testing.T, ctx context.Context, schemaName string) (string, *sql.DB) {
 	t.Helper()
+	return openIcebergSchemaAt(t, ctx, trino.SharedIcebergAddress(t, schemaName), schemaName)
+}
 
-	testNetwork, err := network.New(ctx)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = testNetwork.Remove(context.Background()) })
-
-	nessie, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:          "ghcr.io/projectnessie/nessie:0.104.5",
-			ExposedPorts:   []string{"19120/tcp"},
-			Networks:       []string{testNetwork.Name},
-			NetworkAliases: map[string][]string{testNetwork.Name: {"nessie"}},
-			Env:            map[string]string{"NESSIE_VERSION_STORE_TYPE": "IN_MEMORY"},
-			WaitingFor:     wait.ForHTTP("/api/v2/config").WithPort("19120/tcp").WithStartupTimeout(2 * time.Minute),
-		},
-		Started: true,
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = nessie.Terminate(context.Background()) })
-
-	trinoContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        "trinodb/trino:483",
-			ExposedPorts: []string{"8080/tcp"},
-			Networks:     []string{testNetwork.Name},
-			Files: []testcontainers.ContainerFile{{
-				Reader: strings.NewReader(`connector.name=iceberg
-iceberg.catalog.type=nessie
-iceberg.nessie-catalog.uri=http://nessie:19120/api/v2
-iceberg.nessie-catalog.default-warehouse-dir=local:///warehouse
-fs.local.enabled=true
-local.location=/tmp
-`),
-				ContainerFilePath: "/etc/trino/catalog/iceberg.properties",
-				FileMode:          0o644,
-			}},
-			WaitingFor: wait.ForLog("======== SERVER STARTED ========").WithStartupTimeout(2 * time.Minute),
-		},
-		Started: true,
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = trinoContainer.Terminate(context.Background()) })
-
-	host, err := trinoContainer.Host(ctx)
-	require.NoError(t, err)
-	port, err := trinoContainer.MappedPort(ctx, "8080/tcp")
-	require.NoError(t, err)
-
-	uri := fmt.Sprintf("trino://test@%s:%s/iceberg/%s", host, port.Port(), defaultSchema)
-	dest := trino.NewTrinoDestination()
-	require.NoError(t, dest.Connect(ctx, uri))
-	require.NoError(t, dest.Exec(ctx, fmt.Sprintf(`CREATE SCHEMA IF NOT EXISTS iceberg."%s"`, defaultSchema)))
-	require.NoError(t, dest.Close(ctx))
-
-	dsn := fmt.Sprintf("http://test@%s:%s?catalog=iceberg&schema=%s", host, port.Port(), defaultSchema)
-	db, err := sql.Open("trino", dsn)
+func openIcebergSchemaAt(t *testing.T, ctx context.Context, address, schemaName string) (string, *sql.DB) {
+	t.Helper()
+	db, err := sql.Open("trino", fmt.Sprintf("http://test@%s?catalog=iceberg&schema=%s", address, schemaName))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-
-	return uri, db
+	_, err = db.ExecContext(ctx, fmt.Sprintf(`CREATE SCHEMA IF NOT EXISTS iceberg."%s"`, schemaName))
+	require.NoError(t, err)
+	return fmt.Sprintf("trino://test@%s/iceberg/%s", address, schemaName), db
 }
 
 func TestTrinoPostgresCDCPipeline(t *testing.T) {
@@ -98,7 +50,7 @@ func TestTrinoPostgresCDCPipeline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
 
-	destURI, trinoDB := startTrinoIcebergContainer(t, ctx, "cdc_pg")
+	destURI, trinoDB := openIcebergSchema(t, ctx, "cdc_pg")
 
 	pgContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
@@ -274,7 +226,7 @@ func TestTrinoMySQLCDCPipeline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
 
-	destURI, trinoDB := startTrinoIcebergContainer(t, ctx, "cdc_mysql")
+	destURI, trinoDB := openIcebergSchema(t, ctx, "cdc_mysql")
 
 	mysqlContainer, err := tcmysql.Run(
 		ctx,

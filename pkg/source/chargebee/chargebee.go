@@ -29,14 +29,15 @@ type endpoint struct {
 	path           string
 	resourceKey    string
 	incrementalKey string
+	includeDeleted bool
 }
 
 var endpoints = map[string]endpoint{
-	"customers":     {path: "/customers", resourceKey: "customer", incrementalKey: "updated_at"},
-	"subscriptions": {path: "/subscriptions", resourceKey: "subscription", incrementalKey: "updated_at"},
-	"invoices":      {path: "/invoices", resourceKey: "invoice", incrementalKey: "updated_at"},
-	"transactions":  {path: "/transactions", resourceKey: "transaction", incrementalKey: "updated_at"},
-	"orders":        {path: "/orders", resourceKey: "order", incrementalKey: "updated_at"},
+	"customers":     {path: "/customers", resourceKey: "customer", incrementalKey: "updated_at", includeDeleted: true},
+	"subscriptions": {path: "/subscriptions", resourceKey: "subscription", incrementalKey: "updated_at", includeDeleted: true},
+	"invoices":      {path: "/invoices", resourceKey: "invoice", incrementalKey: "updated_at", includeDeleted: true},
+	"transactions":  {path: "/transactions", resourceKey: "transaction", incrementalKey: "updated_at", includeDeleted: true},
+	"orders":        {path: "/orders", resourceKey: "order", incrementalKey: "updated_at", includeDeleted: true},
 	"events":        {path: "/events", resourceKey: "event", incrementalKey: "occurred_at"},
 }
 
@@ -162,6 +163,9 @@ func (s *ChargebeeSource) readEndpoint(ctx context.Context, table string, ep end
 	params := url.Values{}
 	params.Set("limit", strconv.Itoa(maxPageSize))
 	params.Set("sort_by[asc]", ep.incrementalKey)
+	if ep.includeDeleted {
+		params.Set("include_deleted", "true")
+	}
 	applyTimeFilter(params, ep.incrementalKey, toTime(opts.IntervalStart), toTime(opts.IntervalEnd))
 
 	totalSent := 0

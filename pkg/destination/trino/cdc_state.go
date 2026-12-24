@@ -44,6 +44,7 @@ var (
 	_ destination.CDCTargetIncarnationInitializer       = (*TrinoDestination)(nil)
 	_ destination.CDCLateTargetClaimPreparer            = (*TrinoDestination)(nil)
 	_ destination.CDCConditionalTruncater               = (*TrinoDestination)(nil)
+	_ destination.CDCConditionalSchemaEvolver           = (*TrinoDestination)(nil)
 	_ destination.CDCConditionalMergeCapable            = (*TrinoDestination)(nil)
 	_ destination.CDCConditionalSwapCapable             = (*TrinoDestination)(nil)
 	_ destination.CDCConditionalSwapPlanner             = (*TrinoDestination)(nil)

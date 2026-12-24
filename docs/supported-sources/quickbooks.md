@@ -48,6 +48,13 @@ QuickBooks source allows ingesting the following tables:
 | `payments`      | id | lastupdatedtime     | merge  | Retrives payments recorded. |
 | `purchases`     | id | lastupdatedtime     | merge               | Retrives expense transactions such as cash expenses, checks and credit card charges. |
 | `bills`         | id | lastupdatedtime     | merge               | Retrives vendor bills. |
+| `credit_memos`  | id | lastupdatedtime     | merge               | Retrieves credit memos issued to customers. |
+| `sales_receipts` | id | lastupdatedtime     | merge               | Retrieves sales paid in full at the time of sale. |
+| `refund_receipts` | id | lastupdatedtime     | merge               | Retrieves refunds paid to customers. |
+| `journal_entries` | id | lastupdatedtime     | merge               | Retrieves journal entries. |
+| `deposits`      | id | lastupdatedtime     | merge               | Retrieves bank deposits. |
+| `bill_payments` | id | lastupdatedtime     | merge               | Retrieves payments made against vendor bills. |
+| `items`         | id | lastupdatedtime     | merge               | Retrieves active products and services. |
 
 Use these as the `--source-table` parameter in the `ingestr ingest` command.
 

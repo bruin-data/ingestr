@@ -29,9 +29,29 @@ func TestGetTableSchema(t *testing.T) {
 
 		mock.ExpectQuery(`FROM "iceberg".information_schema.columns`).
 			WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}))
+		mock.ExpectQuery(`SELECT 1 FROM .*__ingestr_backup" WHERE false`).
+			WillReturnError(errors.New("Table does not exist"))
 
 		got, err := d.GetTableSchema(t.Context(), "missing_table")
 		require.NoError(t, err)
+		require.Nil(t, got)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a backup the user may not read is an error", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+
+		mock.ExpectQuery(`FROM "iceberg".information_schema.columns`).
+			WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}))
+		mock.ExpectQuery(`SELECT 1 FROM .*__ingestr_backup" WHERE false`).
+			WillReturnError(errors.New("Access Denied: Cannot select from table iceberg.analytics.missing_table__ingestr_backup"))
+
+		got, err := d.GetTableSchema(t.Context(), "missing_table")
+		require.ErrorContains(t, err, "Access Denied")
 		require.Nil(t, got)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})

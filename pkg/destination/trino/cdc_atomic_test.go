@@ -348,7 +348,9 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 
 		// Shadow step 0 succeeds on shadow_0; shadow step 1 fails on shadow_1 before any live table write!
 		mock.ExpectExec(`DELETE FROM "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 2))
+		expectStagedNullKeyCheck(mock)
 		mock.ExpectExec(`MERGE INTO "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 1))
+		expectStagedNullKeyCheck(mock)
 		mock.ExpectExec(`MERGE INTO "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).
 			WillReturnError(errors.New("staging table t2_stg has invalid row"))
 
@@ -445,7 +447,9 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 			}
 
 			// Phase 1 shadow merges.
+			expectStagedNullKeyCheck(mock)
 			mock.ExpectExec(`MERGE INTO "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 1))
+			expectStagedNullKeyCheck(mock)
 			mock.ExpectExec(`MERGE INTO "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 1))
 
 			// Phase 3 pre-publish verification across t1 & t2.
@@ -567,6 +571,8 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{"table_name"}))
 		mock.ExpectQuery(`FROM "iceberg".information_schema.columns`).
 			WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}))
+		mock.ExpectQuery(`SELECT 1 FROM .*__ingestr_backup" WHERE false`).
+			WillReturnError(errors.New("Table does not exist"))
 
 		gotSchema, err := d.GetTableSchema(t.Context(), "analytics.t1")
 		require.NoError(t, err)
@@ -678,7 +684,9 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 					WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(tbl.snapID))
 			}
 
+			expectStagedNullKeyCheck(mock)
 			mock.ExpectExec(`MERGE INTO "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 1))
+			expectStagedNullKeyCheck(mock)
 			mock.ExpectExec(`MERGE INTO "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 1))
 
 			expectIncarnationLookup(mock, "iceberg", "analytics", "t1", true, trinoIncarnationCommentPrefix+m1)
@@ -824,6 +832,8 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 
 		mock.ExpectQuery(`FROM "lakehouse".information_schema.columns`).
 			WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}))
+		mock.ExpectQuery(`SELECT 1 FROM .*__ingestr_backup" WHERE false`).
+			WillReturnError(errors.New("Table does not exist"))
 
 		gotSchema, err := d.GetTableSchema(t.Context(), "lakehouse.analytics.t1")
 		require.NoError(t, err)
@@ -870,6 +880,8 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 			WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectQuery(`FROM "iceberg".information_schema.columns`).
 			WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}))
+		mock.ExpectQuery(`SELECT 1 FROM .*__ingestr_backup" WHERE false`).
+			WillReturnError(errors.New("Table does not exist"))
 
 		gotSchema, err := d.GetTableSchema(t.Context(), "analytics.t1")
 		require.NoError(t, err)
