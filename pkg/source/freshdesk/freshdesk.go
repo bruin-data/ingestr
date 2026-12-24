@@ -275,7 +275,7 @@ func (s *FreshdeskSource) paginateAndSend(ctx context.Context, endpoint, label s
 			break
 		}
 
-		endOutOfRange := false
+		limitReached := false
 		for _, row := range items {
 			if ts, ok := row["updated_at"].(string); ok {
 				if t, err := time.Parse(time.RFC3339, ts); err == nil {
@@ -283,7 +283,6 @@ func (s *FreshdeskSource) paginateAndSend(ctx context.Context, endpoint, label s
 						continue
 					}
 					if opts.IntervalEnd != nil && t.After(*opts.IntervalEnd) {
-						endOutOfRange = true
 						continue
 					}
 				}
@@ -302,7 +301,7 @@ func (s *FreshdeskSource) paginateAndSend(ctx context.Context, endpoint, label s
 
 			if limit > 0 && totalProcessed+len(rows) >= limit {
 				rows = rows[:limit-totalProcessed]
-				endOutOfRange = true
+				limitReached = true
 				break
 			}
 		}
@@ -311,7 +310,7 @@ func (s *FreshdeskSource) paginateAndSend(ctx context.Context, endpoint, label s
 			return err
 		}
 
-		if endOutOfRange {
+		if limitReached {
 			break
 		}
 

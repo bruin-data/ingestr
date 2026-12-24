@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	httpclient "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/source"
@@ -278,5 +280,67 @@ func TestFreshdeskByteCap(t *testing.T) {
 	}
 	if offRows != onRows || offRows != rowCount {
 		t.Fatalf("row mismatch off=%d on=%d want %d", offRows, onRows, rowCount)
+	}
+}
+
+// Freshdesk lists tickets newest-created first, so a ticket updated after the
+// interval end can sit on page 1 ahead of pages full of in-range tickets.
+func TestFreshdeskIntervalEndReadsEveryPage(t *testing.T) {
+	const rowCount = 250
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	items := make([]map[string]interface{}, 0, rowCount)
+	for i := range rowCount {
+		updatedAt := end.Add(-time.Duration(i+1) * time.Hour)
+		if i == 4 || i == 140 {
+			updatedAt = end.Add(48 * time.Hour)
+		}
+		items = append(items, map[string]interface{}{
+			"id":         rowCount - i,
+			"updated_at": updatedAt.Format(time.RFC3339),
+		})
+	}
+
+	for _, tc := range []struct {
+		name         string
+		table        string
+		limit        int
+		wantRows     int64
+		wantRequests int
+	}{
+		{name: "tickets", table: "tickets", wantRows: 248, wantRequests: 3},
+		{name: "agents", table: "agents", wantRows: 248, wantRequests: 3},
+		{name: "limit still stops early", table: "tickets", limit: 50, wantRows: 50, wantRequests: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				from := min((page-1)*maxPageSize, rowCount)
+				to := min(from+maxPageSize, rowCount)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(items[from:to])
+			}))
+			defer srv.Close()
+
+			s := &FreshdeskSource{client: httpclient.New(httpclient.WithBaseURL(srv.URL))}
+			results, err := s.read(context.Background(), tc.table, "", source.ReadOptions{
+				IntervalStart: &start,
+				IntervalEnd:   &end,
+				Limit:         tc.limit,
+			})
+			require.NoError(t, err)
+
+			var rows int64
+			for res := range results {
+				require.NoError(t, res.Err)
+				rows += res.Batch.NumRows()
+				res.Batch.Release()
+			}
+			assert.Equal(t, tc.wantRows, rows)
+			assert.Equal(t, tc.wantRequests, requests)
+		})
 	}
 }
