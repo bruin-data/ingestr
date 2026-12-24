@@ -73,13 +73,11 @@ func TestKeepArrayDecimals(t *testing.T) {
 	list := func(precision, scale int) schema.Column {
 		return schema.Column{Name: "v", DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: precision, Scale: scale}
 	}
-	run := func(p *Pipeline, existing schema.Column) schema.Column {
+	run := func(existing schema.Column) schema.Column {
 		final := &schema.TableSchema{Columns: []schema.Column{existing}}
-		p.keepArrayDecimals(final, &schema.TableSchema{Columns: []schema.Column{list(38, 18)}})
+		keepArrayDecimals(final, &schema.TableSchema{Columns: []schema.Column{list(38, 18)}})
 		return final.Columns[0]
 	}
-	checked := &Pipeline{decimalLoss: numericguard.NewDestinationLoss(false)}
-	require.Equal(t, list(38, 18), run(checked, list(0, 0)))
-	require.Equal(t, list(38, 9), run(checked, list(38, 9)))
-	require.Equal(t, list(0, 0), run(&Pipeline{}, list(0, 0)), "other sources keep their behaviour")
+	require.Equal(t, list(38, 18), run(list(0, 0)))
+	require.Equal(t, list(38, 9), run(list(38, 9)))
 }

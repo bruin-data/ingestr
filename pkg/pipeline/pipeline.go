@@ -806,7 +806,7 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 			return fmt.Errorf("schema evolution failed: %w", err)
 		}
 		if evolutionPlan != nil && evolutionPlan.FinalSchema != nil {
-			p.keepArrayDecimals(evolutionPlan.FinalSchema, fullSchema)
+			keepArrayDecimals(evolutionPlan.FinalSchema, fullSchema)
 			destSchema = evolutionPlan.FinalSchema
 		}
 	}
@@ -1217,8 +1217,8 @@ func applyExtractReadSchemaOverrides(tableSchema *schema.TableSchema, columnsSpe
 // keepArrayDecimals gives unbounded numeric[] target columns the source's
 // element type for staging. Without a precision they would be staged as
 // DECIMAL(38,0)[], which drops every decimal.
-func (p *Pipeline) keepArrayDecimals(final, sourceSchema *schema.TableSchema) {
-	if p.decimalLoss == nil || final == nil || sourceSchema == nil {
+func keepArrayDecimals(final, sourceSchema *schema.TableSchema) {
+	if final == nil || sourceSchema == nil {
 		return
 	}
 	isDecimalArray := func(col schema.Column) bool {
@@ -2001,7 +2001,7 @@ func (p *Pipeline) runMultiTable(ctx context.Context, src source.MultiTableSourc
 			}
 			if plan != nil {
 				evolutionPlans[table.Name] = plan
-				p.keepArrayDecimals(plan.FinalSchema, table.Schema)
+				keepArrayDecimals(plan.FinalSchema, table.Schema)
 				p.warnNarrowDecimalColumns(table, plan.FinalSchema)
 			}
 		}
