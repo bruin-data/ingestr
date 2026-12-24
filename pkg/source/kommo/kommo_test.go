@@ -247,6 +247,9 @@ func TestReadDeletedLeadsKeepsOnlyTheFieldsTheAPIFills(t *testing.T) {
 
 func TestReadEventsSendsAnInclusiveIntervalAndTypes(t *testing.T) {
 	m := &mockKommo{t: t, handle: func(path string, q url.Values) (int, string) {
+		if q.Has("filter[created_at][to]") && !q.Has("filter[created_at][from]") {
+			return 400, `{"errors":{"key":"created_at","value":"Array"},"title":"Bad Request"}`
+		}
 		return 200, page("events", false, `{"id":"01a","type":"lead_added","created_at":100}`)
 	}}
 	s := m.start()
@@ -265,7 +268,7 @@ func TestReadEventsSendsAnInclusiveIntervalAndTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 	q = m.query(1)
-	if !q.Has("filter[created_at][to]") || q.Has("filter[created_at][from]") || q.Has("filter[type]") {
+	if !q.Has("filter[created_at][to]") || q.Get("filter[created_at][from]") != "0" || q.Has("filter[type]") {
 		t.Fatalf("unexpected filters without an interval: %v", q)
 	}
 }

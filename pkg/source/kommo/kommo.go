@@ -295,12 +295,15 @@ func (s *KommoSource) readEvents(ctx context.Context, tableParams tableParams, o
 	if opts.IntervalEnd != nil && opts.IntervalEnd.Before(end) {
 		end = *opts.IntervalEnd
 	}
+	var start int64
+	if opts.IntervalStart != nil {
+		start = opts.IntervalStart.Unix()
+	}
 	params := map[string]string{
+		// The API rejects "to" without "from".
+		"filter[created_at][from]": strconv.FormatInt(start, 10),
 		// The API includes the "from" second but excludes the "to" second.
 		"filter[created_at][to]": strconv.FormatInt(end.Unix()+1, 10),
-	}
-	if opts.IntervalStart != nil {
-		params["filter[created_at][from]"] = strconv.FormatInt(opts.IntervalStart.Unix(), 10)
 	}
 	if len(tableParams.Type) > 0 {
 		params["filter[type]"] = strings.Join(tableParams.Type, ",")
