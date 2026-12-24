@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -21,6 +22,7 @@ import (
 type fakeLeaseTrino struct {
 	mu     sync.Mutex
 	tables map[string]*fakeLeaseTable
+	tokens atomic.Int64
 	log    []string
 	// delay is how long a statement takes. It reads its tables after the first half.
 	delay func(statement string) time.Duration
@@ -47,7 +49,10 @@ func (f *fakeLeaseTrino) connect(t *testing.T, skew time.Duration) *TrinoDestina
 	t.Helper()
 	db := sql.OpenDB(fakeLeaseConnector{f, skew})
 	t.Cleanup(func() { _ = db.Close() })
-	return &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+	return &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics", newLeaseToken: func() (string, error) {
+		// Tokens that start with 0 tidy up the lock table when they take it.
+		return fmt.Sprintf("a%d", f.tokens.Add(1)), nil
+	}}
 }
 
 func (f *fakeLeaseTrino) setDelay(delay func(statement string) time.Duration) {

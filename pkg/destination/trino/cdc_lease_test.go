@@ -624,6 +624,7 @@ func TestLeaseHasAtMostOneOwner(t *testing.T) {
 			for i := range owners {
 				r := rand.New(rand.NewSource(seed*10 + int64(i)))
 				d := f.connect(t, random(r, 50*time.Second)-25*time.Second)
+				d.newLeaseToken = nil
 				go func() {
 					defer func() { finished <- struct{}{} }()
 					for range 6 {
