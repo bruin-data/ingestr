@@ -273,7 +273,7 @@ Timestamps are rounded to milliseconds, with a warning, in these cases:
 - The catalog uses milliseconds and the user may not set the session property.
 - The table is partitioned by a timestamp column. Hive only supports milliseconds there, and that applies to all timestamps of the table.
 
-In these cases, a load fails before it changes the target if its incremental key for `delete+insert`, or its primary key, has timestamps with microseconds. Different keys could become equal and rows could be lost. Use a key without microseconds, such as a date.
+In these cases, a load fails if the incremental key of `delete+insert`, a primary key or the timestamp column that partitions the table has microseconds. Different keys could become equal, and a later `DELETE` or `MERGE` could lose rows. Keys that are exact in milliseconds, such as dates and hours, work as usual.
 
 Trino's file formats have limits of their own:
 

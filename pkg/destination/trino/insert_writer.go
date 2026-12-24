@@ -115,6 +115,10 @@ func (w *insertWriter) read(records <-chan source.RecordBatchResult) error {
 				current = batchSchema
 				w.stmt = newInsertStatement(w.table, current, w.uuidColumns, &Dialect{jsonType: w.d.jsonType, hive: hiveTypesFrom(w.ctx)})
 			}
+			if err := w.d.noteRoundedKeys(w.ctx, w.table, result.Batch); err != nil {
+				result.Batch.Release()
+				return err
+			}
 			w.addBatch(result.Batch)
 			result.Batch.Release()
 		}
@@ -123,7 +127,6 @@ func (w *insertWriter) read(records <-chan source.RecordBatchResult) error {
 
 func (w *insertWriter) addBatch(record arrow.RecordBatch) {
 	config.Debug("[TRINO] Received %d rows, %d cols", record.NumRows(), record.NumCols())
-	w.d.noteRoundedKeys(w.ctx, w.table, record)
 	var buf []byte
 	for i := 0; i < int(record.NumRows()) && w.ctx.Err() == nil; i++ {
 		var row insertRow

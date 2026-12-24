@@ -41,7 +41,8 @@ type hiveTypes struct {
 	// Hive accepts exactly one precision at a time, set by hive.timestamp-precision or the session.
 	timestampPrecision int
 	setInSession       bool
-	overridesUser      bool // replaces a precision that the connection sets
+	overridesUser      bool     // replaces a precision that the connection sets
+	partitionedBy      []string // the timestamp columns that partition the table
 }
 
 // name adapts a type, or an expression around one, that was written for the other connectors.
@@ -196,51 +197,52 @@ func (d *TrinoDestination) hiveTimestampPrecision(ctx context.Context, catalog s
 // hiveTableTypes lowers the precision for a table partitioned by a timestamp, because Hive only writes
 // partitions in milliseconds. The precision applies to all timestamps of a statement.
 func (d *TrinoDestination) hiveTableTypes(ctx context.Context, h *hiveTypes, table trinoTable) (*hiveTypes, error) {
-	if h.timestampPrecision == hiveMilliseconds {
-		return h, nil
-	}
 	key := strings.ToLower(table.fqn())
-	column, known := d.hiveTimestampPartitions.Load(key)
+	cached, known := d.hiveTimestampPartitions.Load(key)
 	if !known {
-		found, err := d.hiveTimestampPartition(ctx, table)
+		found, err := d.readHiveTimestampPartitions(ctx, table)
 		if err != nil {
 			return nil, err
 		}
-		column, known = d.hiveTimestampPartitions.LoadOrStore(key, found)
-		if !known && found != "" {
-			output.Warnf("Warning: all timestamps are rounded to milliseconds in %s, because it is partitioned by timestamp column %q and Hive only supports milliseconds there\n", table.fqn(), found)
+		cached, known = d.hiveTimestampPartitions.LoadOrStore(key, found)
+		if !known && len(found) > 0 && h.timestampPrecision != hiveMilliseconds {
+			output.Warnf("Warning: all timestamps are rounded to milliseconds in %s, because it is partitioned by timestamp column %s and Hive only supports milliseconds there\n", table.fqn(), strings.Join(quoteColumns(found), ", "))
 		}
 	}
-	if column == "" {
+	columns := cached.([]string)
+	if len(columns) == 0 {
 		return h, nil
 	}
-	return &hiveTypes{catalog: h.catalog, timestampPrecision: hiveMilliseconds, setInSession: true, overridesUser: true}, nil
+	if h.timestampPrecision == hiveMilliseconds {
+		return &hiveTypes{catalog: h.catalog, timestampPrecision: hiveMilliseconds, partitionedBy: columns}, nil
+	}
+	return &hiveTypes{catalog: h.catalog, timestampPrecision: hiveMilliseconds, setInSession: true, overridesUser: true, partitionedBy: columns}, nil
 }
 
-// hiveTimestampPartition returns "" if the table doesn't exist or no timestamp partitions it.
-func (d *TrinoDestination) hiveTimestampPartition(ctx context.Context, table trinoTable) (string, error) {
+// readHiveTimestampPartitions returns nothing if the table doesn't exist.
+func (d *TrinoDestination) readHiveTimestampPartitions(ctx context.Context, table trinoTable) ([]string, error) {
 	rows, err := d.db.QueryContext(ctx, "SHOW COLUMNS FROM "+table.fqn())
 	if err != nil {
 		if isTrinoMissingObject(err) {
-			return "", nil
+			return nil, nil
 		}
-		return "", fmt.Errorf("failed to read the partition columns of %s: %w", table.fqn(), err)
+		return nil, fmt.Errorf("failed to read the partition columns of %s: %w", table.fqn(), err)
 	}
 	defer func() { _ = rows.Close() }()
-	var column string
+	var columns []string
 	for rows.Next() {
 		var name, dataType, extra, comment string
 		if err := rows.Scan(&name, &dataType, &extra, &comment); err != nil {
-			return "", fmt.Errorf("failed to read the partition columns of %s: %w", table.fqn(), err)
+			return nil, fmt.Errorf("failed to read the partition columns of %s: %w", table.fqn(), err)
 		}
 		if extra == "partition key" && strings.HasPrefix(dataType, "timestamp") {
-			column = name
+			columns = append(columns, name)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return "", fmt.Errorf("failed to read the partition columns of %s: %w", table.fqn(), err)
+		return nil, fmt.Errorf("failed to read the partition columns of %s: %w", table.fqn(), err)
 	}
-	return column, nil
+	return columns, nil
 }
 
 // hiveSourceColumn gives a source column the type its values have in a Hive table, so that a column
@@ -263,10 +265,12 @@ func hiveSourceColumn(source, dest schema.Column) schema.Column {
 
 type stagedColumn struct{ table, column string }
 
-// noteRoundedKeys remembers the timestamp columns of a table that milliseconds can't hold.
-func (d *TrinoDestination) noteRoundedKeys(ctx context.Context, table string, batch arrow.RecordBatch) {
-	if hiveTypesFrom(ctx) == nil {
-		return
+// noteRoundedKeys remembers the timestamp columns of a table that milliseconds can't hold. It fails if
+// one of them partitions the table.
+func (d *TrinoDestination) noteRoundedKeys(ctx context.Context, table string, batch arrow.RecordBatch) error {
+	h := hiveTypesFrom(ctx)
+	if h == nil {
+		return nil
 	}
 	for i, column := range batch.Columns() {
 		timestamps, ok := column.(*array.Timestamp)
@@ -280,17 +284,20 @@ func (d *TrinoDestination) noteRoundedKeys(ctx context.Context, table string, ba
 			}
 		}
 	}
+	return d.rejectRoundedKeys(ctx, table, table)
 }
 
-// rejectRoundedKeys fails if Hive would round one of the keys. Rows with different keys could then
-// replace each other, and rows next to the interval of a delete+insert could be deleted or added twice.
+// rejectRoundedKeys fails if Hive would round one of the keys or the column that partitions the target.
+// Rows with different keys could then replace each other, and a delete+insert could delete rows next to
+// its interval, because it finds rows by the partition they were stored in.
 func (d *TrinoDestination) rejectRoundedKeys(ctx context.Context, stagingFQN, targetFQN string, keys ...string) error {
-	if h := hiveTypesFrom(ctx); h == nil || h.timestampPrecision != hiveMilliseconds {
+	h := hiveTypesFrom(ctx)
+	if h == nil || h.timestampPrecision != hiveMilliseconds {
 		return nil
 	}
-	for _, key := range keys {
+	for _, key := range slices.Concat(keys, h.partitionedBy) {
 		if _, rounded := d.hiveMicrosecondColumns.Load(stagedColumn{stagingFQN, strings.ToLower(key)}); rounded {
-			return fmt.Errorf("key column %q has timestamps with microseconds, but Hive table %s can only store milliseconds, so different keys could become equal; use a key without microseconds, such as a date, or load with append or with replace without a primary key", key, targetFQN)
+			return fmt.Errorf("key column %q has timestamps with microseconds, but Hive table %s can only store milliseconds, so different keys could become equal; use a key without microseconds, such as a date", key, targetFQN)
 		}
 	}
 	return nil

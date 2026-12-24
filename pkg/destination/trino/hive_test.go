@@ -130,7 +130,7 @@ type hiveServer struct {
 	iceberg       bool   // has Iceberg's properties
 	denySession   bool
 	sessionFails  bool
-	partitionedBy string
+	partitionedBy string // type of the column that partitions the table tbl
 
 	mu       sync.Mutex
 	queries  []string
@@ -192,8 +192,8 @@ func (s *hiveServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(5, rows...)
 	case strings.HasPrefix(query, "SHOW COLUMNS"):
 		rows := [][]string{{"id", "bigint", "", ""}}
-		if s.partitionedBy != "" {
-			rows = append(rows, []string{"part", s.partitionedBy, "partition key", ""})
+		if s.partitionedBy != "" && strings.Contains(query, `"tbl"`) {
+			rows = append(rows, []string{"at", s.partitionedBy, "partition key", ""}, []string{"other", s.partitionedBy, "partition key", ""})
 		}
 		reply(4, rows...)
 	default:
@@ -298,6 +298,8 @@ func TestHiveRejectsRoundedKeys(t *testing.T) {
 	}{
 		{"milliseconds only", &hiveServer{connector: "hive", precision: "MILLISECONDS", denySession: true}, noon.Add(time.Microsecond), true},
 		{"timestamp partition", &hiveServer{connector: "hive", precision: "MICROSECONDS", partitionedBy: "timestamp(3)"}, noon.Add(time.Microsecond), true},
+		{"timestamp partition, milliseconds only", &hiveServer{connector: "hive", precision: "MILLISECONDS", denySession: true, partitionedBy: "timestamp(3)"}, noon.Add(time.Microsecond), true},
+		{"timestamp partition, key in milliseconds", &hiveServer{connector: "hive", precision: "MICROSECONDS", partitionedBy: "timestamp(3)"}, noon.Add(time.Millisecond), false},
 		{"before 1970", &hiveServer{connector: "hive", precision: "MILLISECONDS", denySession: true}, time.UnixMicro(-1), true},
 		{"key in milliseconds", &hiveServer{connector: "hive", precision: "MILLISECONDS", denySession: true}, noon.Add(time.Millisecond), false},
 		{"microseconds", &hiveServer{connector: "hive", precision: "MILLISECONDS"}, noon.Add(time.Microsecond), false},
@@ -315,10 +317,16 @@ func TestHiveRejectsRoundedKeys(t *testing.T) {
 			builder.Field(1).AppendNull()
 			builder.Field(1).(*array.TimestampBuilder).Append(arrow.Timestamp(noon.UnixMicro()))
 			builder.Field(1).(*array.TimestampBuilder).Append(arrow.Timestamp(tt.at.UnixMicro()))
-			records := make(chan source.RecordBatchResult, 1)
-			records <- source.RecordBatchResult{Batch: builder.NewRecordBatch()}
-			close(records)
-			require.NoError(t, dest.Write(t.Context(), records, destination.WriteOptions{Table: "sch.stage"}))
+			batch := builder.NewRecordBatch()
+			defer batch.Release()
+			write := func(table string) error {
+				batch.Retain()
+				records := make(chan source.RecordBatchResult, 1)
+				records <- source.RecordBatchResult{Batch: batch}
+				close(records)
+				return dest.Write(t.Context(), records, destination.WriteOptions{Table: table})
+			}
+			require.NoError(t, write("sch.stage"))
 
 			before := len(tt.server.queries)
 			for name, err := range map[string]error{
@@ -336,6 +344,25 @@ func TestHiveRejectsRoundedKeys(t *testing.T) {
 				for _, query := range tt.server.queries[before:] {
 					require.True(t, strings.HasPrefix(query, "SHOW COLUMNS"), "nothing may change: %s", query)
 				}
+			}
+
+			// These have no key, but a rounded partition would mislead the next delete+insert.
+			partitioned := tt.server.partitionedBy != ""
+			before = len(tt.server.queries)
+			for name, err := range map[string]error{
+				"append": write("sch.tbl"),
+				"replace": dest.SwapTable(t.Context(), destination.SwapOptions{StagingTable: "sch.stage", TargetTable: "sch.tbl", Schema: &schema.TableSchema{
+					Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}, {Name: "at", DataType: schema.TypeTimestampTZ}},
+				}}),
+			} {
+				if partitioned && tt.rejected {
+					require.ErrorContains(t, err, "can only store milliseconds", name)
+				} else {
+					require.NotContains(t, fmt.Sprint(err), "can only store milliseconds", name)
+				}
+			}
+			if partitioned && tt.rejected {
+				require.Len(t, tt.server.queries, before, "nothing may change")
 			}
 		})
 	}

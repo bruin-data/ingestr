@@ -209,8 +209,10 @@ func testHiveTypes(ctx context.Context, t *testing.T, dest *TrinoDestination) {
 		require.Equal(t, stored, query(t, "ms", read))
 
 		// Hive only has milliseconds in partitions, so this key would become equal to the one of row 2.
-		err := run(t, &strategy.DeleteInsertStrategy{}, cfg, []hiveTypesRow{row("5", "02:30:00.000400")})
-		require.ErrorContains(t, err, `key column "at" has timestamps with microseconds`)
-		require.Equal(t, stored, query(t, "ms", read))
+		for _, s := range []strategy.WriteStrategy{&strategy.DeleteInsertStrategy{}, &strategy.AppendStrategy{}, &strategy.ReplaceStrategy{}} {
+			err := run(t, s, cfg, []hiveTypesRow{row("5", "02:30:00.000400")})
+			require.ErrorContains(t, err, `key column "at" has timestamps with microseconds`)
+			require.Equal(t, stored, query(t, "ms", read))
+		}
 	})
 }

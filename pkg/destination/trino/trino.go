@@ -42,7 +42,7 @@ type TrinoDestination struct {
 	connectorNames          sync.Map
 	hiveMu                  sync.Mutex
 	hiveCatalogs            map[string]*hiveTypes // nil for catalogs of another connector
-	hiveTimestampPartitions sync.Map              // table to the timestamp column that partitions it, or ""
+	hiveTimestampPartitions sync.Map              // table to the timestamp columns that partition it
 	hiveMicrosecondColumns  sync.Map              // stagedColumn to true
 	targetIsHive            atomic.Bool
 	beforeAtomicPublishStep func(step int, targetTable string) error
@@ -340,6 +340,9 @@ func (d *TrinoDestination) SwapTable(ctx context.Context, opts destination.SwapO
 		return err
 	}
 	if ctx, err = d.withHiveTypes(ctx, opts.TargetTable, opts.StagingTable); err != nil {
+		return err
+	}
+	if err := d.rejectRoundedKeys(ctx, qualifyTrinoTable(d.parseTableName(opts.StagingTable)), qualifyTrinoTable(d.parseTableName(opts.TargetTable))); err != nil {
 		return err
 	}
 	startSwap := time.Now()
