@@ -136,9 +136,10 @@ type SchemaProvider interface {
 
 // ColumnExpressionProvider is an optional interface for dialects that read some
 // native types through a SQL expression because the driver conversion is lossy.
-// An empty result selects the column as-is.
+// An empty result selects the column as-is. isJSON tells that the expression
+// returns JSON text, which is repaired where the database writes invalid JSON.
 type ColumnExpressionProvider interface {
-	ColumnExpression(nativeType, quotedColumn string) string
+	ColumnExpression(nativeType, quotedColumn string) (expr string, isJSON bool)
 }
 
 // PrimaryKeyEnforcementProvider identifies dialects whose detected primary-key
