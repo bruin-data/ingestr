@@ -36,7 +36,9 @@ import (
 //
 // Versions that insert a row for each heartbeat take over trinoCDCLeaseGrace after the newest one, whatever
 // ttl the owner has. Heartbeats are therefore written ttl-trinoCDCLeaseGrace ahead of the current time, and
-// every version applies the same rule to them.
+// every version applies the same rule to them. Those versions also rename a lock table to take it over, even if
+// another run became its owner a moment earlier, and then rename it back. A run that creates a missing lock table,
+// or takes over an expired one, therefore first waits until no lock that was moved away like this is still valid.
 const (
 	trinoCDCLeaseSchema     = "_bruin_staging"
 	trinoCDCLeaseTTL        = 120 * time.Second
@@ -73,12 +75,18 @@ type trinoCDCRunLease struct {
 
 	renewed     atomic.Pointer[leaseInstant]
 	stopping    atomic.Bool
-	contended   bool
-	maybeHeld   bool
-	expiresIn   time.Duration
-	acquireErr  error
 	propertySet atomic.Bool
 	lastErr     error
+
+	// The state of the acquisition.
+	schemaReady bool
+	contended   bool
+	maybeHeld   bool
+	checkMoved  bool
+	acquireErr  error
+	expiresIn   time.Duration
+	lastSeen    string // the owner's last heartbeat
+	unchanged   time.Time
 
 	done        chan struct{}
 	stop        chan struct{}
@@ -319,10 +327,6 @@ func (d *TrinoDestination) acquireTrinoTableLease(
 		stopped:     make(chan struct{}),
 	}
 
-	if err := d.ensureSchemaExists(ctx, lease.catalog, lease.schema); err != nil {
-		return nil, fmt.Errorf("ensure Trino %s schema: %w", label, err)
-	}
-
 	start := time.Now()
 	nextNotice := trinoCDCLeaseNotice
 	for {
@@ -335,25 +339,29 @@ func (d *TrinoDestination) acquireTrinoTableLease(
 			go lease.monitor()
 			return lease, nil
 		}
-		if lease.pollIv == trinoCDCLockNoWait {
-			lease.abandonAcquire()
-			return nil, errors.New(timeoutReason)
+		reason := timeoutReason
+		if lease.lastSeen == "" && lease.acquireErr != nil {
+			reason = "Trino has not confirmed it yet"
 		}
 		waited := time.Since(start)
-		if waited > lease.ttl+trinoCDCLeaseAcquire && !lease.expiresSoon() {
+		limit := lease.ttl + trinoCDCLeaseAcquire
+		if lease.pollIv == trinoCDCLockNoWait || waited > 2*limit || waited > limit && !lease.expiresSoon() {
 			lease.abandonAcquire()
-			err := fmt.Errorf("%s (Trino lease %s); gave up after waiting %s", timeoutReason, lease.fqn(), waited.Round(time.Second))
+			if lease.pollIv == trinoCDCLockNoWait {
+				return nil, errors.New(reason)
+			}
+			err := fmt.Errorf("%s (Trino lease %s); gave up after waiting %s", reason, lease.fqn(), waited.Round(time.Second))
 			if lease.acquireErr != nil {
-				err = fmt.Errorf("%w; the last attempt to take it over failed: %w", err, lease.acquireErr)
+				err = fmt.Errorf("%w; the last attempt to get it failed: %w", err, lease.acquireErr)
 			}
 			return nil, err
 		}
 		if waited >= nextNotice {
 			nextNotice = waited + trinoCDCLeaseGrace
-			output.Warnf(
-				"Waiting for the Trino %s %s: %s. If that run is no longer active, its lock expires in %s and this run continues\n",
-				label, lease.fqn(), timeoutReason, max(lease.expiresIn, 0).Round(time.Second),
-			)
+			if reason == timeoutReason {
+				reason += fmt.Sprintf(". If that run is no longer active, its lock expires in %s and this run continues", max(lease.expiresIn, 0).Round(time.Second))
+			}
+			output.Warnf("Waiting for the Trino %s %s: %s\n", label, lease.fqn(), reason)
 		}
 		select {
 		case <-ctx.Done():
@@ -367,7 +375,7 @@ func (d *TrinoDestination) acquireTrinoTableLease(
 // expiresSoon reports that the owner stopped renewing the lock while this run waited, for example because it was
 // killed.
 func (l *trinoCDCRunLease) expiresSoon() bool {
-	return l.expiresIn > -trinoCDCLeaseAcquire && l.expiresIn < l.ttl-3*l.heartbeatIv
+	return l.lastSeen != "" && l.expiresIn > -trinoCDCLeaseAcquire && time.Since(l.unchanged) > 3*l.heartbeatIv
 }
 
 func (l *trinoCDCRunLease) fqn() string {
@@ -380,53 +388,91 @@ func (l *trinoCDCRunLease) heartbeatSQL() string {
 }
 
 func (l *trinoCDCRunLease) tryAcquire(ctx context.Context) (bool, error) {
-	if l.contended {
-		owner, expiresIn, err := l.holderStatus(ctx)
-		switch {
-		case isTrinoMissingObject(err):
-			return l.create(ctx)
-		case errors.Is(err, sql.ErrNoRows):
-			return false, nil
-		case err != nil:
-			return false, err
+	if !l.schemaReady {
+		_, err := boundedCall(ctx, trinoCDCLeaseStatement, func(ctx context.Context) (struct{}, error) {
+			return struct{}{}, l.d.ensureSchemaExists(ctx, l.catalog, l.schema)
+		})
+		if err != nil {
+			return false, l.attemptError(ctx, fmt.Errorf("ensure Trino %s schema: %w", l.label, err))
 		}
-		l.expiresIn = expiresIn
-		if owner == l.token {
-			// An earlier attempt succeeded, but its answer was lost.
-			return l.confirmAcquired(ctx, leaseInstant{})
-		}
-		if expiresIn >= 0 {
-			return false, nil
+		l.schemaReady = true
+	}
+	if !l.contended {
+		// Nearly every lock is free, so try that before looking at it.
+		if decided, acquired, err := l.takeOver(ctx, true); decided {
+			return acquired, err
 		}
 	}
 
-	sent := leaseNow()
-	changed, err := l.changedRows(ctx, l.takeoverSQL())
-	if isTrinoMissingObject(err) {
+	owner, expiresIn, err := l.holderStatus(ctx)
+	switch {
+	case isTrinoMissingObject(err):
 		return l.create(ctx)
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, l.attemptError(ctx, err)
+	}
+	l.expiresIn = expiresIn
+	if owner == l.token {
+		// An earlier attempt succeeded, but its answer was lost, or it has to wait for a lock that was moved away.
+		return l.confirmAcquired(ctx, leaseInstant{})
+	}
+	if expiresIn >= 0 {
+		return false, nil
+	}
+	_, acquired, err := l.takeOver(ctx, false)
+	return acquired, err
+}
+
+// attemptError returns the error that ends the acquisition. A statement that only ran out of time does not.
+func (l *trinoCDCRunLease) attemptError(ctx context.Context, err error) error {
+	l.acquireErr = err
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		config.Debug("[TRINO] CDC lease %s: %v", l.fqn(), err)
+		return nil
+	}
+	return err
+}
+
+// takeOver takes a lock that was released or, unless onlyFree is set, one that has expired. It reports whether that
+// decided this attempt.
+func (l *trinoCDCRunLease) takeOver(ctx context.Context, onlyFree bool) (decided, acquired bool, err error) {
+	if !onlyFree {
+		l.checkMoved = true
+	}
+	sent := leaseNow()
+	changed, err := l.changedRows(ctx, l.takeoverSQL(onlyFree))
+	if isTrinoMissingObject(err) {
+		acquired, err = l.create(ctx)
+		return true, acquired, err
 	}
 	l.contended = true
 	if err != nil {
-		// Another run was faster, or the owner is back. The next attempt finds out.
+		// Another run was faster, the owner is back, or the answer was lost. The next attempt finds out.
 		l.maybeHeld = true
 		if !isTrinoCommitConflict(err) {
 			l.acquireErr = err
 		}
 		config.Debug("[TRINO] Could not take over CDC lease %s: %v", l.fqn(), err)
 		if isTrinoAccessDenied(err) || isTrinoUnsupportedStatement(err) {
-			return false, fmt.Errorf("acquire Trino CDC lease %s: %w", l.fqn(), err)
+			return true, false, fmt.Errorf("acquire Trino CDC lease %s: %w", l.fqn(), err)
 		}
-		return false, ctx.Err()
+		return true, false, ctx.Err()
 	}
 	if changed == 0 {
-		return false, nil
+		return false, false, nil
 	}
 	l.maybeHeld = true
 	if strings.HasPrefix(l.token, "0") {
 		// Locks are often held for less than a heartbeat, so one in 16 tidies up after the others.
-		l.trim(ctx)
+		l.trim(ctx, trinoCDCLeaseStatement)
 	}
-	return l.confirmAcquired(ctx, sent)
+	acquired, err = l.confirmAcquired(ctx, sent)
+	return true, acquired, err
 }
 
 func (l *trinoCDCRunLease) create(ctx context.Context) (bool, error) {
@@ -439,8 +485,9 @@ func (l *trinoCDCRunLease) create(ctx context.Context) (bool, error) {
 		quoteIdentifier("heartbeat"),
 	)
 	l.contended = true
+	l.checkMoved = true
 	sent := leaseNow()
-	_, err := l.d.db.ExecContext(ctx, createSQL)
+	_, err := l.changedRows(ctx, createSQL)
 	if isTrinoAlreadyExists(err) {
 		return false, nil
 	}
@@ -450,17 +497,7 @@ func (l *trinoCDCRunLease) create(ctx context.Context) (bool, error) {
 	}
 	if err != nil {
 		config.LogFailedQuery(createSQL, err)
-		return false, fmt.Errorf("acquire Trino CDC run lease: %w", err)
-	}
-	owner, err := l.owner(ctx)
-	if err != nil {
-		if isTrinoMissingObject(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	if owner != l.token {
-		return false, nil
+		return false, l.attemptError(ctx, fmt.Errorf("acquire Trino CDC run lease: %w", err))
 	}
 	return l.confirmAcquired(ctx, sent)
 }
@@ -468,11 +505,26 @@ func (l *trinoCDCRunLease) create(ctx context.Context) (bool, error) {
 // confirmAcquired starts the lock at the time its statement was sent. If that statement was so slow that much
 // of the lock's time is already gone, it needs a fresh heartbeat first.
 func (l *trinoCDCRunLease) confirmAcquired(ctx context.Context, sent leaseInstant) (bool, error) {
+	if l.checkMoved {
+		expiresIn, err := l.movedLockExpiresIn(ctx)
+		if isTrinoMissingObject(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, l.attemptError(ctx, err)
+		}
+		if expiresIn >= 0 {
+			l.expiresIn = expiresIn
+			return false, nil
+		}
+		l.checkMoved = false
+	}
 	if sent.until(leaseNow()) > l.lostAfter()/2 {
 		sent = leaseNow()
 		changed, err := l.changedRows(ctx, l.renewSQL())
 		if err != nil {
 			config.Debug("[TRINO] CDC lease heartbeat failed: %v", err)
+			l.acquireErr = err
 			return false, ctx.Err()
 		}
 		if changed == 0 || sent.until(leaseNow()) > l.lostAfter() {
@@ -483,11 +535,62 @@ func (l *trinoCDCRunLease) confirmAcquired(ctx context.Context, sent leaseInstan
 	return true, nil
 }
 
+// movedLockExpiresIn returns the time until the last lock expires that an older version has moved away from this
+// lock's name. It is negative if there is none. This run's own lock counts too, because another one may be back
+// under the name then. So does a moved lock that is missing by now: it ends in an error.
+func (l *trinoCDCRunLease) movedLockExpiresIn(ctx context.Context) (time.Duration, error) {
+	return boundedCall(ctx, trinoCDCLeaseStatement, func(ctx context.Context) (time.Duration, error) {
+		names, err := l.movedLocks(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("list moved Trino CDC leases: %w", err)
+		}
+		latest := time.Duration(-1)
+		for _, name := range names {
+			_, _, expiresIn, err := l.statusOf(ctx, qualifyTrinoTable(l.catalog, l.schema, name))
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return 0, fmt.Errorf("check moved Trino CDC lease %s: %w", name, err)
+			}
+			latest = max(latest, expiresIn)
+		}
+		return latest, nil
+	})
+}
+
+func (l *trinoCDCRunLease) movedLocks(ctx context.Context) ([]string, error) {
+	rows, err := l.d.db.QueryContext(ctx, fmt.Sprintf(
+		"SELECT table_name FROM %s.information_schema.tables WHERE table_schema = %s AND (starts_with(table_name, %s) OR starts_with(table_name, %s))",
+		quoteIdentifier(l.catalog), escapeString(l.schema), escapeString(l.name+"_expired_"), escapeString(l.name+"_released_"),
+	))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+	return names, rows.Err()
+}
+
 // abandonAcquire frees a lock whose acquisition ended in an error although Trino may have executed it, so the
 // next run does not have to wait until it expires.
 func (l *trinoCDCRunLease) abandonAcquire() {
 	if !l.maybeHeld {
 		return
+	}
+	if l.checkMoved {
+		if expiresIn, err := l.movedLockExpiresIn(context.Background()); err != nil || expiresIn >= 0 {
+			// The lock has to outlive the one that was moved away.
+			config.Debug("[TRINO] Leaving CDC lease %s to expire: %v", l.fqn(), err)
+			return
+		}
 	}
 	if _, err := l.free(); err != nil {
 		config.Debug("[TRINO] Could not free CDC lease %s: %v", l.fqn(), err)
@@ -496,10 +599,14 @@ func (l *trinoCDCRunLease) abandonAcquire() {
 
 // takeoverSQL makes this run the owner if the heartbeat has expired. Locks of versions that insert a row for
 // each heartbeat are reduced to the newest row.
-func (l *trinoCDCRunLease) takeoverSQL() string {
+func (l *trinoCDCRunLease) takeoverSQL(onlyFree bool) string {
+	condition := ""
+	if onlyFree {
+		condition = fmt.Sprintf(" AND MAX_BY(%s, %s) = %s", quoteIdentifier("owner"), quoteIdentifier("heartbeat"), escapeString(trinoCDCLeaseFreeOwner))
+	}
 	return fmt.Sprintf(
 		`MERGE INTO %[1]s AS t
-USING (SELECT MAX(%[3]s) AS last FROM %[1]s HAVING date_diff('millisecond', MAX(%[3]s), CURRENT_TIMESTAMP) > %[4]d) AS s
+USING (SELECT MAX(%[3]s) AS last FROM %[1]s HAVING date_diff('millisecond', MAX(%[3]s), CURRENT_TIMESTAMP) > %[4]d%[7]s) AS s
 ON t.%[3]s <= s.last
 WHEN MATCHED AND t.%[3]s = s.last THEN UPDATE SET %[2]s = %[5]s, %[3]s = %[6]s
 WHEN MATCHED THEN DELETE`,
@@ -509,6 +616,7 @@ WHEN MATCHED THEN DELETE`,
 		trinoCDCLeaseGrace.Milliseconds(),
 		escapeString(l.token),
 		l.heartbeatSQL(),
+		condition,
 	)
 }
 
@@ -543,12 +651,15 @@ func isTrinoUnsupportedStatement(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "does not support")
 }
 
+// changedRows runs one statement of the lock. If it runs out of time, Trino may still execute it.
 func (l *trinoCDCRunLease) changedRows(ctx context.Context, query string) (int64, error) {
-	result, err := l.d.db.ExecContext(ctx, query)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
+	return boundedCall(ctx, trinoCDCLeaseStatement, func(ctx context.Context) (int64, error) {
+		result, err := l.d.db.ExecContext(ctx, query)
+		if err != nil {
+			return 0, err
+		}
+		return result.RowsAffected()
+	})
 }
 
 // boundedCall returns when the timeout is over even if call does not. After a timeout, the Trino client tries
@@ -567,6 +678,9 @@ func boundedCall[T any](ctx context.Context, timeout time.Duration, call func(co
 	}()
 	select {
 	case out := <-finished:
+		if out.err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			out.err = errors.Join(out.err, ctx.Err())
+		}
 		return out.value, out.err
 	case <-ctx.Done():
 		select {
@@ -581,28 +695,37 @@ func boundedCall[T any](ctx context.Context, timeout time.Duration, call func(co
 
 // holderStatus returns the owner and the time until its lock expires, which is negative once it has.
 func (l *trinoCDCRunLease) holderStatus(ctx context.Context) (string, time.Duration, error) {
-	query := fmt.Sprintf(
-		`SELECT MAX_BY(%[1]s, %[2]s), date_diff('millisecond', MAX(%[2]s), CURRENT_TIMESTAMP) FROM %[3]s`,
-		quoteIdentifier("owner"),
-		quoteIdentifier("heartbeat"),
-		l.fqn(),
-	)
-	var owner sql.NullString
-	var age sql.NullInt64
-	if err := l.d.db.QueryRowContext(ctx, query).Scan(&owner, &age); err != nil {
-		return "", 0, err
+	type status struct {
+		owner, heartbeat string
+		expiresIn        time.Duration
 	}
-	if !owner.Valid || !age.Valid {
-		return "", 0, sql.ErrNoRows
+	s, err := boundedCall(ctx, trinoCDCLeaseStatement, func(ctx context.Context) (s status, err error) {
+		s.owner, s.heartbeat, s.expiresIn, err = l.statusOf(ctx, l.fqn())
+		return s, err
+	})
+	if err == nil && s.heartbeat != l.lastSeen {
+		l.lastSeen = s.heartbeat
+		l.unchanged = time.Now()
 	}
-	return owner.String, trinoCDCLeaseGrace - time.Duration(age.Int64)*time.Millisecond, nil
+	return s.owner, s.expiresIn, err
 }
 
-func (l *trinoCDCRunLease) owner(ctx context.Context) (string, error) {
-	query := fmt.Sprintf("SELECT MAX(%s) FROM %s", quoteIdentifier("owner"), l.fqn())
-	var owner sql.NullString
-	err := l.d.db.QueryRowContext(ctx, query).Scan(&owner)
-	return owner.String, err
+func (l *trinoCDCRunLease) statusOf(ctx context.Context, fqn string) (string, string, time.Duration, error) {
+	query := fmt.Sprintf(
+		`SELECT MAX_BY(%[1]s, %[2]s), CAST(MAX(%[2]s) AS VARCHAR), date_diff('millisecond', MAX(%[2]s), CURRENT_TIMESTAMP) FROM %[3]s`,
+		quoteIdentifier("owner"),
+		quoteIdentifier("heartbeat"),
+		fqn,
+	)
+	var owner, heartbeat sql.NullString
+	var age sql.NullInt64
+	if err := l.d.db.QueryRowContext(ctx, query).Scan(&owner, &heartbeat, &age); err != nil {
+		return "", "", 0, err
+	}
+	if !owner.Valid || !age.Valid {
+		return "", "", 0, sql.ErrNoRows
+	}
+	return owner.String, heartbeat.String, trinoCDCLeaseGrace - time.Duration(age.Int64)*time.Millisecond, nil
 }
 
 func (l *trinoCDCRunLease) monitor() {
@@ -617,7 +740,7 @@ func (l *trinoCDCRunLease) monitor() {
 		}
 	}()
 
-	renewals := 0
+	sinceTrim := 0
 	wait := l.heartbeatIv - l.sinceRenewal()
 	for {
 		select {
@@ -660,16 +783,19 @@ func (l *trinoCDCRunLease) monitor() {
 			return
 		}
 		l.renewed.Store(&sent)
-		if renewals++; renewals%l.trimEvery == 0 {
-			l.trim(ctx)
+		// Tidying up must leave enough time for a heartbeat that fails and a second one.
+		budget := l.lostAfter() - l.sinceRenewal() - 2*trinoCDCLeaseStatement - l.retryIv
+		if sinceTrim++; sinceTrim >= l.trimEvery && budget > 0 {
+			sinceTrim = 0
+			l.trim(ctx, budget)
 		}
 		wait = l.heartbeatIv - l.sinceRenewal()
 	}
 }
 
 // trim keeps the lock table small during a long run, because each heartbeat has to read all of it.
-func (l *trinoCDCRunLease) trim(ctx context.Context) {
-	_, _ = boundedCall(ctx, trinoCDCLeaseStatement, func(ctx context.Context) (struct{}, error) {
+func (l *trinoCDCRunLease) trim(ctx context.Context, timeout time.Duration) {
+	_, _ = boundedCall(ctx, timeout, func(ctx context.Context) (struct{}, error) {
 		if l.d.trimBookkeepingTable(ctx, l.catalog, l.fqn(), l.trimKeep, !l.propertySet.Load()) {
 			l.propertySet.Store(true)
 		}

@@ -98,9 +98,9 @@ var (
 	fakeLeaseName     = `("\w+"\."\w+"\."\w+")`
 	fakeLeaseTime     = `CURRENT_TIMESTAMP (\+|-) INTERVAL '(-?\d+)' (SECOND|DAY)`
 	fakeLeaseCreate   = regexp.MustCompile(`^CREATE TABLE ` + fakeLeaseName + ` AS SELECT CAST\('(\w+)' AS VARCHAR\) AS "owner", ` + fakeLeaseTime)
-	fakeLeaseOwner    = regexp.MustCompile(`^SELECT MAX\("owner"\) FROM ` + fakeLeaseName)
 	fakeLeaseStatus   = regexp.MustCompile(`^SELECT MAX_BY\("owner", "heartbeat"\), .* FROM ` + fakeLeaseName)
-	fakeLeaseTakeover = regexp.MustCompile(`(?s)^MERGE INTO ` + fakeLeaseName + `.*CURRENT_TIMESTAMP\) > (\d+)\).*"owner" = '(\w+)', "heartbeat" = ` + fakeLeaseTime)
+	fakeLeaseMoved    = regexp.MustCompile(`^SELECT table_name FROM "iceberg".information_schema.tables .*starts_with\(table_name, '(\w+)'\) OR starts_with\(table_name, '(\w+)'\)`)
+	fakeLeaseTakeover = regexp.MustCompile(`(?s)^MERGE INTO ` + fakeLeaseName + `.*CURRENT_TIMESTAMP\) > (\d+)(?: AND MAX_BY\("owner", "heartbeat"\) = '(\w+)')?\).*"owner" = '(\w+)', "heartbeat" = ` + fakeLeaseTime)
 	fakeLeaseUpdate   = regexp.MustCompile(`^UPDATE ` + fakeLeaseName + ` SET (?:"owner" = '(\w+)', )?"heartbeat" = ` + fakeLeaseTime + ` WHERE "owner" = '(\w+)'`)
 )
 
@@ -119,6 +119,7 @@ func fakeLeaseInstant(now time.Time, sign, amount, unit string) time.Time {
 type fakeLeaseResult struct {
 	changed int64
 	row     []driver.Value
+	more    [][]driver.Value
 	err     error
 }
 
@@ -179,11 +180,11 @@ func (f *fakeLeaseTrino) run(statement string, skew time.Duration) fakeLeaseResu
 	if m := fakeLeaseTakeover.FindStringSubmatch(statement); m != nil {
 		return change(m[1], func(rows []fakeLeaseRow) ([]fakeLeaseRow, int64) {
 			grace, _ := strconv.Atoi(m[2])
-			_, last := newestLeaseRow(rows)
-			if len(rows) == 0 || now.Sub(last).Milliseconds() <= int64(grace) {
+			owner, last := newestLeaseRow(rows)
+			if len(rows) == 0 || now.Sub(last).Milliseconds() <= int64(grace) || m[3] != "" && m[3] != owner {
 				return rows, 0
 			}
-			return []fakeLeaseRow{{m[3], fakeLeaseInstant(now, m[4], m[5], m[6])}}, int64(len(rows))
+			return []fakeLeaseRow{{m[4], fakeLeaseInstant(now, m[5], m[6], m[7])}}, int64(len(rows))
 		})
 	}
 
@@ -200,23 +201,23 @@ func (f *fakeLeaseTrino) run(statement string, skew time.Duration) fakeLeaseResu
 		}
 		f.tables[m[1]] = &fakeLeaseTable{rows: []fakeLeaseRow{{m[2], fakeLeaseInstant(now, m[3], m[4], m[5])}}}
 		return fakeLeaseResult{changed: 1}
-	case fakeLeaseOwner.MatchString(statement):
-		table := f.tables[fakeLeaseOwner.FindStringSubmatch(statement)[1]]
-		if table == nil {
-			return missing
-		}
-		owner := ""
-		for _, row := range table.rows {
-			owner = max(owner, row.owner)
-		}
-		return fakeLeaseResult{row: []driver.Value{owner}}
 	case fakeLeaseStatus.MatchString(statement):
 		table := f.tables[fakeLeaseStatus.FindStringSubmatch(statement)[1]]
 		if table == nil {
 			return missing
 		}
 		owner, last := newestLeaseRow(table.rows)
-		return fakeLeaseResult{row: []driver.Value{owner, now.Sub(last).Milliseconds()}}
+		return fakeLeaseResult{row: []driver.Value{owner, last.String(), now.Sub(last).Milliseconds()}}
+	case fakeLeaseMoved.MatchString(statement):
+		m := fakeLeaseMoved.FindStringSubmatch(statement)
+		var result fakeLeaseResult
+		for fqn := range f.tables {
+			name := strings.Trim(fqn[strings.LastIndex(fqn, ".")+1:], `"`)
+			if strings.HasPrefix(name, m[1]) || strings.HasPrefix(name, m[2]) {
+				result.more = append(result.more, []driver.Value{name})
+			}
+		}
+		return result
 	case regexp.MustCompile(`^ALTER TABLE \S+ (SET PROPERTIES|EXECUTE) `).MatchString(statement):
 		return fakeLeaseResult{}
 	}
@@ -276,21 +277,154 @@ func (c fakeLeaseConn) QueryContext(ctx context.Context, query string, _ []drive
 	if result.err != nil {
 		return nil, result.err
 	}
-	return &fakeLeaseRows{row: result.row}, nil
+	if result.row != nil {
+		result.more = append(result.more, result.row)
+	}
+	return &fakeLeaseRows{result.more}, nil
 }
 
-type fakeLeaseRows struct {
-	row  []driver.Value
-	read bool
-}
+type fakeLeaseRows struct{ rows [][]driver.Value }
 
-func (r *fakeLeaseRows) Columns() []string { return make([]string, len(r.row)) }
-func (r *fakeLeaseRows) Close() error      { return nil }
+func (r *fakeLeaseRows) Columns() []string {
+	if len(r.rows) == 0 {
+		return make([]string, 1)
+	}
+	return make([]string, len(r.rows[0]))
+}
+func (r *fakeLeaseRows) Close() error { return nil }
 func (r *fakeLeaseRows) Next(dest []driver.Value) error {
-	if r.read {
+	if len(r.rows) == 0 {
 		return io.EOF
 	}
-	r.read = true
-	copy(dest, r.row)
+	copy(dest, r.rows[0])
+	r.rows = r.rows[1:]
 	return nil
+}
+
+// olderVersion takes and holds the lock like versions up to 1.1.104. They insert a row for each heartbeat, count
+// the lock as lost after 15 seconds and take it over after 30. For that and to release it, they rename the table,
+// check what they have renamed, and then drop it or rename it back.
+type olderVersion struct {
+	f     *fakeLeaseTrino
+	token string
+}
+
+// do runs change after half of the statement's time, and gives up on it after the timeout.
+func (o olderVersion) do(statement string, timeout time.Duration, change func(tables map[string]*fakeLeaseTable) bool) bool {
+	finished := make(chan bool, 1)
+	go func() {
+		o.f.mu.Lock()
+		delayOf := o.f.delay
+		o.f.mu.Unlock()
+		var delay time.Duration
+		if delayOf != nil {
+			delay = delayOf(statement)
+		}
+		time.Sleep(delay / 2)
+		o.f.mu.Lock()
+		ok := change(o.f.tables)
+		o.f.log = append(o.f.log, statement)
+		o.f.mu.Unlock()
+		time.Sleep(delay / 2)
+		finished <- ok
+	}()
+	select {
+	case ok := <-finished:
+		return ok
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+func (o olderVersion) status(table string) (owner string, age time.Duration) {
+	o.do("OLD SELECT", time.Hour, func(tables map[string]*fakeLeaseTable) bool {
+		if tables[table] != nil {
+			var last time.Time
+			owner, last = newestLeaseRow(tables[table].rows)
+			age = time.Since(last)
+		}
+		return true
+	})
+	return owner, age
+}
+
+func (o olderVersion) rename(from, to string) bool {
+	return o.do("OLD RENAME "+from, time.Hour, func(tables map[string]*fakeLeaseTable) bool {
+		if tables[from] == nil || tables[to] != nil {
+			return false
+		}
+		tables[to] = tables[from]
+		delete(tables, from)
+		return true
+	})
+}
+
+func (o olderVersion) drop(table string) {
+	o.do("OLD DROP", 30*time.Second, func(tables map[string]*fakeLeaseTable) bool {
+		delete(tables, table)
+		return true
+	})
+}
+
+func (o olderVersion) moved(suffix string) string {
+	return strings.TrimSuffix(testLeaseTable, `"`) + suffix + o.token + `"`
+}
+
+func (o olderVersion) tryAcquire() bool {
+	created := o.do("OLD CREATE", time.Hour, func(tables map[string]*fakeLeaseTable) bool {
+		if tables[testLeaseTable] != nil {
+			return false
+		}
+		tables[testLeaseTable] = &fakeLeaseTable{rows: []fakeLeaseRow{{o.token, time.Now()}}}
+		return true
+	})
+	if created {
+		owner, _ := o.status(testLeaseTable)
+		return owner == o.token
+	}
+	stale, age := o.status(testLeaseTable)
+	expired := o.moved("_expired_")
+	if stale == "" || age <= 30*time.Second || !o.rename(testLeaseTable, expired) {
+		return false
+	}
+	if owner, age := o.status(expired); owner != stale || age <= 30*time.Second {
+		o.rename(expired, testLeaseTable)
+		return false
+	}
+	o.drop(expired)
+	return false
+}
+
+// hold renews the lock until it is lost or the time is over.
+func (o olderVersion) hold(duration time.Duration) {
+	last := time.Now()
+	for end := time.Now().Add(duration); time.Now().Before(end) && time.Since(last) < 15*time.Second; time.Sleep(8 * time.Second) {
+		sent := time.Now()
+		if o.do("OLD INSERT", 5*time.Second, func(tables map[string]*fakeLeaseTable) bool {
+			table := tables[testLeaseTable]
+			if table == nil {
+				return false
+			}
+			table.rows = append(table.rows[:len(table.rows):len(table.rows)], fakeLeaseRow{o.token, time.Now()})
+			table.version++
+			return true
+		}) {
+			last = sent
+		}
+	}
+}
+
+func (o olderVersion) release() {
+	if owner, _ := o.status(testLeaseTable); owner != o.token {
+		return
+	}
+	released := o.moved("_released_")
+	if !o.rename(testLeaseTable, released) {
+		return
+	}
+	if owner, _ := o.status(released); owner != o.token {
+		o.rename(released, testLeaseTable)
+		return
+	}
+	o.drop(released)
 }

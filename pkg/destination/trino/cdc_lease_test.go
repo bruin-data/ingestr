@@ -3,6 +3,7 @@ package trino
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"math/rand"
 	"strings"
@@ -119,14 +120,17 @@ func TestLeaseIsLostAfterHalfItsTTL(t *testing.T) {
 func TestLeaseTimeCountsFromSendingTheHeartbeat(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFakeLeaseTrino()
-		f.setDelay(func(string) time.Duration { return 8 * time.Second })
-		started := time.Now()
 		lease, err := acquireTestLease(t.Context(), f.connect(t, 0))
 		require.NoError(t, err)
-		require.Equal(t, 28*time.Second, time.Since(started), "schema, takeover, create and owner check")
-		require.Equal(t, 16*time.Second, lease.sinceRenewal())
-		time.Sleep(12 * time.Second)
-		require.Equal(t, 12*time.Second, lease.sinceRenewal(), "the first heartbeat was due at once and took 8 seconds")
+		require.NoError(t, lease.Release())
+		f.setDelay(func(string) time.Duration { return 8 * time.Second })
+		started := time.Now()
+		lease, err = acquireTestLease(t.Context(), f.connect(t, 0))
+		require.NoError(t, err)
+		require.Equal(t, 16*time.Second, time.Since(started), "schema and takeover")
+		require.Equal(t, 8*time.Second, lease.sinceRenewal())
+		time.Sleep(11 * time.Second)
+		require.Equal(t, 9*time.Second, lease.sinceRenewal(), "the first heartbeat was due after 2 seconds and took 8")
 		lease.crash()
 
 		// Creating the lock took so long that its time is almost over, so it is renewed before it is used.
@@ -142,6 +146,7 @@ func TestLeaseTimeCountsFromSendingTheHeartbeat(t *testing.T) {
 		require.Zero(t, lease.sinceRenewal())
 		require.Equal(t, 1, f.count("UPDATE"))
 		lease.crash()
+		time.Sleep(10 * time.Minute)
 	})
 }
 
@@ -236,6 +241,145 @@ func TestLeaseWorksWithOlderVersions(t *testing.T) {
 	})
 }
 
+func TestWaitForActiveOlderVersionEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeLeaseTrino()
+		d := f.connect(t, 0)
+		old := olderVersion{f, "old"}
+		require.True(t, old.tryAcquire())
+		go old.hold(400 * time.Second)
+
+		started := time.Now()
+		_, err := acquireTestLease(t.Context(), d)
+		require.ErrorContains(t, err, "another run holds it")
+		require.InDelta(t, 150, time.Since(started).Seconds(), 5)
+
+		// It ends while the next run waits.
+		time.Sleep(150 * time.Second)
+		started = time.Now()
+		lease, err := acquireTestLease(t.Context(), d)
+		require.NoError(t, err)
+		require.InDelta(t, 130, time.Since(started).Seconds(), 10)
+		require.NoError(t, lease.Release())
+	})
+}
+
+func TestLeaseAcquisitionWhenTrinoStalls(t *testing.T) {
+	output.Init(io.Discard, io.Discard, output.ModeText)
+	slow := func(prefix string, d time.Duration) func(string) time.Duration {
+		return func(statement string) time.Duration {
+			if strings.HasPrefix(statement, prefix) {
+				return d
+			}
+			return 0
+		}
+	}
+	setup := func(t *testing.T) (*fakeLeaseTrino, *TrinoDestination) {
+		f := newFakeLeaseTrino()
+		d := f.connect(t, 0)
+		lease, err := acquireTestLease(t.Context(), d)
+		require.NoError(t, err)
+		require.NoError(t, lease.Release())
+		return f, d
+	}
+
+	t.Run("nothing answers", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f, d := setup(t)
+			f.setDelay(func(string) time.Duration { return 10 * time.Minute })
+			started := time.Now()
+			_, err := acquireTestLease(t.Context(), d)
+			require.ErrorContains(t, err, "Trino has not confirmed it yet")
+			require.ErrorContains(t, err, "deadline exceeded")
+			require.InDelta(t, 150, time.Since(started).Seconds(), 45)
+
+			f.setDelay(slow("MERGE", 10*time.Minute))
+			started = time.Now()
+			_, _, err = d.acquireCDCTargetLockLeases(t.Context(), trinoCDCLeaseTTL, trinoCDCLeaseHeartbeat, trinoCDCLeaseRetry, trinoCDCLockNoWait, "s.a")
+			require.Error(t, err)
+			require.Equal(t, trinoCDCLeaseStatement, time.Since(started))
+			time.Sleep(time.Hour)
+		})
+	})
+	t.Run("the takeover commits after its timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f, d := setup(t)
+			f.setDelay(slow("MERGE", 50*time.Second))
+			started := time.Now()
+			lease, err := acquireTestLease(t.Context(), d)
+			require.NoError(t, err)
+			require.InDelta(t, 60, time.Since(started).Seconds(), 10)
+			require.Zero(t, lease.sinceRenewal(), "it was renewed, because its takeover was sent long ago")
+			time.Sleep(time.Minute)
+			require.True(t, lease.holds())
+			require.NoError(t, lease.Release())
+		})
+	})
+	t.Run("the takeover commits after the run gave up", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f, d := setup(t)
+			f.setDelay(slow("MERGE", 50*time.Second))
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			_, err := acquireTestLease(ctx, d)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			f.setDelay(nil)
+			time.Sleep(time.Minute)
+
+			started := time.Now()
+			lease, err := acquireTestLease(t.Context(), d)
+			require.NoError(t, err)
+			require.Less(t, time.Since(started), trinoCDCLeaseTTL)
+			require.NoError(t, lease.Release())
+		})
+	})
+}
+
+// An older version found the lock expired, but renames it only after another run became its owner. Until it has
+// renamed it back, the lock table is missing.
+func TestLeaseMovedAwayByOlderVersion(t *testing.T) {
+	for _, suffix := range []string{"_expired_old", "_released_old"} {
+		t.Run(suffix, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				output.Init(io.Discard, io.Discard, output.ModeText)
+				f := newFakeLeaseTrino()
+				moved := strings.TrimSuffix(testLeaseTable, `"`) + suffix + `"`
+				first, err := acquireTestLease(t.Context(), f.connect(t, 0))
+				require.NoError(t, err)
+				// The owner's heartbeats hang, so it does not notice that its lock is gone.
+				f.setDelay(func(statement string) time.Duration {
+					if strings.HasPrefix(statement, "UPDATE") && strings.Contains(statement, first.token) {
+						return time.Hour
+					}
+					return 0
+				})
+				older := olderVersion{f, "old"}
+				require.True(t, older.rename(testLeaseTable, moved))
+				started := time.Now()
+
+				// A run that is stopped must not leave a lock that others could take at once.
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				_, err = acquireTestLease(ctx, f.connect(t, 0))
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+
+				second, err := acquireTestLease(t.Context(), f.connect(t, 0))
+				require.NoError(t, err)
+				require.False(t, first.holds())
+				require.Greater(t, time.Since(started), 119*time.Second)
+				require.False(t, older.rename(moved, testLeaseTable))
+				require.True(t, second.holds())
+				require.NoError(t, second.Release())
+
+				third, err := acquireTestLease(t.Context(), f.connect(t, 0))
+				require.NoError(t, err)
+				require.NoError(t, third.Release())
+				time.Sleep(2 * time.Hour)
+			})
+		})
+	}
+}
+
 // An unrelated run that finds an unfinished batch leaves it alone while its lock is held.
 func TestLockWithoutWaiting(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -286,10 +430,11 @@ func TestLeaseIsFreedAtOnce(t *testing.T) {
 
 		// The run is cancelled while it checks the lock it has just created.
 		f.put(testLeaseTable)
+		var checks atomic.Int64
 		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 		defer cancel()
 		f.setDelay(func(statement string) time.Duration {
-			if strings.HasPrefix(statement, "SELECT MAX(") {
+			if strings.HasPrefix(statement, "SELECT table_name") && checks.Add(1) == 1 {
 				return 10 * time.Second
 			}
 			return 0
@@ -341,8 +486,94 @@ func TestLeaseTableIsTrimmed(t *testing.T) {
 	})
 }
 
+// The lock is back under its name when the next run looks for moved ones, and that run's own lock was moved away.
+func TestLeaseMovedBackByOlderVersion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		output.Init(io.Discard, io.Discard, output.ModeText)
+		f := newFakeLeaseTrino()
+		first, err := acquireTestLease(t.Context(), f.connect(t, 0))
+		require.NoError(t, err)
+		older, another := olderVersion{f, "old"}, olderVersion{f, "old2"}
+		require.True(t, older.rename(testLeaseTable, older.moved("_expired_")))
+		var checks atomic.Int64
+		f.setDelay(func(statement string) time.Duration {
+			if strings.HasPrefix(statement, "SELECT table_name") && checks.Add(1) == 1 {
+				another.rename(testLeaseTable, another.moved("_expired_"))
+				older.rename(older.moved("_expired_"), testLeaseTable)
+			}
+			return 0
+		})
+		_, err = acquireTestLease(t.Context(), f.connect(t, 0))
+		require.ErrorContains(t, err, "another run holds it")
+		require.NotZero(t, checks.Load())
+		require.True(t, first.holds())
+		require.NoError(t, first.Release())
+	})
+}
+
+// Another older version created the lock table while the lock was moved away, and was then killed.
+func TestTakeoverChecksForMovedLeases(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		output.Init(io.Discard, io.Discard, output.ModeText)
+		f := newFakeLeaseTrino()
+		first, err := acquireTestLease(t.Context(), f.connect(t, 0))
+		require.NoError(t, err)
+		f.setDelay(func(statement string) time.Duration {
+			if strings.HasPrefix(statement, "UPDATE") && strings.Contains(statement, first.token) {
+				return time.Hour
+			}
+			return 0
+		})
+		older := olderVersion{f, "old"}
+		require.True(t, older.rename(testLeaseTable, older.moved("_expired_")))
+		f.put(testLeaseTable, fakeLeaseRow{"killed", time.Now().Add(-29 * time.Second)})
+
+		second, err := acquireTestLease(t.Context(), f.connect(t, 0))
+		require.NoError(t, err)
+		require.False(t, first.holds())
+		require.NoError(t, second.Release())
+		time.Sleep(2 * time.Hour)
+	})
+}
+
+func TestTrimmingLeavesTimeForHeartbeats(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeLeaseTrino()
+		lease, err := acquireTestLease(t.Context(), f.connect(t, 0))
+		require.NoError(t, err)
+
+		// Heartbeats are slow, so there is no time for it.
+		f.setDelay(func(string) time.Duration { return 19 * time.Second })
+		time.Sleep(time.Hour)
+		require.True(t, lease.holds(), lease.Err())
+		require.Zero(t, f.count("ALTER"))
+
+		// It hangs, and then a heartbeat runs out of time and the next one is slow.
+		var slow atomic.Int64
+		f.setDelay(func(statement string) time.Duration {
+			if strings.HasPrefix(statement, "ALTER") {
+				slow.Store(2)
+				return time.Hour
+			}
+			switch slow.Add(-1) {
+			case 1:
+				return time.Hour
+			case 0:
+				return 19 * time.Second
+			}
+			return 0
+		})
+		time.Sleep(3 * time.Hour)
+		require.True(t, lease.holds(), lease.Err())
+		require.Greater(t, f.count("ALTER"), 20)
+		require.NoError(t, lease.Release())
+		time.Sleep(time.Hour)
+	})
+}
+
 // Three runs compete for one lock while statements hang, get lost or commit after their client gave up,
-// coordinators disagree about the time, and runs crash. At no time may two of them hold the lock.
+// coordinators disagree about the time, and runs crash. In every other round, two runs of an older version compete
+// with them. At no time may two of the three hold the lock.
 func TestLeaseHasAtMostOneOwner(t *testing.T) {
 	output.Init(io.Discard, io.Discard, output.ModeText)
 	acquired, lost := 0, 0
@@ -371,6 +602,25 @@ func TestLeaseHasAtMostOneOwner(t *testing.T) {
 
 			owners := make([]*trinoCDCRunLease, 3)
 			finished := make(chan struct{})
+			for i := range 2 * (seed % 2) {
+				r := rand.New(rand.NewSource(-seed*10 - i - 1))
+				go func() {
+					for n := range 12 {
+						time.Sleep(random(r, 30*time.Second))
+						old := olderVersion{f, fmt.Sprintf("old%d_%d", i, n)}
+						for range 40 {
+							if old.tryAcquire() {
+								old.hold(random(r, time.Minute))
+								if r.Intn(2) == 0 {
+									old.release()
+								}
+								break
+							}
+							time.Sleep(time.Second)
+						}
+					}
+				}()
+			}
 			for i := range owners {
 				r := rand.New(rand.NewSource(seed*10 + int64(i)))
 				d := f.connect(t, random(r, 50*time.Second)-25*time.Second)
@@ -419,7 +669,7 @@ func TestLeaseHasAtMostOneOwner(t *testing.T) {
 				f.mu.Unlock()
 				require.LessOrEqual(t, held, 1, "seed %d: two runs hold the lock", seed)
 			}
-			time.Sleep(time.Hour)
+			time.Sleep(24 * time.Hour)
 		})
 	}
 	require.Greater(t, acquired, 300)

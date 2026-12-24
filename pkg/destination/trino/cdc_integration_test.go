@@ -339,7 +339,7 @@ func TestTrinoCDCIntegration(t *testing.T) {
 		first := held.renewed.Load()
 		require.Eventually(t, func() bool { return held.renewed.Load() != first }, 30*time.Second, 50*time.Millisecond)
 		held.trimKeep = 0
-		held.trim(ctx)
+		held.trim(ctx, trinoCDCLeaseStatement)
 		require.True(t, held.propertySet.Load(), "the metadata files of the lock table must be bounded")
 		var files int
 		require.NoError(t, dest.db.QueryRowContext(ctx, fmt.Sprintf(
@@ -377,6 +377,26 @@ func TestTrinoCDCIntegration(t *testing.T) {
 		require.NoError(t, dest.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+stale).Scan(&rows))
 		require.Equal(t, 1, rows)
 		require.NoError(t, winners[0].Release())
+
+		// An older version has moved a valid lock away: nobody else gets it until that lock expires.
+		tryAcquire := func() (source.ConnectorLease, error) {
+			return dest.acquireManagedCDCRunLeaseWithTimings(
+				ctx, "trino-moved-lease-conn", trinoCDCLeaseTTL, trinoCDCLeaseHeartbeat, trinoCDCLeaseRetry, trinoCDCLockNoWait,
+			)
+		}
+		live, err := tryAcquire()
+		require.NoError(t, err)
+		current := live.(*trinoCDCRunLease).fqn()
+		live.(*trinoCDCRunLease).crash()
+		moved := strings.TrimSuffix(current, `"`) + `_expired_older"`
+		require.NoError(t, dest.Exec(ctx, "ALTER TABLE "+current+" RENAME TO "+moved))
+		_, err = tryAcquire()
+		require.ErrorContains(t, err, "another CDC run already owns connector")
+		require.NoError(t, dest.Exec(ctx, "DROP TABLE "+current))
+		require.NoError(t, dest.Exec(ctx, "UPDATE "+moved+` SET "heartbeat" = CURRENT_TIMESTAMP - INTERVAL '31' SECOND`))
+		next, err := tryAcquire()
+		require.NoError(t, err)
+		require.NoError(t, next.Release())
 
 		// A lock table that disappears triggers ErrConnectorLeaseLost and blocks fenced destination operations.
 		watched, err := dest.acquireManagedCDCRunLeaseWithTimings(
