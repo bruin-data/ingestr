@@ -614,7 +614,7 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 			if extractReadSchema != nil && len(extractReadSchema.Columns) > 0 {
 				tableSchema = extractReadSchema
 				config.Debug("[PIPELINE] Using custom query metadata schema (%d columns) for empty extract", len(extractReadSchema.Columns))
-			} else if fallback, err := p.emptyExtractFallbackSchema(ctx, table); err != nil {
+			} else if fallback, err := p.emptyExtractFallbackSchema(ctx, table, preFetchStrategy); err != nil {
 				return err
 			} else if fallback != nil {
 				tableSchema = fallback
@@ -1154,8 +1154,20 @@ func (p *Pipeline) schemaFromColumnOverrides(table source.SourceTable) (*schema.
 
 // emptyExtractFallbackSchema returns the source's own schema for an extract with no rows, with
 // --columns applied as for an inferred schema. It returns nil when the source has none.
-func (p *Pipeline) emptyExtractFallbackSchema(ctx context.Context, table source.SourceTable) (*schema.TableSchema, error) {
+func (p *Pipeline) emptyExtractFallbackSchema(ctx context.Context, table source.SourceTable, strategy config.IncrementalStrategy) (*schema.TableSchema, error) {
 	fallback, err := table.GetSchema(ctx)
+	// A replace must empty the destination even when a custom query returns no
+	// rows. The other strategies have nothing to load, so they still skip.
+	if provider, ok := table.(source.ReadSchemaProvider); ok && provider.SupportsReadSchema() && strategy == config.StrategyReplace {
+		fallback, err = provider.GetReadSchema(ctx, source.ReadOptions{
+			IncrementalKey: table.IncrementalKey(),
+			IntervalStart:  p.config.IntervalStart,
+			IntervalEnd:    p.config.IntervalEnd,
+		})
+		if err != nil {
+			output.Warnf("Warning: failed to read the columns of table %q, which returned no rows: %v\n", table.Name(), err)
+		}
+	}
 	if err != nil || fallback == nil || len(fallback.Columns) == 0 {
 		return nil, nil //nolint:nilerr // a source without a fallback schema falls through to --columns
 	}
