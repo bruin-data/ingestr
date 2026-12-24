@@ -224,6 +224,12 @@ ingestr ingest \
 > [!WARNING]
 > Salesforce API limits may affect the frequency and volume of data ingestion. Incremental loading is supported for objects with a timestamp field such as `SystemModstamp`, `CreatedDate`, or `LastModifiedDate`, but some objects require full-refresh loads. This is indicated by the strategy in the table above: tables with strategy `replace` don't support incremental loads, while the ones with `merge` do.
 
+## Deleted records
+
+Tables with strategy `merge` also include every deleted or merged record that is still in the Salesforce Recycle Bin on each run, marked with `IsDeleted = true`, regardless of the window. Filter on `IsDeleted` to count live records only. Records that have left the Recycle Bin can no longer be fetched, so a deletion that is purged between two runs is missed; run with `--full-refresh` to remove those rows.
+
+Tables with strategy `replace` contain live records only.
+
 ## Field-level security
 
 ingestr ingests only the fields the authenticating user is permitted to read. Its query is built from what Salesforce returns for that user, so a field the user cannot read is not fetched.

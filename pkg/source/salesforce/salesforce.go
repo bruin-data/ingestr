@@ -20,6 +20,13 @@ import (
 	"github.com/simpleforce/simpleforce"
 )
 
+// Both the Bulk job operation and the REST resource use these names. queryAll
+// also returns deleted and merged records, and archived tasks and events.
+const (
+	operationQuery    = "query"
+	operationQueryAll = "queryAll"
+)
+
 type salesforceSource struct {
 	client      *simpleforce.Client
 	httpClient  *httpclient.Client
@@ -269,6 +276,7 @@ func (s *salesforceSource) getRecords(ctx context.Context, sobject string, lastS
 	}
 
 	var fields []string
+	canFilterDeleted := false
 	for _, f := range fieldsRaw {
 		field, ok := f.(map[string]interface{})
 		if !ok {
@@ -277,6 +285,9 @@ func (s *salesforceSource) getRecords(ctx context.Context, sobject string, lastS
 		fieldName, _ := field["name"].(string)
 		if fieldName != "" && !compoundFields[fieldName] {
 			fields = append(fields, fieldName)
+		}
+		if fieldName == "IsDeleted" {
+			canFilterDeleted, _ = field["filterable"].(bool)
 		}
 	}
 
@@ -310,22 +321,42 @@ func (s *salesforceSource) getRecords(ctx context.Context, sobject string, lastS
 	query := fmt.Sprintf("SELECT %s FROM %s %s %s", strings.Join(fields, ", "), sobject, predicate, orderBy)
 	config.Debug("[SALESFORCE] Query: %s", query)
 
+	if err := s.runQuery(ctx, sobject, operationQuery, query, dateFields, opts, results); err != nil {
+		return err
+	}
 	if s.useBulkAPI {
-		err := s.getRecordsBulk(ctx, sobject, query, dateFields, opts, results)
+		output.Statusf("\n[SALESFORCE] Fetched %s using Bulk API\n", sobject)
+	} else {
+		output.Statusf("\n[SALESFORCE] Fetched %s using REST API, since your account does not have Bulk API enabled\n", sobject)
+	}
+
+	// Tables without a replication key are replaced on every run, so records
+	// deleted in Salesforce already drop out of them.
+	if replicationKey == "" || !canFilterDeleted {
+		return nil
+	}
+
+	// Not limited to the interval: deleting a record leaves CreatedDate, the key
+	// of the history tables, unchanged.
+	deletedQuery := fmt.Sprintf("SELECT %s FROM %s WHERE IsDeleted = true", strings.Join(fields, ", "), sobject)
+	config.Debug("[SALESFORCE] Deleted records query: %s", deletedQuery)
+	if err := s.runQuery(ctx, sobject, operationQueryAll, deletedQuery, dateFields, opts, results); err != nil {
+		return fmt.Errorf("failed to fetch deleted %s records: %w", sobject, err)
+	}
+	return nil
+}
+
+// runQuery tries the Bulk API and falls back to the REST API for the rest of the run.
+func (s *salesforceSource) runQuery(ctx context.Context, sobject, operation, query string, dateFields map[string]bool, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
+	if s.useBulkAPI {
+		err := s.getRecordsBulk(ctx, sobject, operation, query, dateFields, opts, results)
 		if err == nil {
-			output.Statusf("\n[SALESFORCE] Fetched %s using Bulk API\n", sobject)
 			return nil
 		}
 		s.useBulkAPI = false
 		config.Debug("[SALESFORCE] Bulk API failed for %s: %v", sobject, err)
 	}
-
-	err = s.getRecordsREST(ctx, query, dateFields, opts, results, sobject)
-	if err != nil {
-		return err
-	}
-	output.Statusf("\n[SALESFORCE] Fetched %s using REST API, since your account does not have Bulk API enabled\n", sobject)
-	return nil
+	return s.getRecordsREST(ctx, operation, query, dateFields, opts, results, sobject)
 }
 
 func (s *salesforceSource) processRecords(records []map[string]interface{}, dateFields map[string]bool) {
@@ -356,8 +387,8 @@ func (s *salesforceSource) processRecords(records []map[string]interface{}, date
 	}
 }
 
-func (s *salesforceSource) getRecordsBulk(ctx context.Context, sobject, query string, dateFields map[string]bool, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
-	jobID, err := s.bulkCreateJob(ctx, sobject)
+func (s *salesforceSource) getRecordsBulk(ctx context.Context, sobject, operation, query string, dateFields map[string]bool, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
+	jobID, err := s.bulkCreateJob(ctx, sobject, operation)
 	if err != nil {
 		return fmt.Errorf("failed to create bulk job: %w", err)
 	}
@@ -421,7 +452,7 @@ func (s *salesforceSource) getRecordsBulk(ctx context.Context, sobject, query st
 	return nil
 }
 
-func (s *salesforceSource) getRecordsREST(ctx context.Context, query string, dateFields map[string]bool, opts source.ReadOptions, results chan<- source.RecordBatchResult, sobject string) error {
+func (s *salesforceSource) getRecordsREST(ctx context.Context, operation, query string, dateFields map[string]bool, opts source.ReadOptions, results chan<- source.RecordBatchResult, sobject string) error {
 	nRecords := 0
 	var items []map[string]interface{}
 	var accBytes int64
@@ -440,6 +471,11 @@ func (s *salesforceSource) getRecordsREST(ctx context.Context, query string, dat
 		return nil
 	}
 
+	// simpleforce sends SOQL to /query and requests anything that starts with
+	// /services/data as is, which is the only way to reach /queryAll.
+	if operation == operationQueryAll {
+		query = fmt.Sprintf("/services/data/v%s/queryAll?q=%s", s.apiVersion, url.QueryEscape(query))
+	}
 	result, err := s.client.Query(query)
 	if err != nil {
 		return fmt.Errorf("failed to execute query: %w", err)
@@ -484,7 +520,7 @@ func (s *salesforceSource) getRecordsREST(ctx context.Context, query string, dat
 	return nil
 }
 
-func (s *salesforceSource) bulkCreateJob(ctx context.Context, sobject string) (string, error) {
+func (s *salesforceSource) bulkCreateJob(ctx context.Context, sobject, operation string) (string, error) {
 	endpoint := fmt.Sprintf("%s/services/async/%s/job", s.instanceURL, s.apiVersion)
 
 	var result struct {
@@ -492,7 +528,7 @@ func (s *salesforceSource) bulkCreateJob(ctx context.Context, sobject string) (s
 	}
 	resp, err := s.httpClient.R(ctx).
 		SetBody(map[string]string{
-			"operation":   "query",
+			"operation":   operation,
 			"object":      sobject,
 			"contentType": "JSON",
 		}).
