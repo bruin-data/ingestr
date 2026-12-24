@@ -10,6 +10,7 @@ import (
 
 var (
 	decimalRe       = regexp.MustCompile(`^decimal\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)$`)
+	arrayRe         = regexp.MustCompile(`^array(?:<(.*)>|\((.*)\))$`)
 	timePrecisionRe = regexp.MustCompile(`^(timestamp|time)\s*\(\s*\d+\s*\)`)
 )
 
@@ -20,9 +21,9 @@ func MapAthenaToDataType(athenaType string) (dt schema.DataType, precision, scal
 		return schema.TypeUnknown, 0, 0, schema.TypeUnknown
 	}
 
-	// array<type>
-	if strings.HasPrefix(t, "array<") && strings.HasSuffix(t, ">") {
-		inner := strings.TrimSuffix(strings.TrimPrefix(t, "array<"), ">")
+	// array<type> or array(type)
+	if m := arrayRe.FindStringSubmatch(t); m != nil {
+		inner := m[1] + m[2]
 		elemType, p, s, _ := MapAthenaToDataType(inner)
 		return schema.TypeArray, p, s, elemType
 	}
