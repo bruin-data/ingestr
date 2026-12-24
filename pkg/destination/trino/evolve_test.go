@@ -7,6 +7,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/pkg/naming"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/schemaevolution"
 	"github.com/stretchr/testify/require"
@@ -225,7 +226,7 @@ func TestApplySchemaEvolutionWidensColumns(t *testing.T) {
 	}
 }
 
-func TestDiscardRowWithATypeChangeKeepsTargetRows(t *testing.T) {
+func TestDiscardRowKeepsTargetRows(t *testing.T) {
 	t.Parallel()
 
 	widened := schemaevolution.SchemaChange{
@@ -235,6 +236,9 @@ func TestDiscardRowWithATypeChangeKeepsTargetRows(t *testing.T) {
 	overridden := widened
 	overridden.Type = schemaevolution.ChangeOverrideType
 	added := schemaevolution.SchemaChange{Type: schemaevolution.ChangeAddColumn, ColumnName: "note", NewColumn: schema.Column{Name: "note", DataType: schema.TypeString}}
+	ownColumn := schemaevolution.SchemaChange{
+		Type: schemaevolution.ChangeAddColumn, ColumnName: naming.IngestrRunIDColumn, NewColumn: schema.Column{Name: naming.IngestrRunIDColumn, DataType: schema.TypeString},
+	}
 
 	for _, tc := range []struct {
 		name     string
@@ -252,7 +256,10 @@ func TestDiscardRowWithATypeChangeKeepsTargetRows(t *testing.T) {
 		{"merge", widened, schemaevolution.ContractDiscardRow, config.StrategyMerge, false, ""},
 		{"append", widened, schemaevolution.ContractDiscardRow, config.StrategyAppend, false, ""},
 		{"scd2 without discard_row", widened, schemaevolution.ContractEvolve, config.StrategySCD2, false, ""},
-		{"scd2 with an added column", added, schemaevolution.ContractDiscardRow, config.StrategySCD2, false, ""},
+		{"scd2 with an added column", added, schemaevolution.ContractDiscardRow, config.StrategySCD2, false, "scd2 would close the current versions"},
+		{"scd2 with an added column and evolve", added, schemaevolution.ContractEvolve, config.StrategySCD2, false, ""},
+		{"scd2 with an added column of ingestr", ownColumn, schemaevolution.ContractDiscardRow, config.StrategySCD2, false, ""},
+		{"merge with an added column", added, schemaevolution.ContractDiscardRow, config.StrategyMerge, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -272,7 +279,11 @@ func TestDiscardRowWithATypeChangeKeepsTargetRows(t *testing.T) {
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 			} else {
-				require.ErrorContains(t, err, `cannot change column "qty" of Trino table "lake"."shop"."orders" from integer to bigint`)
+				want := `cannot change column "qty" of Trino table "lake"."shop"."orders" from integer to bigint`
+				if tc.change.Type == schemaevolution.ChangeAddColumn {
+					want = `cannot add column "note" to Trino table "lake"."shop"."orders"`
+				}
+				require.ErrorContains(t, err, want)
 				require.ErrorContains(t, err, tc.wantErr)
 				require.ErrorContains(t, err, "--schema-contract evolve")
 			}
