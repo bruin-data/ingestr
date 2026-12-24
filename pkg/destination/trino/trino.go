@@ -1398,8 +1398,8 @@ func (d *TrinoDestination) DeleteInsertTable(ctx context.Context, opts destinati
 	if err != nil {
 		return err
 	}
-	if err := d.coverRoundedRows(ctx, &opts); err != nil {
-		return err
+	if hiveRoundsKey(ctx, opts.IncrementalKeyType) {
+		opts.IntervalStart, opts.IntervalEnd = roundBound(opts.IntervalStart), roundBound(opts.IntervalEnd)
 	}
 	tx, err := d.BeginTransaction(ctx)
 	if err != nil {

@@ -235,6 +235,7 @@ func TestHiveDetection(t *testing.T) {
 		{"precision set by the user", &hiveServer{connector: "hive", precision: "MICROSECONDS"}, "cat.timestamp_precision=MILLISECONDS", hiveMilliseconds, "cat.timestamp_precision=MILLISECONDS"},
 		{"other property set by the user", &hiveServer{connector: "hive", precision: "MILLISECONDS"}, "cat.x=1", hiveMicroseconds, "cat.x=1," + micros},
 		{"partitioned by a timestamp", &hiveServer{connector: "hive", precision: "MICROSECONDS", partitionedBy: "timestamp(3)"}, "", hiveMilliseconds, "cat.timestamp_precision=MILLISECONDS"},
+		{"partitioned by a timestamp, precision set by the user", &hiveServer{connector: "hive", precision: "MILLISECONDS", partitionedBy: "timestamp(3)"}, "cat.x=1,cat.timestamp_precision=NANOSECONDS", hiveMilliseconds, "cat.x=1,cat.timestamp_precision=MILLISECONDS"},
 		{"partitioned by a number", &hiveServer{connector: "hive", precision: "MICROSECONDS", partitionedBy: "bigint"}, "", hiveMicroseconds, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -282,17 +283,43 @@ func TestHiveRejectsCDC(t *testing.T) {
 	require.NoError(t, iceberg.ValidateManagedCDCState())
 }
 
-func TestIntervalTime(t *testing.T) {
+func TestHiveDeleteInsertInterval(t *testing.T) {
 	t.Parallel()
 
-	at := time.Date(2024, 3, 10, 2, 30, 0, 0, time.UTC)
-	for _, bound := range []any{at, &at} {
-		got, ok := intervalTime(bound)
-		require.True(t, ok)
-		require.Equal(t, at, got)
+	at := func(clock string) time.Time {
+		parsed, err := time.Parse("2006-01-02 15:04:05.999999", clock)
+		require.NoError(t, err)
+		return parsed
 	}
-	for _, bound := range []any{nil, (*time.Time)(nil), int64(1)} {
-		_, ok := intervalTime(bound)
-		require.False(t, ok)
+	for _, tt := range []struct{ bound, stored, first, last string }{
+		{"2024-03-10 00:00:00", "2024-03-10 00:00:00", "2024-03-09 23:59:59.9995", "2024-03-10 00:00:00.000499"},
+		{"2024-03-10 12:00:00.000499", "2024-03-10 12:00:00", "2024-03-10 11:59:59.9995", "2024-03-10 12:00:00.000499"},
+		{"2024-03-10 12:00:00.0005", "2024-03-10 12:00:00.001", "2024-03-10 12:00:00.0005", "2024-03-10 12:00:00.001499"},
+		{"2024-03-10 23:59:59.999999", "2024-03-11 00:00:00", "2024-03-10 23:59:59.9995", "2024-03-11 00:00:00.000499"},
+		{"1960-01-01 00:00:00.0005", "1960-01-01 00:00:00.001", "1960-01-01 00:00:00.0005", "1960-01-01 00:00:00.001499"},
+		{"1960-01-01 00:00:00.000499", "1960-01-01 00:00:00", "1959-12-31 23:59:59.9995", "1960-01-01 00:00:00.000499"},
+		{"9999-12-31 23:59:59.999", "9999-12-31 23:59:59.999", "9999-12-31 23:59:59.9985", "9999-12-31 23:59:59.999499"},
+	} {
+		dest := connectHiveServer(t, &hiveServer{connector: "hive", precision: "MICROSECONDS", partitionedBy: "timestamp(3)"}, "")
+		bound := at(tt.bound)
+		start, end, err := dest.DeleteInsertInterval(t.Context(), "sch.tbl", schema.TypeTimestampTZ, &bound, &bound)
+		require.NoError(t, err)
+		require.Equal(t, at(tt.first), *start)
+		require.Equal(t, at(tt.last), *end)
+		require.Equal(t, at(tt.bound), bound, "the caller's bound stays")
+		for _, key := range []any{bound, &bound, *start, *end} {
+			require.Equal(t, at(tt.stored), roundBound(key), "all keys of the interval are stored as the bound")
+		}
 	}
+
+	bound := at("2024-03-10 12:00:00.0004")
+	for _, server := range []*hiveServer{{connector: "iceberg"}, {connector: "hive", precision: "MILLISECONDS"}} {
+		dest := connectHiveServer(t, server, "")
+		start, end, err := dest.DeleteInsertInterval(t.Context(), "sch.tbl", schema.TypeTimestampTZ, &bound, nil)
+		require.NoError(t, err)
+		require.Same(t, &bound, start)
+		require.Nil(t, end)
+	}
+	require.Nil(t, roundBound((*time.Time)(nil)))
+	require.Equal(t, int64(1), roundBound(int64(1)))
 }

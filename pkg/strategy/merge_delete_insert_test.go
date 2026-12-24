@@ -3,6 +3,7 @@ package strategy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/bruin-data/ingestr/pkg/transformer"
+	"github.com/stretchr/testify/require"
 )
 
 func TestMergeStrategy_Validate(t *testing.T) {
@@ -547,6 +549,40 @@ func TestDeleteInsertStrategy_Execute_UserIntervalOverridesAuto(t *testing.T) {
 	if !gotStart.Equal(start) || !gotEnd.Equal(end) {
 		t.Fatalf("DeleteInsertOptions interval = %v..%v, want %v..%v", gotStart, gotEnd, start, end)
 	}
+}
+
+type wideningDestination struct {
+	*fakeDestination
+}
+
+func (d *wideningDestination) DeleteInsertInterval(_ context.Context, table string, keyType schema.DataType, start, end *time.Time) (*time.Time, *time.Time, error) {
+	if table != "main.events" || keyType != schema.TypeTimestampTZ {
+		return nil, nil, fmt.Errorf("unexpected table %s or key type %v", table, keyType)
+	}
+	first, last := start.Add(-time.Hour), end.Add(time.Hour)
+	return &first, &last, nil
+}
+
+func TestDeleteInsertStrategy_Execute_ReadsAndDeletesTheDestinationsInterval(t *testing.T) {
+	job, src, dest := minimalJob()
+	job.Destination = &wideningDestination{dest}
+	job.Config.DestTable = "main.events"
+	job.Config.IncrementalKey = "updated_at"
+	start, end := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 1, 10, 0, 0, 0, 0, time.UTC)
+	job.Config.IntervalStart, job.Config.IntervalEnd = &start, &end
+	cfg := job.Config
+	job.Schema.Columns = append(job.Schema.Columns, schema.Column{Name: "updated_at", DataType: schema.TypeTimestampTZ, Nullable: true})
+	src.readCh = mustClosedRecords(source.RecordBatchResult{Batch: timestampRecordBatch(t, "updated_at", []time.Time{start})})
+
+	require.NoError(t, (&DeleteInsertStrategy{}).Execute(t.Context(), job))
+
+	first, last := start.Add(-time.Hour), end.Add(time.Hour)
+	require.Equal(t, &first, src.readOpts.IntervalStart)
+	require.Equal(t, &last, src.readOpts.IntervalEnd)
+	require.Len(t, dest.diCalls, 1)
+	require.Equal(t, &first, dest.diCalls[0].IntervalStart)
+	require.Equal(t, &last, dest.diCalls[0].IntervalEnd)
+	require.Equal(t, &start, cfg.IntervalStart, "the caller's config stays")
 }
 
 func TestIntervalTracker_Int64_MinMax(t *testing.T) {

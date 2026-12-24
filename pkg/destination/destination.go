@@ -189,6 +189,12 @@ type DeleteInsertOptions struct {
 	IncrementalPredicate string
 }
 
+// DeleteInsertIntervalProvider is implemented by destinations that can store timestamps less precisely
+// than the source. It returns the interval to read and delete, so that no stored key is only partly read.
+type DeleteInsertIntervalProvider interface {
+	DeleteInsertInterval(ctx context.Context, table string, keyType schema.DataType, start, end *time.Time) (*time.Time, *time.Time, error)
+}
+
 // ErrStagingRetained marks a SwapTable error after which the staging table may hold the only complete
 // copy of the new rows. The error names the table, and the caller must not drop it.
 var ErrStagingRetained = errors.New("staging table retained")

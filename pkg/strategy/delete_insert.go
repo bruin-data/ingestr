@@ -90,6 +90,16 @@ func (s *DeleteInsertStrategy) Execute(ctx context.Context, job *IngestionJob) e
 		}
 	}
 
+	if provider, ok := job.Destination.(destination.DeleteInsertIntervalProvider); ok {
+		start, end, err := provider.DeleteInsertInterval(ctx, job.Config.DestTable, incrementalKeyType, job.Config.IntervalStart, job.Config.IntervalEnd)
+		if err != nil {
+			return fmt.Errorf("failed to determine the interval: %w", err)
+		}
+		cfg := *job.Config
+		cfg.IntervalStart, cfg.IntervalEnd = start, end
+		job.Config = &cfg
+	}
+
 	readOpts := source.ReadOptions{
 		IncrementalKey:                  sourceIncrementalKey,
 		IntervalStart:                   job.Config.IntervalStart,

@@ -2,7 +2,6 @@ package trino
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,7 +11,6 @@ import (
 
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/internal/output"
-	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/trinodb/trino-go-client/trino"
 )
@@ -41,6 +39,7 @@ type hiveTypes struct {
 	// Hive accepts exactly one precision at a time, set by hive.timestamp-precision or the session.
 	timestampPrecision int
 	setInSession       bool
+	overridesUser      bool // replaces a precision that the connection sets
 }
 
 // name adapts a type, or an expression around one, that was written for the other connectors.
@@ -213,7 +212,7 @@ func (d *TrinoDestination) hiveTableTypes(ctx context.Context, h *hiveTypes, tab
 	if column == "" {
 		return h, nil
 	}
-	return &hiveTypes{catalog: h.catalog, timestampPrecision: hiveMilliseconds, setInSession: true}, nil
+	return &hiveTypes{catalog: h.catalog, timestampPrecision: hiveMilliseconds, setInSession: true, overridesUser: true}, nil
 }
 
 // hiveTimestampPartition returns "" if the table doesn't exist or no timestamp partitions it.
@@ -260,64 +259,80 @@ func hiveSourceColumn(source, dest schema.Column) schema.Column {
 	return source
 }
 
-// coverRoundedRows widens the interval to the staged keys. Rounding to milliseconds can move a key just
-// past the interval, where the next load of the same interval would not delete it.
-func (d *TrinoDestination) coverRoundedRows(ctx context.Context, opts *destination.DeleteInsertOptions) error {
-	h := hiveTypesFrom(ctx)
-	if h == nil || h.timestampPrecision != hiveMilliseconds ||
-		(opts.IncrementalKeyType != schema.TypeTimestamp && opts.IncrementalKeyType != schema.TypeTimestampTZ) {
-		return nil
+// DeleteInsertInterval widens the interval to all keys that are stored as the same milliseconds as a key
+// inside it. DELETE can't tell those apart, so the load has to read them again.
+func (d *TrinoDestination) DeleteInsertInterval(ctx context.Context, table string, keyType schema.DataType, start, end *time.Time) (*time.Time, *time.Time, error) {
+	ctx, err := d.withHiveTypes(ctx, table)
+	if err != nil {
+		return nil, nil, err
 	}
-	query := fmt.Sprintf("SELECT CAST(min(%[1]s) AS VARCHAR), CAST(max(%[1]s) AS VARCHAR) FROM %[2]s",
-		quoteIdentifier(opts.IncrementalKey), qualifyTrinoTable(d.parseTableName(opts.StagingTable)))
-	var first, last sql.NullString
-	if err := d.db.QueryRowContext(ctx, query).Scan(&first, &last); err != nil {
-		config.LogFailedQuery(query, err)
-		return fmt.Errorf("failed to read the interval of the staged rows: %w", err)
+	if !hiveRoundsKey(ctx, keyType) {
+		return start, end, nil
 	}
-	const layout = "2006-01-02 15:04:05.000"
-	if key, err := time.Parse(layout, first.String); err == nil {
-		if start, ok := intervalTime(opts.IntervalStart); ok && key.Before(start) {
-			opts.IntervalStart = key
-		}
+	if start != nil {
+		first := roundToMillisecond(*start).Add(-500 * time.Microsecond)
+		start = &first
 	}
-	if key, err := time.Parse(layout, last.String); err == nil {
-		if end, ok := intervalTime(opts.IntervalEnd); ok && key.After(end) {
-			opts.IntervalEnd = key
-		}
+	if end != nil {
+		last := roundToMillisecond(*end).Add(499 * time.Microsecond)
+		end = &last
 	}
-	return nil
+	return start, end, nil
 }
 
-func intervalTime(bound any) (time.Time, bool) {
+func hiveRoundsKey(ctx context.Context, keyType schema.DataType) bool {
+	h := hiveTypesFrom(ctx)
+	return h != nil && h.timestampPrecision == hiveMilliseconds && (keyType == schema.TypeTimestamp || keyType == schema.TypeTimestampTZ)
+}
+
+// roundBound returns the bound as a key with that value is stored.
+func roundBound(bound any) any {
 	switch b := bound.(type) {
 	case time.Time:
-		return b, true
+		return roundToMillisecond(b)
 	case *time.Time:
 		if b != nil {
-			return *b, true
+			return roundToMillisecond(*b)
 		}
 	}
-	return time.Time{}, false
+	return bound
 }
 
-// hiveSessionRoundTripper sets the timestamp precision of the statement's context, unless the connection
-// already sets one. trino-go-client only has session properties for a whole connection.
+// roundToMillisecond rounds like Trino: half a millisecond goes up, also before 1970.
+func roundToMillisecond(t time.Time) time.Time {
+	return time.UnixMilli(t.Add(500 * time.Microsecond).UnixMilli()).In(t.Location())
+}
+
+// hiveSessionRoundTripper sets the timestamp precision of the statement's context. trino-go-client only has session properties for a whole connection.
 type hiveSessionRoundTripper struct {
 	base http.RoundTripper
 }
 
 func (t *hiveSessionRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	types, _ := req.Context().Value(hiveContextKey{}).([]*hiveTypes)
-	cloned := false
+	var properties []string
+	if header := strings.Join(req.Header.Values(sessionHeader), ","); header != "" {
+		properties = strings.Split(header, ",")
+	}
+	changed := false
 	for _, h := range types {
-		if h == nil || !h.setInSession || strings.Contains(strings.Join(req.Header.Values(sessionHeader), ","), h.sessionProperty()+"=") {
+		if h == nil || !h.setInSession {
 			continue
 		}
-		if !cloned {
-			req, cloned = req.Clone(req.Context()), true
+		setsPrecision := func(property string) bool {
+			return strings.HasPrefix(strings.TrimSpace(property), h.sessionProperty()+"=")
 		}
-		req.Header.Add(sessionHeader, h.sessionProperty()+"="+hivePrecisionNames[h.timestampPrecision])
+		if h.overridesUser {
+			properties = slices.DeleteFunc(properties, setsPrecision)
+		} else if slices.ContainsFunc(properties, setsPrecision) {
+			continue
+		}
+		properties = append(properties, h.sessionProperty()+"="+hivePrecisionNames[h.timestampPrecision])
+		changed = true
+	}
+	if changed {
+		req = req.Clone(req.Context())
+		req.Header.Set(sessionHeader, strings.Join(properties, ","))
 	}
 	return t.base.RoundTrip(req)
 }

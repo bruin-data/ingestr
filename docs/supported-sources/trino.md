@@ -273,6 +273,8 @@ Timestamps are rounded to milliseconds, with a warning, in these cases:
 - The catalog uses milliseconds and the user may not set the session property.
 - The table is partitioned by a timestamp column. Hive only supports milliseconds there, and that applies to all timestamps of the table.
 
+If the incremental key of a `delete+insert` load is rounded, ingestr extends the interval by up to a millisecond on both sides, when it reads the source and when it deletes. Otherwise rows whose keys round to the same millisecond could be lost or added twice.
+
 Trino's file formats have limits of their own:
 
 - **Avro** only stores milliseconds. ingestr doesn't warn about this.

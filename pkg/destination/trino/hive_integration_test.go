@@ -106,9 +106,16 @@ func testHiveTypes(ctx context.Context, t *testing.T, dest *TrinoDestination) {
 			Table: &source.DynamicSourceTable{
 				TableName: "events", KnownSchema: true,
 				SchemaFn: func(context.Context) (*schema.TableSchema, error) { return tableSchema, nil },
-				ReadFn: func(context.Context, source.ReadOptions) (<-chan source.RecordBatchResult, error) {
+				ReadFn: func(_ context.Context, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
+					var read []hiveTypesRow
+					for _, row := range rows {
+						at, _ := time.Parse("2006-01-02 15:04:05.000000", row.at)
+						if (opts.IntervalStart == nil || !at.Before(*opts.IntervalStart)) && (opts.IntervalEnd == nil || !at.After(*opts.IntervalEnd)) {
+							read = append(read, row)
+						}
+					}
 					records := make(chan source.RecordBatchResult, 1)
-					records <- source.RecordBatchResult{Batch: hiveTypesBatch(t, rows)}
+					records <- source.RecordBatchResult{Batch: hiveTypesBatch(t, read)}
 					close(records)
 					return records, nil
 				},
@@ -180,20 +187,21 @@ func testHiveTypes(ctx context.Context, t *testing.T, dest *TrinoDestination) {
 	t.Run("delete+insert on a timestamp partition", func(t *testing.T) {
 		t.Parallel()
 		require.NoError(t, dest.Exec(ctx, "CREATE TABLE hive.ingestr_it.types_di (id BIGINT, u VARCHAR, t VARCHAR, ats ARRAY(TIMESTAMP(3)), us ARRAY(VARCHAR), ts ARRAY(VARCHAR), _ingestr_loaded_at TIMESTAMP(3), at TIMESTAMP(3)) WITH (format = 'ORC', partitioned_by = ARRAY['at'])"))
-		// Hive only has milliseconds in partitions, and both ends of the interval round to outside of it.
-		start, end := time.Date(2024, 3, 10, 2, 30, 0, 400_000, time.UTC), time.Date(2024, 3, 10, 3, 0, 0, 999_600_000, time.UTC)
-		rows := []hiveTypesRow{
-			{"1", "2024-03-10 02:30:00.000400", hiveTypesRows[0].uuid, "01:00:00.000000"},
-			{"2", "2024-03-10 03:00:00.999600", hiveTypesRows[0].uuid, "01:00:00.000000"},
+		row := func(id, at string) hiveTypesRow {
+			return hiveTypesRow{id, "2024-03-10 " + at, hiveTypesRows[0].uuid, "01:00:00.000000"}
 		}
-		outside := []hiveTypesRow{{"9", "2024-03-09 23:59:59.000000", hiveTypesRows[0].uuid, "01:00:00.000000"}}
+		// Hive only has milliseconds in partitions, so 1 and 2 share a key, and 3 is stored after the interval.
+		rows := []hiveTypesRow{row("1", "02:30:00.000100"), row("2", "02:30:00.000400"), row("3", "03:00:00.999600"), row("4", "04:00:00.000000")}
+		stored := []string{"1 2024-03-10 02:30:00.000", "2 2024-03-10 02:30:00.000", "3 2024-03-10 03:00:01.000", "4 2024-03-10 04:00:00.000"}
+		start, end := time.Date(2024, 3, 10, 2, 30, 0, 300_000, time.UTC), time.Date(2024, 3, 10, 3, 0, 0, 999_600_000, time.UTC)
+		const read = "SELECT CAST(id AS VARCHAR) || ' ' || CAST(at AS VARCHAR) FROM hive.ingestr_it.types_di ORDER BY 1"
 		cfg := config.IngestConfig{DestTable: "hive.ingestr_it.types_di", IncrementalKey: "at"}
-		load(t, &strategy.DeleteInsertStrategy{}, cfg, outside)
+		load(t, &strategy.DeleteInsertStrategy{}, cfg, rows)
+		require.Equal(t, stored, query(t, "ms", read))
 		cfg.IntervalStart, cfg.IntervalEnd = &start, &end
-		for range 2 {
-			load(t, &strategy.DeleteInsertStrategy{}, cfg, rows)
-			require.Equal(t, []string{"1 2024-03-10 02:30:00.000", "2 2024-03-10 03:00:01.000", "9 2024-03-09 23:59:59.000"},
-				query(t, "ms", "SELECT CAST(id AS VARCHAR) || ' ' || CAST(at AS VARCHAR) FROM hive.ingestr_it.types_di ORDER BY 1"))
-		}
+		load(t, &strategy.DeleteInsertStrategy{}, cfg, rows)
+		require.Equal(t, stored, query(t, "ms", read))
+		load(t, &strategy.DeleteInsertStrategy{}, cfg, append(rows[:2:2], rows[3])) // 3 was deleted in the source
+		require.Equal(t, append(stored[:2:2], stored[3]), query(t, "ms", read))
 	})
 }
