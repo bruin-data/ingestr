@@ -117,6 +117,31 @@ func TestTableNumericColumns(t *testing.T) {
 	}
 }
 
+func TestCDCDecimalOverrides(t *testing.T) {
+	tests := []struct {
+		name             string
+		precision, scale int
+		columns          string
+		key              bool
+		want             schema.Column
+	}{
+		{"wider", 20, 12, "v:decimal(38,18)", false, schema.Column{Precision: 38, Scale: 18, NumericCheck: schema.NumericOverridden}},
+		{"narrower", 20, 12, "v:decimal(12,4)", false, schema.Column{Precision: 12, Scale: 4, NumericCheck: schema.NumericOverridden}},
+		{"wider key", 20, 12, "v:decimal(38,18)", true, schema.Column{Precision: 38, Scale: 18, NumericCheck: schema.NumericOverridden}},
+		{"key that would be rounded", 10, 2, "v:decimal(10,1)", true, schema.Column{Precision: 10, Scale: 2, NumericCheck: schema.NumericCastChecked}},
+		{"without a precision", 10, 2, "v:decimal", false, schema.Column{Precision: 10, Scale: 2, NumericCheck: schema.NumericCastChecked}},
+		{"scale above 38 without a precision", 3, 40, "v:decimal", false, schema.Column{Precision: 3, Scale: 40, NumericCheck: schema.NumericCastChecked}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			col := schema.Column{Name: "v", DataType: schema.TypeDecimal, Precision: tt.precision, Scale: tt.scale}
+			mustOverrides(t, tt.columns).ApplyCDC(&col, tt.key)
+			tt.want.Name, tt.want.DataType = "v", schema.TypeDecimal
+			assert.Equal(t, tt.want, col)
+		})
+	}
+}
+
 func readNumeric(t *testing.T, field pgconn.FieldDescription, col schema.Column, loss *numericguard.Loss, values ...[]byte) ([]string, error) {
 	t.Helper()
 	rows := &rawTestRows{fields: []pgconn.FieldDescription{field}}

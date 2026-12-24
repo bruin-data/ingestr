@@ -81,7 +81,7 @@ func TestDeclaredNumericRejectsNaN(t *testing.T) {
 		overrides, err := postgres.ParseColumnOverrides(columns, "")
 		require.NoError(t, err)
 		col := declared
-		overrides.ApplyCDC(&col)
+		overrides.ApplyCDC(&col, false)
 		return col
 	}
 	for name, decode := range decoders {

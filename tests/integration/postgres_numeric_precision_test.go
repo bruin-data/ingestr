@@ -397,6 +397,22 @@ func TestPostgresNumericPrecision(t *testing.T) {
 		}
 	})
 
+	t.Run("cdc multiple tables keep keys distinct", func(t *testing.T) {
+		freeSlots(t)
+		exec(t, `CREATE TABLE multi_key (id numeric(10,2) PRIMARY KEY, v int); INSERT INTO multi_key VALUES (1.21, 1), (1.22, 2);
+			CREATE PUBLICATION multi_key_pub FOR TABLE multi_key;`)
+		path := filepath.Join(t.TempDir(), "multi.duckdb")
+		require.NoError(t, load(t, path, "", "id:decimal(10,1)", func(cfg *config.IngestConfig) {
+			cfg.SourceURI = "postgres+cdc://" + strings.TrimPrefix(sourceURI, "postgres://") + "&publication=multi_key_pub&dest_schema=main"
+			cfg.SourceTables = []string{"public.multi_key"}
+			cfg.DestTable = ""
+			cfg.IncrementalStrategy = config.StrategyMerge
+		}))
+		tables := duckDBTextRows(t, path, `SELECT table_name FROM information_schema.tables WHERE table_name LIKE '%multi_key' AND table_schema = 'main'`)
+		require.Len(t, tables, 1)
+		assert.Equal(t, []string{"1.21 1", "1.22 2"}, duckDBTextRows(t, path, `SELECT id::VARCHAR || ' ' || v FROM main."`+tables[0]+`" ORDER BY id`))
+	})
+
 	t.Run("cdc snapshot of a declared NaN", func(t *testing.T) {
 		freeSlots(t)
 		exec(t, `CREATE TABLE cdc_nan (id int PRIMARY KEY, v numeric(10,2)); INSERT INTO cdc_nan VALUES (1, 'NaN'), (2, 19.90);

@@ -122,10 +122,13 @@ func (o ColumnOverrides) ApplyRead(col *schema.Column) {
 }
 
 // ApplyCDC applies --columns to a CDC column. Multi-table loads create the
-// target from this schema, so decimal overrides must already be in it.
-func (o ColumnOverrides) ApplyCDC(col *schema.Column) {
+// target from this schema, so decimal overrides must already be in it. A key
+// is never rounded here, because distinct keys could become equal.
+func (o ColumnOverrides) ApplyCDC(col *schema.Column, isKey bool) {
 	o.ApplyTable(col)
-	if override, ok := o.get(col.Name); ok && col.NumericCheck == schema.NumericCastChecked && override.DataType == schema.TypeDecimal {
+	override, ok := o.get(col.Name)
+	if ok && col.NumericCheck == schema.NumericCastChecked && override.DataType == schema.TypeDecimal &&
+		override.Precision > 0 && (!isKey || override.Scale >= col.Scale) {
 		applyNumericOverride(col, override)
 		return
 	}
