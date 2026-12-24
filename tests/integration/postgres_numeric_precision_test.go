@@ -413,6 +413,51 @@ func TestPostgresNumericPrecision(t *testing.T) {
 		assert.Equal(t, []string{"1.21 1", "1.22 2"}, duckDBTextRows(t, path, `SELECT id::VARCHAR || ' ' || v FROM main."`+tables[0]+`" ORDER BY id`))
 	})
 
+	t.Run("append and merge into an unbounded Postgres column", func(t *testing.T) {
+		exec(t, `CREATE TABLE unbounded_src (id int PRIMARY KEY, v numeric(100,2), a numeric(100,2)[], b numeric[], c numeric(20,12)[]);
+			INSERT INTO unbounded_src VALUES (1, 1.23, '{1.23,NULL}', '{1.23}', '{1.23}')`)
+		for _, strategy := range []config.IncrementalStrategy{config.StrategyAppend, config.StrategyMerge} {
+			for _, columns := range []string{"", "v:decimal(38,18),a:decimal(38,18),b:decimal(38,18),c:decimal(38,18)"} {
+				for _, table := range []string{"public.unbounded_src", "query:SELECT * FROM unbounded_src"} {
+					if columns == "" {
+						table = strings.Replace(table, "unbounded_src", "unbounded_small", 1)
+					}
+					exec(t, `DROP TABLE IF EXISTS unbounded_dst, unbounded_small;
+						CREATE TABLE unbounded_small AS SELECT id, v::numeric, a::numeric[], b, c FROM unbounded_src;
+						CREATE TABLE unbounded_dst (id int PRIMARY KEY, v numeric, a numeric[], b numeric[], c numeric[])`)
+					require.NoError(t, load(t, "", table, columns, func(cfg *config.IngestConfig) {
+						cfg.DestURI, cfg.DestTable = sourceURI, "public.unbounded_dst"
+						cfg.IncrementalStrategy, cfg.PrimaryKeys = strategy, []string{"id"}
+					}))
+					var same bool
+					var got string
+					require.NoError(t, pool.QueryRow(ctx, `SELECT d.v = s.v AND d.a = s.a AND d.b = s.b AND d.c = s.c, d::text FROM unbounded_dst d JOIN unbounded_src s USING (id)`).Scan(&same, &got))
+					assert.True(t, same, "%s %s %q: %s", strategy, table, columns, got)
+				}
+			}
+		}
+
+		freeSlots(t)
+		exec(t, `CREATE PUBLICATION unbounded_pub FOR TABLE unbounded_src; CREATE SCHEMA unbounded_cdc`)
+		run := func() error {
+			return load(t, "", "", "v:decimal(38,18),a:decimal(38,18),b:decimal(38,18)", func(cfg *config.IngestConfig) {
+				cfg.SourceURI = "postgres+cdc://" + strings.TrimPrefix(sourceURI, "postgres://") + "&publication=unbounded_pub&dest_schema=unbounded_cdc"
+				cfg.SourceTables = []string{"public.unbounded_src"}
+				cfg.DestURI, cfg.DestTable = sourceURI, ""
+				cfg.IncrementalStrategy = config.StrategyMerge
+			})
+		}
+		require.NoError(t, run())
+		var table string
+		require.NoError(t, pool.QueryRow(ctx, `SELECT format('%I.%I', table_schema, table_name) FROM information_schema.tables WHERE table_schema = 'unbounded_cdc' AND table_name LIKE '%unbounded_src'`).Scan(&table))
+		exec(t, `ALTER TABLE `+table+` ALTER a TYPE numeric[], ALTER b TYPE numeric[], ALTER c TYPE numeric[];
+			INSERT INTO unbounded_src VALUES (2, 1.23, '{1.23,NULL}', '{1.23}', '{1.23}')`)
+		require.NoError(t, run())
+		var same int
+		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM `+table+` d JOIN unbounded_src s USING (id) WHERE d.v = s.v AND d.a = s.a AND d.b = s.b AND d.c = s.c`).Scan(&same))
+		assert.Equal(t, 2, same, "cdc multiple tables")
+	})
+
 	t.Run("cdc snapshot of a declared NaN", func(t *testing.T) {
 		freeSlots(t)
 		exec(t, `CREATE TABLE cdc_nan (id int PRIMARY KEY, v numeric(10,2)); INSERT INTO cdc_nan VALUES (1, 'NaN'), (2, 19.90);

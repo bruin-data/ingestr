@@ -808,6 +808,7 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 			return fmt.Errorf("schema evolution failed: %w", err)
 		}
 		if evolutionPlan != nil && evolutionPlan.FinalSchema != nil {
+			p.keepArrayDecimals(evolutionPlan.FinalSchema, fullSchema)
 			destSchema = evolutionPlan.FinalSchema
 		}
 	}
@@ -1198,6 +1199,29 @@ func applyExtractReadSchemaOverrides(tableSchema *schema.TableSchema, columnsSpe
 		tableSchema.Columns[i] = override.ApplyToColumn(column)
 	}
 	return nil
+}
+
+// keepArrayDecimals gives unbounded numeric[] target columns the source's
+// element type for staging. Without a precision they would be staged as
+// DECIMAL(38,0)[], which drops every decimal.
+func (p *Pipeline) keepArrayDecimals(final, sourceSchema *schema.TableSchema) {
+	if p.decimalLoss == nil || final == nil || sourceSchema == nil {
+		return
+	}
+	isDecimalArray := func(col schema.Column) bool {
+		return col.DataType == schema.TypeArray && col.ArrayType == schema.TypeDecimal
+	}
+	for i := range final.Columns {
+		col := &final.Columns[i]
+		if !isDecimalArray(*col) || col.Precision > 0 {
+			continue
+		}
+		for _, src := range sourceSchema.Columns {
+			if strings.EqualFold(src.Name, col.Name) && isDecimalArray(src) {
+				col.Precision, col.Scale = src.Precision, src.Scale
+			}
+		}
+	}
 }
 
 // warnNarrowDecimalColumns covers multi-table runs, where the destination
@@ -1964,6 +1988,7 @@ func (p *Pipeline) runMultiTable(ctx context.Context, src source.MultiTableSourc
 			}
 			if plan != nil {
 				evolutionPlans[table.Name] = plan
+				p.keepArrayDecimals(plan.FinalSchema, table.Schema)
 				p.warnNarrowDecimalColumns(table, plan.FinalSchema)
 			}
 		}
