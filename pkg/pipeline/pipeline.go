@@ -1207,11 +1207,13 @@ func (p *Pipeline) warnNarrowDecimalColumns(table source.SourceTableInfo, final 
 		return
 	}
 	for _, col := range table.Schema.Columns {
-		if col.NumericCheck == schema.NumericUnchecked || col.DataType != schema.TypeDecimal {
+		isDecimal := col.DataType == schema.TypeDecimal || (col.DataType == schema.TypeArray && col.ArrayType == schema.TypeDecimal)
+		if col.NumericCheck == schema.NumericUnchecked || !isDecimal {
 			continue
 		}
 		for _, existing := range final.Columns {
-			if strings.EqualFold(existing.Name, col.Name) && existing.DataType == schema.TypeDecimal && existing.Scale < col.Scale {
+			sameShape := existing.DataType == col.DataType && existing.ArrayType == col.ArrayType
+			if strings.EqualFold(existing.Name, col.Name) && sameShape && existing.Scale < col.Scale {
 				output.Warnf("Warning: table %q, column %q: the destination column is DECIMAL(%d,%d), so values with more than %d decimals will be rounded. To keep every decimal, widen the destination column or rebuild the table with --full-refresh.\n",
 					table.Name, col.Name, existing.Precision, existing.Scale, existing.Scale)
 			}

@@ -206,6 +206,35 @@ func TestPostgresNumericPrecision(t *testing.T) {
 		}
 	})
 
+	t.Run("decimal override of a declaration too wide for decimals", func(t *testing.T) {
+		exec(t, `CREATE TABLE very_wide (id int PRIMARY KEY, v numeric(100,2), a numeric(100,2)[]);
+			INSERT INTO very_wide VALUES (1, 1.23, '{1.23,NULL}');
+			CREATE PUBLICATION very_wide_pub FOR TABLE very_wide;`)
+		const wide = "v:decimal(38,18),a:decimal(38,18)"
+		const values = `SELECT concat_ws(' ', v::VARCHAR, typeof(v), a::VARCHAR, typeof(a)) FROM out ORDER BY id`
+		want := "1.230000000000000000 DECIMAL(38,18) [1.230000000000000000, NULL] DECIMAL(38,18)[]"
+		for _, table := range []string{"public.very_wide", "query:SELECT * FROM very_wide"} {
+			path := filepath.Join(t.TempDir(), "out.duckdb")
+			require.NoError(t, load(t, path, table, wide, nil), table)
+			assert.Equal(t, []string{want}, duckDBTextRows(t, path, values), table)
+		}
+
+		t.Cleanup(func() {
+			exec(t, `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE NOT active`)
+		})
+		path := filepath.Join(t.TempDir(), "cdc.duckdb")
+		run := func() error {
+			return load(t, path, "public.very_wide", wide, func(cfg *config.IngestConfig) {
+				cfg.SourceURI = "postgres+cdc://" + strings.TrimPrefix(sourceURI, "postgres://") + "&publication=very_wide_pub"
+				cfg.IncrementalStrategy = config.StrategyMerge
+			})
+		}
+		require.NoError(t, run())
+		exec(t, `INSERT INTO very_wide VALUES (2, 1.23, '{1.23,NULL}')`)
+		require.NoError(t, run())
+		assert.Equal(t, []string{want, want}, duckDBTextRows(t, path, values), "cdc")
+	})
+
 	t.Run("unstorable values fail", func(t *testing.T) {
 		kinds := map[string]string{"nan": "NaN", "digits": "30 digits"}
 		if infinities {
@@ -316,6 +345,28 @@ func TestPostgresNumericPrecision(t *testing.T) {
 		rows := duckDBTextRows(t, path, `SELECT v FROM main."`+tables[0]+`" ORDER BY id`)
 		assert.Equal(t, "NaN", rows[1])
 		assert.Len(t, rows, 3)
+	})
+
+	t.Run("cdc multiple tables warn before rounding arrays", func(t *testing.T) {
+		freeSlots(t)
+		exec(t, `CREATE TABLE multi_list (id int PRIMARY KEY, a numeric[]); INSERT INTO multi_list VALUES (1, '{1.5}');
+			CREATE PUBLICATION multi_list_pub FOR TABLE multi_list;`)
+		path := filepath.Join(t.TempDir(), "multi.duckdb")
+		run := func(columns string) error {
+			return load(t, path, "", columns, func(cfg *config.IngestConfig) {
+				cfg.SourceURI = "postgres+cdc://" + strings.TrimPrefix(sourceURI, "postgres://") + "&publication=multi_list_pub&dest_schema=main"
+				cfg.SourceTables = []string{"public.multi_list"}
+				cfg.DestTable = ""
+				cfg.IncrementalStrategy = config.StrategyMerge
+			})
+		}
+		require.NoError(t, run(""))
+		exec(t, `INSERT INTO multi_list VALUES (2, '{0.1234567890123}')`)
+		require.NoError(t, run("a:decimal(38,18)"))
+		tables := duckDBTextRows(t, path, `SELECT table_name FROM information_schema.tables WHERE table_name LIKE '%multi_list' AND table_schema = 'main'`)
+		require.Len(t, tables, 1)
+		assert.Equal(t, []string{"[1.500000000] DECIMAL(38,9)[]", "[0.123456789] DECIMAL(38,9)[]"},
+			duckDBTextRows(t, path, `SELECT a::VARCHAR || ' ' || typeof(a) FROM main."`+tables[0]+`" ORDER BY id`))
 	})
 
 	t.Run("cdc snapshot of a declared NaN", func(t *testing.T) {

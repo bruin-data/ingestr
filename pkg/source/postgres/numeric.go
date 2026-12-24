@@ -80,7 +80,8 @@ func setNumericText(col *schema.Column, maxLength int) {
 // Columns with an ordinary declared precision keep their declared type, which
 // extract partitioning relies on; ApplyRead changes how they are read.
 func (o ColumnOverrides) ApplyTable(col *schema.Column) {
-	if !isNumericColumn(*col) {
+	// Declarations too wide for a decimal are text by now but still checked.
+	if !isNumericColumn(*col) && col.NumericCheck == schema.NumericUnchecked {
 		return
 	}
 	override, ok := o.get(col.Name)
@@ -125,6 +126,9 @@ func applyNumericOverride(col *schema.Column, override schemaevolution.ColumnOve
 	case schema.TypeString:
 		setNumericText(col, override.MaxLength)
 	case schema.TypeDecimal:
+		if col.DataType == schema.TypeArray {
+			col.ArrayType = schema.TypeDecimal
+		}
 		*col = override.ApplyToColumn(*col)
 	case schema.TypeFloat32, schema.TypeFloat64:
 		if col.DataType == schema.TypeArray {
