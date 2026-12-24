@@ -51,6 +51,16 @@ func (s *DeleteInsertStrategy) Execute(ctx context.Context, job *IngestionJob) e
 	stagingTable := managedStagingTableName(job.Destination, job.Config.DestTable, "di", job.Config.StagingDataset, job.Config.RunID)
 	output.Statusf("[DELETE+INSERT] %s | Using staging table: %s\n", time.Now().Format("15:04:05"), stagingTable)
 
+	if checker, ok := job.Destination.(destination.DeleteInsertChecker); ok {
+		key, _ := resolveSchemaColumn(job.Schema, job.Config.IncrementalKey)
+		if err := checker.CheckDeleteInsert(ctx, destination.DeleteInsertCheckOptions{
+			StagingTable: stagingTable, TargetTable: job.Config.DestTable, IncrementalKey: key,
+			Schema: destination.DestinationTableSchema(job.Schema),
+		}); err != nil {
+			return err
+		}
+	}
+
 	if err := job.Destination.PrepareTable(ctx, destination.PrepareOptions{
 		Table:       job.Config.DestTable,
 		Schema:      destination.DestinationTableSchema(job.Schema),

@@ -307,6 +307,21 @@ type IncrementalPredicateSupport interface {
 	SupportsIncrementalPredicate() bool
 }
 
+// DeleteInsertChecker is implemented by destinations that support delete+insert
+// for some tables only. The strategy calls it before it changes anything.
+type DeleteInsertChecker interface {
+	CheckDeleteInsert(ctx context.Context, opts DeleteInsertCheckOptions) error
+}
+
+// DeleteInsertCheckOptions describes a planned delete+insert. TargetTable may
+// not exist yet. StagingTable is free to use, the strategy recreates it.
+type DeleteInsertCheckOptions struct {
+	StagingTable   string
+	TargetTable    string
+	IncrementalKey string
+	Schema         *schema.TableSchema
+}
+
 // DeleteInsertPredicateSupport is implemented by destinations whose
 // DeleteInsertTable honors DeleteInsertOptions.IncrementalPredicate.
 type DeleteInsertPredicateSupport interface {
