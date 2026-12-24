@@ -12,6 +12,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -77,6 +78,41 @@ func TestArrowCopyReaderTypedListValues(t *testing.T) {
 	expected = binary.BigEndian.AppendUint16(expected, 0xffff)
 	if !bytes.Equal(got, expected) {
 		t.Fatalf("COPY = %x, want %x", got, expected)
+	}
+}
+
+// Nested arrays are created as JSONB, which must also accept inner arrays of different lengths and NULLs.
+func TestArrowCopyReaderNestedListAsJSONB(t *testing.T) {
+	col := schema.Column{Name: "values", DataType: schema.TypeArray, ArrayType: schema.TypeArray, Nullable: true}
+	if got := MapDataTypeToPostgres(col); got != "JSONB" {
+		t.Errorf("MapDataTypeToPostgres = %s, want JSONB", got)
+	}
+	if got := (&Dialect{}).TypeName(col); got != "JSONB" {
+		t.Errorf("TypeName = %s, want JSONB", got)
+	}
+
+	b := array.NewListBuilder(memory.NewGoAllocator(), arrow.ListOf(arrow.BinaryTypes.String))
+	defer b.Release()
+	if err := b.UnmarshalJSON([]byte(`[[["1","2"],["3"]],[null,[]],null]`)); err != nil {
+		t.Fatal(err)
+	}
+	values := b.NewArray()
+	defer values.Release()
+	record := array.NewRecordBatch(arrow.NewSchema([]arrow.Field{{Name: "values", Type: values.DataType(), Nullable: true}}, nil), []arrow.Array{values}, 3)
+	defer record.Release()
+
+	reader, ok := newArrowCopyReader(record, nil, pgtype.NewMap(), []uint32{pgtype.JSONBOID})
+	if !ok {
+		t.Fatal("nested list rejected by COPY reader")
+	}
+	got, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`[["1","2"],["3"]]`, `[null,[]]`} {
+		if !bytes.Contains(got, []byte(want)) {
+			t.Errorf("COPY data %q does not contain %s", got, want)
+		}
 	}
 }
 
