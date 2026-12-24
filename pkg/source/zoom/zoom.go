@@ -3,7 +3,9 @@ package zoom
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -428,29 +430,65 @@ func (s *ZoomSource) readParticipants(ctx context.Context, opts source.ReadOptio
 
 	config.Debug("[ZOOM] Found %d past meetings for participant fetch", len(meetingIDs))
 
-	participantErrCh := make(chan error, len(meetingIDs))
+	participantCtx, participantCancel := context.WithCancelCause(ctx)
+	defer participantCancel(nil)
+
+	var wg sync.WaitGroup
 	for _, meetingID := range meetingIDs {
+		if participantCtx.Err() != nil {
+			break
+		}
 		sem <- struct{}{}
+		wg.Add(1)
 		go func(mid string) {
-			defer func() { <-sem }()
+			defer func() { <-sem; wg.Done() }()
 			config.Debug("[ZOOM] Fetching participants for meeting %s", mid)
 			endpoint := fmt.Sprintf("report/meetings/%s/participants", mid)
-			participantErrCh <- s.paginateAndSend(
-				ctx, opts, results, endpoint, "participants", pageSize,
+			err := s.paginateAndSend(
+				participantCtx, opts, results, endpoint, "participants", pageSize,
 				nil,
 				map[string]interface{}{"zoom_meeting_id": mid},
 				false,
 			)
+			if err == nil {
+				return
+			}
+			if isUnavailableMeetingErr(err) {
+				config.Debug("[ZOOM] Skipping participants for meeting: %v", err)
+				return
+			}
+			participantCancel(fmt.Errorf("failed to fetch participants: %w", err))
 		}(meetingID)
 	}
+	wg.Wait()
 
-	for range meetingIDs {
-		if err := <-participantErrCh; err != nil {
-			config.Debug("[ZOOM] Skipping participants for meeting: %v", err)
-		}
+	return context.Cause(participantCtx)
+}
+
+type statusError struct {
+	endpoint string
+	status   int
+	body     string
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("failed to fetch %s: status %d: %s", e.endpoint, e.status, e.body)
+}
+
+// isUnavailableMeetingErr reports whether Zoom answered that it has no participant report
+// for this one meeting, for example because the meeting is too old. Other errors (network,
+// expired token, rate limit, server) say nothing about the meeting and must fail the load.
+func isUnavailableMeetingErr(err error) bool {
+	var se *statusError
+	if !errors.As(err, &se) {
+		return false
 	}
-
-	return nil
+	switch se.status {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *ZoomSource) paginateAndSend(
@@ -564,7 +602,7 @@ func (s *ZoomSource) paginateEndpoint(
 		}
 
 		if !resp.IsSuccess() {
-			return fmt.Errorf("failed to fetch %s: status %d: %s", endpoint, resp.StatusCode(), resp.String())
+			return &statusError{endpoint: endpoint, status: resp.StatusCode(), body: resp.String()}
 		}
 
 		var raw map[string]json.RawMessage
