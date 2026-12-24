@@ -338,19 +338,24 @@ func (s *OracleSource) getSchema(ctx context.Context, table string) (*schema.Tab
 		ORDER BY cc.POSITION
 	`
 
+	pkRows, err := s.db.QueryContext(ctx, pkQuery, strings.ToUpper(schemaName), strings.ToUpper(tableName))
+	if err != nil {
+		return nil, fmt.Errorf("failed to query primary key: %w", err)
+	}
+	defer func() { _ = pkRows.Close() }()
+
 	var primaryKeys []string
 	enforced := true
-	pkRows, err := s.db.QueryContext(ctx, pkQuery, strings.ToUpper(schemaName), strings.ToUpper(tableName))
-	if err == nil {
-		defer func() { _ = pkRows.Close() }()
-		for pkRows.Next() {
-			var pkName, status, validated string
-			if err := pkRows.Scan(&pkName, &status, &validated); err == nil {
-				primaryKeys = append(primaryKeys, pkName)
-				enforced = enforced && status == "ENABLED" && validated == "VALIDATED"
-			}
+	for pkRows.Next() {
+		var pkName, status, validated string
+		if err := pkRows.Scan(&pkName, &status, &validated); err != nil {
+			return nil, fmt.Errorf("failed to read primary key: %w", err)
 		}
-		enforced = enforced && pkRows.Err() == nil
+		primaryKeys = append(primaryKeys, pkName)
+		enforced = enforced && status == "ENABLED" && validated == "VALIDATED"
+	}
+	if err := pkRows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read primary key: %w", err)
 	}
 	s.pkUnique = enforced && len(primaryKeys) > 0 && primaryKeysConvertLosslessly(columns, primaryKeys, declaredPrecision)
 
