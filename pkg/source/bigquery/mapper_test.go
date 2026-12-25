@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"cloud.google.com/go/bigquery"
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/stretchr/testify/assert"
 )
@@ -60,5 +61,23 @@ func TestMapBigQueryArrowTypeNames(t *testing.T) {
 		assert.Equal(t, tt.want, dt, tt.arrowType)
 		assert.Equal(t, tt.precision, p, tt.arrowType)
 		assert.Equal(t, tt.scale, s, tt.arrowType)
+	}
+}
+
+// Custom queries report arrays by their Arrow type name, which contains the
+// name of the element type. They load as text, like all arrays in such queries.
+func TestMapBigQueryArrowListTypeNames(t *testing.T) {
+	elements := []arrow.DataType{
+		&arrow.Decimal128Type{Precision: 38, Scale: 9},
+		&arrow.Decimal256Type{Precision: 76, Scale: 38},
+		arrow.PrimitiveTypes.Int64,
+		arrow.StructOf(arrow.Field{Name: "a", Type: &arrow.Decimal128Type{Precision: 38, Scale: 9}}),
+	}
+	for _, element := range elements {
+		name := arrow.ListOf(element).String()
+		dt, p, s, _ := MapBigQueryToDataType(name)
+		assert.Equal(t, schema.TypeString, dt, name)
+		assert.Zero(t, p, name)
+		assert.Zero(t, s, name)
 	}
 }
