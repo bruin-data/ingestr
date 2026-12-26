@@ -185,6 +185,14 @@ func testHiveTypes(ctx context.Context, t *testing.T, dest *TrinoDestination) {
 			}
 			require.Equal(t, []string{fmt.Sprintf("%d %d", copies*len(want), copies*len(want))},
 				query(t, "us", "SELECT concat_ws(' ', CAST(count(*) AS VARCHAR), CAST(count(_ingestr_loaded_at) AS VARCHAR)) FROM "+tt.table+" WHERE "+tt.where))
+			if tt.name != "scd2" {
+				return
+			}
+			changed := append([]hiveTypesRow{}, hiveTypesRows[:4]...) // 5 was deleted in the source
+			changed[0].uuid = hiveTypesRows[1].uuid
+			load(t, tt.strategy, tt.cfg, changed)
+			require.Equal(t, []string{"1 false true", "1 true open", "2 true open", "3 true open", "4 true open", "5 false true"},
+				query(t, "us", "SELECT concat_ws(' ', CAST(id AS VARCHAR), CAST(_scd_is_current AS VARCHAR), coalesce(CAST(_scd_valid_to = (SELECT max(_scd_valid_from) FROM "+tt.table+") AS VARCHAR), 'open')) FROM "+tt.table+" ORDER BY 1"))
 		})
 	}
 
