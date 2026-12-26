@@ -160,11 +160,18 @@ func TestSCD2ExpectedSQL(t *testing.T) {
     HAVING count_if(staged) > 1 OR count_if(NOT staged) > 1
   )`
 		changes = `
-    SELECT IF(p.staged, n.k1, o.k1) AS k1, IF(p.staged, n.k2, o.k2) AS k2, p.staged, n.data, n.load, n.started_at
-    FROM new_rows AS n
-    FULL JOIN old_rows AS o ON PAIR_MATCH
-    CROSS JOIN (VALUES true, false) AS p(staged)
-    WHERE n.data IS DISTINCT FROM o.data AND IF(p.staged, n.data, o.data) IS NOT NULL`
+    SELECT k1, k2, staged, data, load, started_at
+    FROM (
+      SELECT *, row_number() OVER (PARTITION BY k1, k2, staged) AS rn
+      FROM (
+        SELECT IF(p.staged, n.k1, o.k1) AS k1, IF(p.staged, n.k2, o.k2) AS k2, p.staged, n.data, n.load, n.started_at
+        FROM new_rows AS n
+        FULL JOIN old_rows AS o ON PAIR_MATCH
+        CROSS JOIN (VALUES true, false) AS p(staged)
+        WHERE n.data IS DISTINCT FROM o.data AND IF(p.staged, n.data, o.data) IS NOT NULL
+      )
+    )
+    WHERE rn = 1`
 		repeatedChanges = `
     SELECT c.*
     FROM (` + changes + `

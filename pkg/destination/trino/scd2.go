@@ -105,12 +105,22 @@ func (d *TrinoDestination) buildSCD2MergeSQL(opts destination.SCD2Options, nullK
 		startedAt = fmt.Sprintf("coalesce(started_at, TIMESTAMP '%s')", opts.Timestamp.UTC().Format("2006-01-02 15:04:05.000000 UTC"))
 	}
 
+	// row_number changes nothing here, because each key has at most one row of each kind. Without a step between
+	// the FULL JOIN and the MERGE, Trino 478 gives some rows the same internal ID and then fails with "One MERGE
+	// target table row matched more than one source row".
 	changes := `
-    SELECT ` + strings.Join(pairKeys, ", ") + `, p.staged, n.data, n.load, n.started_at
-    FROM new_rows AS n
-    FULL JOIN old_rows AS o ON ` + scd2KeyMatch("n", keys, "o", keys, nullKeys) + `
-    CROSS JOIN (VALUES true, false) AS p(staged)
-    WHERE n.data IS DISTINCT FROM o.data AND IF(p.staged, n.data, o.data) IS NOT NULL`
+    SELECT ` + keyList + `, staged, data, load, started_at
+    FROM (
+      SELECT *, row_number() OVER (PARTITION BY ` + keyList + `, staged) AS rn
+      FROM (
+        SELECT ` + strings.Join(pairKeys, ", ") + `, p.staged, n.data, n.load, n.started_at
+        FROM new_rows AS n
+        FULL JOIN old_rows AS o ON ` + scd2KeyMatch("n", keys, "o", keys, nullKeys) + `
+        CROSS JOIN (VALUES true, false) AS p(staged)
+        WHERE n.data IS DISTINCT FROM o.data AND IF(p.staged, n.data, o.data) IS NOT NULL
+      )
+    )
+    WHERE rn = 1`
 	if repeatedKeys {
 		isRepeated := scd2KeyMatch("c", keys, "r", keys, nullKeys)
 		perKey := "OVER (PARTITION BY " + keyList + ")"
