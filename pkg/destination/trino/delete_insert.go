@@ -55,6 +55,14 @@ func (d *TrinoDestination) checkDeleteInsertTable(ctx context.Context, table, ke
 	if mergeErr == nil || !isTrinoOperationUnsupported(mergeErr) {
 		return mergeErr
 	}
+	unsupported := fmt.Errorf("the table must support MERGE in one commit (Iceberg, Delta Lake, transactional Hive tables) or be a Hive table partitioned by the incremental key: %w", mergeErr)
+	// Only Hive can delete and insert in one transaction.
+	catalog, _, _ := d.parseTableName(table)
+	if hive, err := d.hiveCatalogTypes(ctx, strings.ToLower(catalog)); err != nil {
+		return err
+	} else if hive == nil {
+		return unsupported
+	}
 
 	tx, err := d.BeginTransaction(ctx)
 	if err != nil {
@@ -65,7 +73,7 @@ func (d *TrinoDestination) checkDeleteInsertTable(ctx context.Context, table, ke
 	// partition column.
 	err = tx.Exec(ctx, fmt.Sprintf("EXPLAIN DELETE FROM %s WHERE %s IS NOT NULL", qualifyTrinoTable(d.parseTableName(table)), quoteIdentifier(key)))
 	if isTrinoOperationUnsupported(err) {
-		return fmt.Errorf("the table must support MERGE in one commit (Iceberg, Delta Lake, transactional Hive tables) or be a Hive table partitioned by the incremental key: %w", mergeErr)
+		return unsupported
 	}
 	return err
 }

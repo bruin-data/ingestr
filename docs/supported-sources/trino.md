@@ -154,7 +154,7 @@ ingestr ingest \
 
 | Target table | How the interval is replaced |
 |---|---|
-| Iceberg, Delta Lake, transactional Hive tables | One `MERGE` that deletes the old rows and inserts the new ones |
+| Iceberg (format version 2 or later), Delta Lake, transactional Hive tables | One `MERGE` that deletes the old rows and inserts the new ones |
 | Hive tables partitioned by the incremental key | `DELETE` and `INSERT` in one transaction. The interval has to cover whole partitions. This needs `hive.single-statement-writes=false`, which is the default |
 | Other Hive tables, PostgreSQL, memory and other connectors | Not supported. The load fails before it changes anything |
 

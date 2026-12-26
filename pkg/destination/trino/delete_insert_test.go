@@ -39,7 +39,7 @@ func newEventsMock(t *testing.T) (*TrinoDestination, sqlmock.Sqlmock) {
 		require.NoError(t, mock.ExpectationsWereMet())
 		_ = db.Close()
 	})
-	return &TrinoDestination{db: db, catalog: "lake", schema: "prod"}, mock
+	return &TrinoDestination{db: db, catalog: "lake", schema: "prod", hiveCatalogs: map[string]*hiveTypes{"lake": nil}}, mock
 }
 
 func expectEventsColumns(mock sqlmock.Sqlmock, keyType string) {
@@ -125,27 +125,34 @@ func TestIntervalBoundLiteral(t *testing.T) {
 	}
 }
 
-func TestCheckIntervalMergeConnectors(t *testing.T) {
+func TestCheckDeleteInsertTableConnectors(t *testing.T) {
 	unsupported := &trino.ErrTrino{ErrorName: "NOT_SUPPORTED", Message: "no"}
-	const hidden = "or this user can't read its name in system.metadata.catalogs"
+	// Only a table that gets this far without a refusal starts a transaction, which this destination can't.
+	const triesTransaction = "trino transaction tracking is not configured"
 	for _, tt := range []struct {
 		name       string
 		connector  string
+		hive       bool
 		properties error
 		explains   bool
 		explain    error
 		wantErr    string
 	}{
 		{connector: "iceberg", explains: true},
-		{name: "hidden name", explains: true},
-		{name: "hidden name of a database", properties: &trino.ErrTrino{ErrorName: "TABLE_NOT_FOUND"}, wantErr: hidden},
-		{name: "hidden name and properties", properties: &trino.ErrTrino{ErrorName: "PERMISSION_DENIED"}, wantErr: hidden},
-		{connector: "hive", explains: true, explain: unsupported, wantErr: "failed to plan a MERGE"},
+		{name: "unplannable ", connector: "iceberg", explains: true, explain: unsupported, wantErr: "failed to plan a MERGE"},
+		{connector: "hive", hive: true, explains: true, explain: unsupported, wantErr: triesTransaction},
 		{connector: "postgresql", wantErr: "the postgresql connector does not support replacing rows in one commit"},
 		{connector: "memory", wantErr: "the memory connector does not support replacing rows in one commit"},
+		{name: "hidden name", explains: true},
+		{name: "hidden name of a database", properties: &trino.ErrTrino{ErrorName: "TABLE_NOT_FOUND"}, wantErr: "the connector does not support replacing rows in one commit"},
+		{name: "hidden name and properties", properties: &trino.ErrTrino{ErrorName: "PERMISSION_DENIED"}, wantErr: "or this user can't read its name in system.metadata.catalogs"},
+		{name: "hidden name and properties of Hive", hive: true, properties: &trino.ErrTrino{ErrorName: "PERMISSION_DENIED"}, wantErr: triesTransaction},
 	} {
 		t.Run(tt.name+tt.connector, func(t *testing.T) {
 			d, mock := newEventsMock(t)
+			if tt.hive {
+				d.hiveCatalogs["lake"] = hiveMicros
+			}
 			expectEventsConnector(mock, tt.connector)
 			if tt.connector == "" {
 				mock.ExpectExec(`EXPLAIN SELECT 1 FROM "lake"."prod"."events$properties"`).WillReturnResult(sqlmock.NewResult(0, 0)).WillReturnError(tt.properties)
@@ -153,13 +160,12 @@ func TestCheckIntervalMergeConnectors(t *testing.T) {
 			if tt.explains {
 				mock.ExpectExec(explainEventsMerge).WillReturnResult(sqlmock.NewResult(0, 0)).WillReturnError(tt.explain)
 			}
-			err := d.checkIntervalMerge(t.Context(), "prod.events", "day")
+			err := d.checkDeleteInsertTable(t.Context(), "prod.events", "day")
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 				return
 			}
 			require.ErrorContains(t, err, tt.wantErr)
-			require.True(t, isTrinoOperationUnsupported(err))
 		})
 	}
 }
