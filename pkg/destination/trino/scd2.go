@@ -64,24 +64,12 @@ func (d *TrinoDestination) scd2NullKeys(ctx context.Context, opts destination.SC
 	return hasNull, nil
 }
 
-// buildSCD2RepeatedKeysSQL checks whether a key has several staged rows or several current versions.
-// It is a query of its own because it doubles the work of the MERGE there. The staged rows can't change until the
-// MERGE runs, and only another load that adds several versions of a key at that moment could change the target.
+// buildSCD2RepeatedKeysSQL is a query of its own because it would double the work of every MERGE.
 func (d *TrinoDestination) buildSCD2RepeatedKeysSQL(opts destination.SCD2Options, nullKeys []bool) string {
 	return "WITH " + d.scd2Rows(opts, nil, nil, nullKeys, true) + "\nSELECT EXISTS (SELECT 1 FROM repeated)"
 }
 
-// buildSCD2MergeSQL closes old versions and inserts new ones in one statement, so that no reader sees one
-// without the other and a failure leaves the table as it was.
-//
-// The source of the MERGE has the rows to insert and one more row for every key that has a version to close.
-// One join finds both and keeps only one side in memory. Keys with several staged rows or current versions
-// need all their rows at once, so they take a second path, which is left out if there are none. If the staged
-// rows of a key differ from each other (ambiguous), all its current versions are closed and all its staged
-// rows are inserted, as in the other SQL destinations.
-//
-// The data columns travel as one ROW: it keeps the text short for wide tables, and none of the names used
-// here can clash with a column.
+// buildSCD2MergeSQL closes old versions and inserts new ones in one commit.
 func (d *TrinoDestination) buildSCD2MergeSQL(opts destination.SCD2Options, nullKeys []bool, repeatedKeys bool) string {
 	primaryKeys := quoteColumns(opts.PrimaryKeys)
 	dataCols, loadCols := scd2Columns(opts)
@@ -105,9 +93,7 @@ func (d *TrinoDestination) buildSCD2MergeSQL(opts destination.SCD2Options, nullK
 		startedAt = fmt.Sprintf("coalesce(started_at, TIMESTAMP '%s')", opts.Timestamp.UTC().Format("2006-01-02 15:04:05.000000 UTC"))
 	}
 
-	// row_number changes nothing here, because each key has at most one row of each kind. Without a step between
-	// the FULL JOIN and the MERGE, Trino 478 gives some rows the same internal ID and then fails with "One MERGE
-	// target table row matched more than one source row".
+	// Without row_number, Trino 478 fails with "One MERGE target table row matched more than one source row".
 	changes := `
     SELECT ` + keyList + `, staged, data, load, started_at
     FROM (
@@ -122,6 +108,7 @@ func (d *TrinoDestination) buildSCD2MergeSQL(opts destination.SCD2Options, nullK
     )
     WHERE rn = 1`
 	if repeatedKeys {
+		// If the staged rows of a key differ (ambiguous), all of them become current, as in the other SQL destinations.
 		isRepeated := scd2KeyMatch("c", keys, "r", keys, nullKeys)
 		perKey := "OVER (PARTITION BY " + keyList + ")"
 		changes = `
@@ -171,7 +158,6 @@ WHEN NOT MATCHED AND s.staged THEN
   VALUES (` + strings.Join(insertVals, ", ") + `, s.started_at, NULL, true)`
 }
 
-// scd2Rows defines the staged rows, the current versions and, if asked, the keys that have several of either.
 func (d *TrinoDestination) scd2Rows(opts destination.SCD2Options, dataCols, loadCols []string, nullKeys []bool, repeated bool) string {
 	primaryKeys := quoteColumns(opts.PrimaryKeys)
 	keys := scd2KeyNames(opts.PrimaryKeys)
@@ -199,8 +185,7 @@ func (d *TrinoDestination) scd2Rows(opts destination.SCD2Options, dataCols, load
 	return rows
 }
 
-// scd2Columns returns the columns that make a new version when they change, and the ones that ingestr fills in
-// for every load, which don't.
+// scd2Columns separates the columns that make a new version from the load metadata, which doesn't.
 func scd2Columns(opts destination.SCD2Options) (dataCols, loadCols []string) {
 	dataCols = filterSCD2Columns(opts.Columns, destination.SCD2NonDataColumns(opts.PrimaryKeys))
 	loadCols = filterSCD2Columns(opts.Columns, slices.Concat(opts.PrimaryKeys, dataCols, destination.SCD2MetadataColumns()))
@@ -230,15 +215,12 @@ func scd2Row(alias string, columns []string) string {
 	return "ROW(" + alias + "." + strings.Join(columns, ", "+alias+".") + ")"
 }
 
-// scd2KeyMatch compares keys, with NULL equal to NULL and NaN equal to NaN if the column has any. "=" is not
-// true for either, so the arrays treat both as missing and the second part tells them apart. It consists of
-// equalities because Trino needs them for a hash join and a FULL JOIN. IS NOT DISTINCT FROM would lose rows:
-// Trino 483 skips the NULLs of one side if the other side has only NULLs.
 func scd2KeyMatch(left string, leftKeys []string, right string, rightKeys []string, nullKeys []bool) string {
 	conditions := make([]string, len(leftKeys))
 	for i := range leftKeys {
 		format := "%[1]s = %[2]s"
 		if nullKeys[i] {
+			// Not IS NOT DISTINCT FROM: Trino 483 loses rows with it if one side has only NULLs.
 			format = "IF(%[1]s = %[1]s, ARRAY[%[1]s], ARRAY[]) = IF(%[2]s = %[2]s, ARRAY[%[2]s], ARRAY[]) AND (%[1]s IS NULL) = (%[2]s IS NULL)"
 		}
 		conditions[i] = fmt.Sprintf(format, left+"."+leftKeys[i], right+"."+rightKeys[i])
