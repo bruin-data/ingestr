@@ -96,9 +96,9 @@ func TestMapSQLiteToDataType(t *testing.T) {
 		{"DOUBLE", "DOUBLE", schema.TypeFloat64, 0, 0},
 		{"DOUBLE PRECISION", "DOUBLE PRECISION", schema.TypeFloat64, 0, 0},
 		{"FLOAT", "FLOAT", schema.TypeFloat64, 0, 0},
-		{"DECIMAL bare", "DECIMAL", schema.TypeDecimal, 0, 0},
+		{"DECIMAL bare", "DECIMAL", schema.TypeDecimal, 38, 9},
 		{"DECIMAL(10,2)", "DECIMAL(10,2)", schema.TypeDecimal, 10, 2},
-		{"NUMERIC bare", "NUMERIC", schema.TypeDecimal, 0, 0},
+		{"NUMERIC bare", "NUMERIC", schema.TypeDecimal, 38, 9},
 		{"NUMERIC(20,5)", "NUMERIC(20,5)", schema.TypeDecimal, 20, 5},
 		{"TEXT", "TEXT", schema.TypeString, 0, 0},
 		{"VARCHAR(50)", "VARCHAR(50)", schema.TypeString, 0, 0},
@@ -246,6 +246,39 @@ func TestReadRespectsMaxBatchBytes(t *testing.T) {
 	cappedBatches, cappedTotal := read(4096)
 	assert.Equal(t, int64(rowCount), cappedTotal)
 	assert.Greater(t, cappedBatches, 1, "byte cap should split the read into multiple batches")
+}
+
+func TestReadKeepsDecimalsWithoutDeclaredPrecision(t *testing.T) {
+	ctx := context.Background()
+	src := NewSQLiteSource()
+	uri := "sqlite:///" + filepath.Join(t.TempDir(), "source.db")
+	require.NoError(t, src.Connect(ctx, uri))
+	t.Cleanup(func() { require.NoError(t, src.Close(ctx)) })
+
+	_, err := src.db.ExecContext(ctx, `
+		CREATE TABLE prices (amount DECIMAL, rate NUMERIC);
+		INSERT INTO prices VALUES (1.25, -3.75), (10, 0.5);
+	`)
+	require.NoError(t, err)
+
+	for _, name := range []string{"prices", "query:SELECT amount, rate FROM prices"} {
+		t.Run(name, func(t *testing.T) {
+			table, err := src.GetTable(ctx, source.TableRequest{Name: name})
+			require.NoError(t, err)
+			records, err := table.Read(ctx, source.ReadOptions{})
+			require.NoError(t, err)
+
+			var got [][]string
+			for result := range records {
+				require.NoError(t, result.Err)
+				for row := range int(result.Batch.NumRows()) {
+					got = append(got, []string{result.Batch.Column(0).ValueStr(row), result.Batch.Column(1).ValueStr(row)})
+				}
+				result.Batch.Release()
+			}
+			assert.Equal(t, [][]string{{"1.25", "-3.75"}, {"10", "0.5"}}, got)
+		})
+	}
 }
 
 func TestExtractTableName(t *testing.T) {
