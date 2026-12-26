@@ -373,7 +373,11 @@ func buildSelectQuery(table string, columns []schema.Column, opts source.ReadOpt
 
 	var conditions []string
 	if opts.IncrementalKey != "" {
-		conditions = append(conditions, source.SQLTimeRangeConditions(opts.IncrementalKey, opts.IntervalStart, opts.IntervalEnd, "<=", quoteIdentifier, source.NativeSQLTimeFormat)...)
+		// SQLite compares DATE values as text, where '2024-01-02' sorts before
+		// '2024-01-02 00:00:00'. Only the start needs a date-only bound: the end
+		// matches the day with or without a time part.
+		conditions = append(conditions, source.SQLTemporalRangeConditions(opts.IncrementalKey, opts.IncrementalKeyDataType, opts.IntervalStart, nil, "<=", quoteIdentifier, source.NativeSQLTimeFormat)...)
+		conditions = append(conditions, source.SQLTimeRangeConditions(opts.IncrementalKey, nil, opts.IntervalEnd, "<=", quoteIdentifier, source.NativeSQLTimeFormat)...)
 	}
 	conditions = append(conditions, source.SQLExtractPartitionConditions(opts, quoteIdentifier, source.NativeSQLTimeFormat)...)
 
