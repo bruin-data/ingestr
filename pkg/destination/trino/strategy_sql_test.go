@@ -146,7 +146,7 @@ func TestSCD2ExpectedSQL(t *testing.T) {
 		// The first key column has NULLs.
 		keyMatch = `IF(L1 = L1, ARRAY[L1], ARRAY[]) = IF(R.k1 = R.k1, ARRAY[R.k1], ARRAY[]) AND (L1 IS NULL) = (R.k1 IS NULL) AND L2 = R.k2`
 		rows     = `WITH new_rows AS (
-    SELECT s."tenant" AS k1, s."key""id" AS k2, STAGED_DATA AS data, s."_scd_valid_from" AS started_at
+    SELECT s."tenant" AS k1, s."key""id" AS k2, STAGED_DATA AS data, STAGED_LOAD AS load, s."_scd_valid_from" AS started_at
     FROM "landing"."raw"."stage" AS s
   ), old_rows AS (
     SELECT t."tenant" AS k1, t."key""id" AS k2, TARGET_DATA AS data
@@ -160,7 +160,7 @@ func TestSCD2ExpectedSQL(t *testing.T) {
     HAVING count_if(staged) > 1 OR count_if(NOT staged) > 1
   )`
 		changes = `
-    SELECT IF(p.staged, n.k1, o.k1) AS k1, IF(p.staged, n.k2, o.k2) AS k2, p.staged, n.data, n.started_at
+    SELECT IF(p.staged, n.k1, o.k1) AS k1, IF(p.staged, n.k2, o.k2) AS k2, p.staged, n.data, n.load, n.started_at
     FROM new_rows AS n
     FULL JOIN old_rows AS o ON PAIR_MATCH
     CROSS JOIN (VALUES true, false) AS p(staged)
@@ -172,7 +172,7 @@ func TestSCD2ExpectedSQL(t *testing.T) {
     LEFT JOIN repeated AS r ON REPEATED_MATCH
     WHERE r.found IS NULL
     UNION ALL
-    SELECT k1, k2, staged, IF(staged, data, IF(ambiguous, NULL, new_data)), new_started_at
+    SELECT k1, k2, staged, IF(staged, data, IF(ambiguous, NULL, new_data)), load, new_started_at
     FROM (
       SELECT *,
         bool_or(staged AND differs) OVER (PARTITION BY k1, k2) AS ambiguous,
@@ -186,9 +186,9 @@ func TestSCD2ExpectedSQL(t *testing.T) {
           FROM (
             SELECT c.*
             FROM (
-              SELECT k1, k2, true AS staged, data, started_at FROM new_rows
+              SELECT k1, k2, true AS staged, data, load, started_at FROM new_rows
               UNION ALL
-              SELECT k1, k2, false, data, NULL FROM old_rows
+              SELECT k1, k2, false, data, NULL, NULL FROM old_rows
             ) AS c
             JOIN repeated AS r ON REPEATED_MATCH
           )
@@ -200,14 +200,14 @@ func TestSCD2ExpectedSQL(t *testing.T) {
 USING (
   ROWS, changes AS (CHANGES
   )
-  SELECT k1, k2, staged, data, STARTED_AT AS started_at FROM changes
+  SELECT k1, k2, staged, data, load, STARTED_AT AS started_at FROM changes
 ) AS s
 ON NOT s.staged AND t."_scd_is_current" = true AND TARGET_MATCH
 WHEN MATCHED AND TARGET_DATA IS DISTINCT FROM s.data THEN
   UPDATE SET "_scd_valid_to" = s.started_at, "_scd_is_current" = false
 WHEN NOT MATCHED AND s.staged THEN
-  INSERT ("tenant", "key""id", "value", "note", "_scd_valid_from", "_scd_valid_to", "_scd_is_current")
-  VALUES (s.k1, s.k2, s.data[1], s.data[2], s.started_at, NULL, true)`
+  INSERT ("tenant", "key""id", "value", "note", "_ingestr_run_id", "_scd_valid_from", "_scd_valid_to", "_scd_is_current")
+  VALUES (s.k1, s.k2, s.data[1], s.data[2], s.load[1], s.started_at, NULL, true)`
 	)
 	targetMatch := strings.NewReplacer("L1", `t."tenant"`, "L2", `t."key""id"`, "R.", "s.").Replace(keyMatch)
 	pairMatch := strings.NewReplacer("L1", "n.k1", "L2", "n.k2", "R.", "o.").Replace(keyMatch)
@@ -230,15 +230,15 @@ WHEN NOT MATCHED AND s.staged THEN
 			d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
 			mock.ExpectQuery(`SELECT count_if(NOT coalesce(k1 = k1, false)) > 0, count_if(NOT coalesce(k2 = k2, false)) > 0 FROM (SELECT s."tenant" AS k1, s."key""id" AS k2 FROM "landing"."raw"."stage" AS s` + tt.targetRows + ")").
 				WillReturnRows(sqlmock.NewRows([]string{"k1", "k2"}).AddRow(true, false))
-			wantCheck := strings.NewReplacer("STAGED_DATA", "ROW(true)", "TARGET_DATA", "ROW(true)", "STAGED_KEYS", tt.stagedKeys).Replace(rows + repeated)
+			wantCheck := strings.NewReplacer("STAGED_DATA", "ROW(true)", "STAGED_LOAD", "ROW(true)", "TARGET_DATA", "ROW(true)", "STAGED_KEYS", tt.stagedKeys).Replace(rows + repeated)
 			mock.ExpectQuery(wantCheck + "\nSELECT EXISTS (SELECT 1 FROM repeated)").WillReturnRows(sqlmock.NewRows([]string{"found"}).AddRow(tt.repeatedKeys))
 			wantMerge := strings.NewReplacer("ROWS", tt.mergeRows, "CHANGES", tt.changes, "STARTED_AT", tt.startedAt, "TARGET_MATCH", targetMatch).Replace(merge)
-			wantMerge = strings.NewReplacer("STAGED_DATA", `ROW(s."value", s."note")`, "TARGET_DATA", `ROW(t."value", t."note")`,
+			wantMerge = strings.NewReplacer("STAGED_DATA", `ROW(s."value", s."note")`, "STAGED_LOAD", `ROW(s."_ingestr_run_id")`, "TARGET_DATA", `ROW(t."value", t."note")`,
 				"STAGED_KEYS", tt.stagedKeys, "PAIR_MATCH", pairMatch, "REPEATED_MATCH", repeatedMatch).Replace(wantMerge)
 			mock.ExpectExec(wantMerge).WillReturnResult(sqlmock.NewResult(0, 1))
 			require.NoError(t, d.SCD2Table(t.Context(), destination.SCD2Options{
 				TargetTable: "order", StagingTable: "landing.raw.stage",
-				Columns:     []string{"tenant", `key"id`, "value", "note", "_scd_valid_from", "_scd_valid_to", "_scd_is_current"},
+				Columns:     []string{"tenant", `key"id`, "value", "note", "_ingestr_run_id", "_scd_valid_from", "_scd_valid_to", "_scd_is_current"},
 				PrimaryKeys: []string{"tenant", `key"id`}, IncrementalKey: tt.incrementalKey,
 				Timestamp: time.Date(2026, 2, 3, 9, 35, 6, 123456000, time.FixedZone("", 19800)),
 			}))

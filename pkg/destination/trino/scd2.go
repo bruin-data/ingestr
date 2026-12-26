@@ -3,6 +3,7 @@ package trino
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -67,7 +68,7 @@ func (d *TrinoDestination) scd2NullKeys(ctx context.Context, opts destination.SC
 // It is a query of its own because it doubles the work of the MERGE there. The staged rows can't change until the
 // MERGE runs, and only another load that adds several versions of a key at that moment could change the target.
 func (d *TrinoDestination) buildSCD2RepeatedKeysSQL(opts destination.SCD2Options, nullKeys []bool) string {
-	return "WITH " + d.scd2Rows(opts, nil, nullKeys, true) + "\nSELECT EXISTS (SELECT 1 FROM repeated)"
+	return "WITH " + d.scd2Rows(opts, nil, nil, nullKeys, true) + "\nSELECT EXISTS (SELECT 1 FROM repeated)"
 }
 
 // buildSCD2MergeSQL closes old versions and inserts new ones in one statement, so that no reader sees one
@@ -83,7 +84,7 @@ func (d *TrinoDestination) buildSCD2RepeatedKeysSQL(opts destination.SCD2Options
 // here can clash with a column.
 func (d *TrinoDestination) buildSCD2MergeSQL(opts destination.SCD2Options, nullKeys []bool, repeatedKeys bool) string {
 	primaryKeys := quoteColumns(opts.PrimaryKeys)
-	dataCols := quoteColumns(filterSCD2Columns(opts.Columns, destination.SCD2NonDataColumns(opts.PrimaryKeys)))
+	dataCols, loadCols := scd2Columns(opts)
 	keys := scd2KeyNames(opts.PrimaryKeys)
 	keyList := strings.Join(keys, ", ")
 
@@ -92,9 +93,12 @@ func (d *TrinoDestination) buildSCD2MergeSQL(opts destination.SCD2Options, nullK
 		pairKeys = append(pairKeys, fmt.Sprintf("IF(p.staged, n.%[1]s, o.%[1]s) AS %[1]s", key))
 		insertVals = append(insertVals, "s."+key)
 	}
-	insertCols := append(primaryKeys[:len(primaryKeys):len(primaryKeys)], dataCols...)
+	insertCols := append(primaryKeys[:len(primaryKeys):len(primaryKeys)], slices.Concat(dataCols, loadCols)...)
 	for i := range dataCols {
 		insertVals = append(insertVals, fmt.Sprintf("s.data[%d]", i+1))
+	}
+	for i := range loadCols {
+		insertVals = append(insertVals, fmt.Sprintf("s.load[%d]", i+1))
 	}
 	startedAt := "started_at"
 	if opts.IncrementalKey == "" {
@@ -102,7 +106,7 @@ func (d *TrinoDestination) buildSCD2MergeSQL(opts destination.SCD2Options, nullK
 	}
 
 	changes := `
-    SELECT ` + strings.Join(pairKeys, ", ") + `, p.staged, n.data, n.started_at
+    SELECT ` + strings.Join(pairKeys, ", ") + `, p.staged, n.data, n.load, n.started_at
     FROM new_rows AS n
     FULL JOIN old_rows AS o ON ` + scd2KeyMatch("n", keys, "o", keys, nullKeys) + `
     CROSS JOIN (VALUES true, false) AS p(staged)
@@ -117,7 +121,7 @@ func (d *TrinoDestination) buildSCD2MergeSQL(opts destination.SCD2Options, nullK
     LEFT JOIN repeated AS r ON ` + isRepeated + `
     WHERE r.found IS NULL
     UNION ALL
-    SELECT ` + keyList + `, staged, IF(staged, data, IF(ambiguous, NULL, new_data)), new_started_at
+    SELECT ` + keyList + `, staged, IF(staged, data, IF(ambiguous, NULL, new_data)), load, new_started_at
     FROM (
       SELECT *,
         bool_or(staged AND differs) ` + perKey + ` AS ambiguous,
@@ -131,9 +135,9 @@ func (d *TrinoDestination) buildSCD2MergeSQL(opts destination.SCD2Options, nullK
           FROM (
             SELECT c.*
             FROM (
-              SELECT ` + keyList + `, true AS staged, data, started_at FROM new_rows
+              SELECT ` + keyList + `, true AS staged, data, load, started_at FROM new_rows
               UNION ALL
-              SELECT ` + keyList + `, false, data, NULL FROM old_rows
+              SELECT ` + keyList + `, false, data, NULL, NULL FROM old_rows
             ) AS c
             JOIN repeated AS r ON ` + isRepeated + `
           )
@@ -145,12 +149,12 @@ func (d *TrinoDestination) buildSCD2MergeSQL(opts destination.SCD2Options, nullK
 
 	return `MERGE INTO ` + qualifyTrinoTable(d.parseTableName(opts.TargetTable)) + ` AS t
 USING (
-  WITH ` + d.scd2Rows(opts, dataCols, nullKeys, repeatedKeys) + `, changes AS (` + changes + `
+  WITH ` + d.scd2Rows(opts, dataCols, loadCols, nullKeys, repeatedKeys) + `, changes AS (` + changes + `
   )
-  SELECT ` + keyList + `, staged, data, ` + startedAt + ` AS started_at FROM changes
+  SELECT ` + keyList + `, staged, data, load, ` + startedAt + ` AS started_at FROM changes
 ) AS s
 ON NOT s.staged AND t."_scd_is_current" = true AND ` + scd2KeyMatch("t", primaryKeys, "s", keys, nullKeys) + `
-WHEN MATCHED AND ` + scd2Data("t", dataCols) + ` IS DISTINCT FROM s.data THEN
+WHEN MATCHED AND ` + scd2Row("t", dataCols) + ` IS DISTINCT FROM s.data THEN
   UPDATE SET "_scd_valid_to" = s.started_at, "_scd_is_current" = false
 WHEN NOT MATCHED AND s.staged THEN
   INSERT (` + strings.Join(insertCols, ", ") + `, "_scd_valid_from", "_scd_valid_to", "_scd_is_current")
@@ -158,7 +162,7 @@ WHEN NOT MATCHED AND s.staged THEN
 }
 
 // scd2Rows defines the staged rows, the current versions and, if asked, the keys that have several of either.
-func (d *TrinoDestination) scd2Rows(opts destination.SCD2Options, dataCols []string, nullKeys []bool, repeated bool) string {
+func (d *TrinoDestination) scd2Rows(opts destination.SCD2Options, dataCols, loadCols []string, nullKeys []bool, repeated bool) string {
 	primaryKeys := quoteColumns(opts.PrimaryKeys)
 	keys := scd2KeyNames(opts.PrimaryKeys)
 	keyList := strings.Join(keys, ", ")
@@ -167,10 +171,10 @@ func (d *TrinoDestination) scd2Rows(opts destination.SCD2Options, dataCols []str
 		currentVersions += " JOIN (SELECT DISTINCT " + keyList + " FROM new_rows) AS s ON " + scd2KeyMatch("t", primaryKeys, "s", keys, nullKeys)
 	}
 	rows := `new_rows AS (
-    SELECT ` + scd2SelectKeys("s", opts.PrimaryKeys) + `, ` + scd2Data("s", dataCols) + ` AS data, s."_scd_valid_from" AS started_at
+    SELECT ` + scd2SelectKeys("s", opts.PrimaryKeys) + `, ` + scd2Row("s", dataCols) + ` AS data, ` + scd2Row("s", loadCols) + ` AS load, s."_scd_valid_from" AS started_at
     FROM ` + qualifyTrinoTable(d.parseTableName(opts.StagingTable)) + ` AS s
   ), old_rows AS (
-    SELECT ` + scd2SelectKeys("t", opts.PrimaryKeys) + `, ` + scd2Data("t", dataCols) + ` AS data
+    SELECT ` + scd2SelectKeys("t", opts.PrimaryKeys) + `, ` + scd2Row("t", dataCols) + ` AS data
     FROM ` + currentVersions + `
     WHERE t."_scd_is_current" = true
   )`
@@ -183,6 +187,14 @@ func (d *TrinoDestination) scd2Rows(opts destination.SCD2Options, dataCols []str
   )`
 	}
 	return rows
+}
+
+// scd2Columns returns the columns that make a new version when they change, and the ones that ingestr fills in
+// for every load, which don't.
+func scd2Columns(opts destination.SCD2Options) (dataCols, loadCols []string) {
+	dataCols = filterSCD2Columns(opts.Columns, destination.SCD2NonDataColumns(opts.PrimaryKeys))
+	loadCols = filterSCD2Columns(opts.Columns, slices.Concat(opts.PrimaryKeys, dataCols, destination.SCD2MetadataColumns()))
+	return quoteColumns(dataCols), quoteColumns(loadCols)
 }
 
 func scd2KeyNames(primaryKeys []string) []string {
@@ -201,11 +213,11 @@ func scd2SelectKeys(alias string, primaryKeys []string) string {
 	return strings.Join(selected, ", ")
 }
 
-func scd2Data(alias string, dataCols []string) string {
-	if len(dataCols) == 0 {
+func scd2Row(alias string, columns []string) string {
+	if len(columns) == 0 {
 		return "ROW(true)"
 	}
-	return "ROW(" + alias + "." + strings.Join(dataCols, ", "+alias+".") + ")"
+	return "ROW(" + alias + "." + strings.Join(columns, ", "+alias+".") + ")"
 }
 
 // scd2KeyMatch compares keys, with NULL equal to NULL and NaN equal to NaN if the column has any. "=" is not

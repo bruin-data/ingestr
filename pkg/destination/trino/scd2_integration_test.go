@@ -145,7 +145,7 @@ func TestSCD2RandomChanges(t *testing.T) {
 		name, dataType string
 		literals       []string
 	}
-	// The data columns have the names that the statement uses itself.
+	// The data columns have the names that the statement uses itself. A new run ID alone makes no new version.
 	keys := []column{
 		{"t", "VARCHAR", []string{"NULL", "''", "'a'"}},
 		{"s", "DOUBLE", []string{"NULL", "nan()", "0", "1", "2", "3"}},
@@ -157,7 +157,7 @@ func TestSCD2RandomChanges(t *testing.T) {
 		{"differs", "ROW(x INTEGER, y VARCHAR)", []string{"NULL", "ROW(NULL, NULL)", "ROW(1, NULL)", "ROW(1, 'a')"}},
 		{"started_at", "VARIANT", []string{"NULL", `CAST(JSON '{"a":1}' AS VARIANT)`, `CAST(JSON '{"a":null}' AS VARIANT)`, `CAST(JSON '[]' AS VARIANT)`}},
 		{"rn", "DECIMAL(38, 10)", []string{"NULL", "1", "DECIMAL '1.0000000001'"}},
-		{"valid_from", "TIMESTAMP(6)", []string{"NULL", "TIMESTAMP '2024-01-01'", "TIMESTAMP '2024-01-01 00:00:00.000001'"}},
+		{"load", "TIMESTAMP(6)", []string{"NULL", "TIMESTAMP '2024-01-01'", "TIMESTAMP '2024-01-01 00:00:00.000001'"}},
 		{"ambiguous", "VARBINARY", []string{"NULL", "X''", "X'00'"}},
 		{"current", "UUID", []string{"NULL", "UUID '00000000-0000-0000-0000-000000000000'"}},
 	}
@@ -168,7 +168,7 @@ func TestSCD2RandomChanges(t *testing.T) {
 		definitions = append(definitions, quoteIdentifier(col.name)+" "+col.dataType)
 	}
 	create := func(table string) {
-		require.NoError(t, dest.Exec(ctx, fmt.Sprintf(`CREATE OR REPLACE TABLE iceberg.scd2random.%s (%s, _scd_valid_from TIMESTAMP(6) WITH TIME ZONE,
+		require.NoError(t, dest.Exec(ctx, fmt.Sprintf(`CREATE OR REPLACE TABLE iceberg.scd2random.%s (%s, _ingestr_run_id VARCHAR, _scd_valid_from TIMESTAMP(6) WITH TIME ZONE,
 _scd_valid_to TIMESTAMP(6) WITH TIME ZONE, _scd_is_current BOOLEAN) WITH (format_version = 3)`, table, strings.Join(definitions, ", "))))
 	}
 	loadTime := func(load int) time.Time { return time.Date(2026, 1, 1+load, 3, 4, 5, 678901000, time.UTC) }
@@ -187,7 +187,7 @@ _scd_valid_to TIMESTAMP(6) WITH TIME ZONE, _scd_is_current BOOLEAN) WITH (format
 			if v.to >= 0 {
 				to = fmt.Sprintf("TIMESTAMP '%s UTC'", loadTime(v.to).Format("2006-01-02 15:04:05.000000"))
 			}
-			rows = append(rows, fmt.Sprintf("(%s, TIMESTAMP '%s UTC', %s, %t)", strings.Join(values, ", "), loadTime(v.from).Format("2006-01-02 15:04:05.000000"), to, v.to < 0))
+			rows = append(rows, fmt.Sprintf("(%s, 'load %d', TIMESTAMP '%s UTC', %s, %t)", strings.Join(values, ", "), v.from, loadTime(v.from).Format("2006-01-02 15:04:05.000000"), to, v.to < 0))
 		}
 		require.NoError(t, dest.Exec(ctx, "INSERT INTO iceberg.scd2random."+table+" VALUES "+strings.Join(rows, ", ")))
 	}
@@ -239,7 +239,7 @@ _scd_valid_to TIMESTAMP(6) WITH TIME ZONE, _scd_is_current BOOLEAN) WITH (format
 
 		fill("stage", staged)
 		opts := destination.SCD2Options{
-			TargetTable: "target", StagingTable: "stage", Columns: names, PrimaryKeys: []string{"t", "s"}, Timestamp: loadTime(load),
+			TargetTable: "target", StagingTable: "stage", Columns: append(slices.Clone(names), "_ingestr_run_id"), PrimaryKeys: []string{"t", "s"}, Timestamp: loadTime(load),
 		}
 		if incremental {
 			opts.IncrementalKey = "rn"
@@ -249,7 +249,7 @@ _scd_valid_to TIMESTAMP(6) WITH TIME ZONE, _scd_is_current BOOLEAN) WITH (format
 		fill("expected", history)
 		var wrong int
 		var example *string
-		group := strings.Join(quoteColumns(names), ", ") + ", _scd_valid_from, _scd_valid_to, _scd_is_current"
+		group := strings.Join(quoteColumns(names), ", ") + ", _ingestr_run_id, _scd_valid_from, _scd_valid_to, _scd_is_current"
 		require.NoError(t, dest.db.QueryRowContext(ctx, fmt.Sprintf(`
 SELECT count(*), max(format('%%s more rows than expected for t=%%s s=%%s from %%s to %%s', n, t, s, _scd_valid_from, _scd_valid_to))
 FROM (SELECT t, s, _scd_valid_from, _scd_valid_to, sum(n) AS n FROM (
