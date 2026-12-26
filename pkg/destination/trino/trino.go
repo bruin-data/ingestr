@@ -1252,10 +1252,6 @@ func (d *TrinoDestination) mergeTableLocked(
 	if err != nil {
 		return err
 	}
-	onConditions := make([]string, len(opts.PrimaryKeys))
-	for i, pk := range opts.PrimaryKeys {
-		onConditions[i] = mergeKeyCondition(quoteIdentifier(pk), stagedNullKeys[i])
-	}
 
 	var updateSets []string
 	var insertCols []string
@@ -1274,7 +1270,7 @@ WHEN MATCHED THEN UPDATE SET %s
 WHEN NOT MATCHED THEN INSERT (%s) VALUES (%s)`,
 		targetFQN,
 		"("+buildDedupSelect(opts, d.jsonType, stagingFQN, incarnationPred)+")",
-		destination.MergeJoinCondition(strings.Join(onConditions, " AND "), opts.IncrementalPredicate),
+		mergeKeyCondition(opts.PrimaryKeys, stagedNullKeys, opts.IncrementalPredicate),
 		strings.Join(updateSets, ", "),
 		strings.Join(insertCols, ", "),
 		strings.Join(insertVals, ", "),
@@ -1329,17 +1325,28 @@ func (d *TrinoDestination) stagedNullKeys(ctx context.Context, stagingFQN string
 	return hasNull, nil
 }
 
-// mergeKeyCondition matches a key between target t and source s. "=" never matches
-// NULL, and IS NOT DISTINCT FROM alone makes Trino compare every pair of rows. The
-// array equality restores the hash join; IS NOT DISTINCT FROM still prunes the scan.
-func mergeKeyCondition(quotedKey string, nullable bool) string {
-	if !nullable {
-		return fmt.Sprintf("t.%[1]s = s.%[1]s", quotedKey)
+// mergeKeyCondition matches the key columns of target t and source s, where nullable
+// tells which of them are NULL in some staged row. "=" never matches NULL, and IS NOT
+// DISTINCT FROM alone makes Trino compare every pair of rows, so these columns are
+// compared as arrays, which can be hashed.
+//
+// IS NOT DISTINCT FROM is only added to prune the target scan, and only when no other
+// condition does: up to version 484, Trino finds no match for some rows if a join has
+// several dynamic filters and one of their columns is NULL in all rows that a thread
+// collects (https://github.com/trinodb/trino/issues/26257).
+func mergeKeyCondition(primaryKeys []string, nullable []bool, incrementalPredicate string) string {
+	conditions := make([]string, len(primaryKeys))
+	for i, pk := range primaryKeys {
+		format := "t.%[1]s = s.%[1]s"
+		if nullable[i] {
+			format = "IF(t.%[1]s IS NULL, ARRAY[], ARRAY[t.%[1]s]) = IF(s.%[1]s IS NULL, ARRAY[], ARRAY[s.%[1]s])"
+		}
+		conditions[i] = fmt.Sprintf(format, quoteIdentifier(pk))
 	}
-	return fmt.Sprintf(
-		"IF(t.%[1]s IS NULL, ARRAY[], ARRAY[t.%[1]s]) = IF(s.%[1]s IS NULL, ARRAY[], ARRAY[s.%[1]s]) AND t.%[1]s IS NOT DISTINCT FROM s.%[1]s",
-		quotedKey,
-	)
+	if !slices.Contains(nullable, false) && strings.TrimSpace(incrementalPredicate) == "" {
+		conditions[0] += fmt.Sprintf(" AND t.%[1]s IS NOT DISTINCT FROM s.%[1]s", quoteIdentifier(primaryKeys[0]))
+	}
+	return destination.MergeJoinCondition(strings.Join(conditions, " AND "), incrementalPredicate)
 }
 
 // insertDeduplicated fills an empty target. Many connectors can't MERGE, or only into some tables.

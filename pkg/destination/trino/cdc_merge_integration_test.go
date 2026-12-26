@@ -4,6 +4,7 @@ package trino
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -143,6 +144,86 @@ func TestTrinoCDCMergeNullKeys(t *testing.T) {
 			require.Equal(t, batch.want, queryStrings(t, ctx, dest,
 				"SELECT concat_ws('|', COALESCE(region, 'NULL'), COALESCE(CAST(id AS VARCHAR), 'NULL'), val, note) AS r FROM cdc_null_keys.target ORDER BY r"), "batch %d", i)
 		}
+	}
+}
+
+// TestTrinoMergeNullKeysIntoLargeTable covers the plan Trino uses when the target is much larger than the
+// staged rows: it reads only the target rows that pass a filter built from the staged keys.
+func TestTrinoMergeNullKeysIntoLargeTable(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Trino merge integration test in short mode")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	dest, _ := connectIcebergForCDC(t, ctx, "large_null_keys")
+	// Several threads collect the staged keys, as on a cluster with several nodes.
+	db, err := sql.Open("trino", "http://test@"+SharedIcebergAddress(t, "large_null_keys")+"?catalog=iceberg&session_properties=join_partitioned_build_min_row_count%3A1")
+	require.NoError(t, err)
+	require.NoError(t, dest.db.Close())
+	dest.db = db
+
+	const existing = 1000
+	for _, cdc := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cdc %t", cdc), func(t *testing.T) {
+			target, stage := fmt.Sprintf("large_null_keys.target_%t", cdc), fmt.Sprintf("large_null_keys.stage_%t", cdc)
+			columns, metaDDL := []string{"region", "id", "val"}, ""
+			if cdc {
+				columns, metaDDL = append(columns, destination.CDCMetadataColumns()...), ", "+cdcMetaDDL
+			}
+			meta := func(lsn int) string {
+				if !cdc {
+					return ""
+				}
+				return fmt.Sprintf(", '%03d', false, CURRENT_TIMESTAMP", lsn)
+			}
+			require.NoError(t, dest.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (region VARCHAR, id BIGINT, val VARCHAR%s)", target, metaDDL)))
+			require.NoError(t, dest.Exec(ctx, fmt.Sprintf(
+				"INSERT INTO %s SELECT region, id, 'old'%s FROM (SELECT IF(n %% 2 = 1, 'eu'), n FROM UNNEST(sequence(1, %d)) AS s(n) UNION ALL VALUES ('eu', NULL), (NULL, NULL)) AS r(region, id)",
+				target, meta(0), existing,
+			)))
+			want := map[string]string{"eu|NULL": "old", "NULL|NULL": "old"}
+			for n := 1; n <= existing; n++ {
+				want[fmt.Sprintf("%s|%d", []string{"NULL", "eu"}[n%2], n)] = "old"
+			}
+
+			for i, keys := range [][]string{
+				{"NULL|2", "NULL|500", "NULL|5000"},
+				{"eu|NULL"},
+				{"us|NULL", "NULL|NULL"},
+				{"NULL|4", "eu|5", "NULL|6", "eu|7", "NULL|8", "NULL|10", "NULL|12", "NULL|14"},
+			} {
+				var staged []string
+				for _, key := range keys {
+					region, id, _ := strings.Cut(key, "|")
+					if region != "NULL" {
+						region = "'" + region + "'"
+					}
+					want[key] = fmt.Sprintf("batch %d", i)
+					row := fmt.Sprintf("%s, %s, '%s'%s", region, id, want[key], meta(i+1))
+					if cdc {
+						row += ", '[]'"
+					}
+					staged = append(staged, row)
+				}
+				stageDDL := metaDDL
+				if cdc {
+					stageDDL += `, "_cdc_unchanged_cols" VARCHAR`
+				}
+				require.NoError(t, dest.Exec(ctx, "DROP TABLE IF EXISTS "+stage))
+				require.NoError(t, dest.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (region VARCHAR, id BIGINT, val VARCHAR%s)", stage, stageDDL)))
+				require.NoError(t, dest.Exec(ctx, "INSERT INTO "+stage+" VALUES ("+strings.Join(staged, "), (")+")"))
+				require.NoError(t, dest.MergeTable(ctx, destination.MergeOptions{
+					TargetTable: target, StagingTable: stage, PrimaryKeys: []string{"region", "id"}, Columns: columns,
+				}))
+
+				wantRows := make([]string, 0, len(want))
+				for key, val := range want {
+					wantRows = append(wantRows, key+"|"+val)
+				}
+				require.ElementsMatch(t, wantRows, queryStrings(t, ctx, dest,
+					"SELECT concat_ws('|', COALESCE(region, 'NULL'), COALESCE(CAST(id AS VARCHAR), 'NULL'), val) FROM "+target), "batch %d", i)
+			}
+		})
 	}
 }
 
