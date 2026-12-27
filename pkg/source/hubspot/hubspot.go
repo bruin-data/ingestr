@@ -19,6 +19,7 @@ import (
 	httpclient "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
+	"golang.org/x/sync/errgroup"
 	"resty.dev/v3"
 )
 
@@ -92,6 +93,7 @@ type Hubspotsource struct {
 	crmAdaptive    *adaptiveLimiter
 	searchAdaptive *adaptiveLimiter
 	apiKey         string
+	assocForbidden sync.Map // association pairs already warned about
 }
 
 func NewHubSpotSource() *Hubspotsource {
@@ -1333,21 +1335,21 @@ func (s *Hubspotsource) searchCRMObjects(ctx context.Context, cfg tableConfig, p
 						assocMap  map[string][]string
 					}
 
-					var wg sync.WaitGroup
+					group, groupCtx := errgroup.WithContext(ctx)
 					assocCh := make(chan assocResult, len(cfg.Associations))
 					for _, assocType := range cfg.Associations {
-						wg.Add(1)
-						go func(at string) {
-							defer wg.Done()
-							am, err := s.fetchAssociationsBatch(ctx, cfg.ObjectType, at, objIDs)
+						group.Go(func() error {
+							am, err := s.fetchAssociationsBatch(groupCtx, cfg.ObjectType, assocType, objIDs)
 							if err != nil {
-								config.Debug("[HUBSPOT] Failed to fetch associations %s->%s: %v", cfg.ObjectType, at, err)
-								return
+								return err
 							}
-							assocCh <- assocResult{assocType: at, assocMap: am}
-						}(assocType)
+							assocCh <- assocResult{assocType: assocType, assocMap: am}
+							return nil
+						})
 					}
-					wg.Wait()
+					if err := group.Wait(); err != nil {
+						return err
+					}
 					close(assocCh)
 
 					for res := range assocCh {
@@ -1518,21 +1520,21 @@ func (s *Hubspotsource) sweepArchivedCRMObjects(ctx context.Context, cfg tableCo
 							assocMap  map[string][]string
 						}
 
-						var wg sync.WaitGroup
+						group, groupCtx := errgroup.WithContext(ctx)
 						assocCh := make(chan assocResult, len(cfg.Associations))
 						for _, assocType := range cfg.Associations {
-							wg.Add(1)
-							go func(at string) {
-								defer wg.Done()
-								am, err := s.fetchAssociationsBatch(ctx, cfg.ObjectType, at, objIDs)
+							group.Go(func() error {
+								am, err := s.fetchAssociationsBatch(groupCtx, cfg.ObjectType, assocType, objIDs)
 								if err != nil {
-									config.Debug("[HUBSPOT] Failed to fetch associations %s->%s for archived sweep: %v", cfg.ObjectType, at, err)
-									return
+									return err
 								}
-								assocCh <- assocResult{assocType: at, assocMap: am}
-							}(assocType)
+								assocCh <- assocResult{assocType: assocType, assocMap: am}
+								return nil
+							})
 						}
-						wg.Wait()
+						if err := group.Wait(); err != nil {
+							return err
+						}
 						close(assocCh)
 
 						for res := range assocCh {
@@ -1642,7 +1644,7 @@ func (s *Hubspotsource) fetchAssociationsBatch(ctx context.Context, fromType str
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch associations %s->%s: %w", fromType, toType, err)
 		}
-		if !resp.IsSuccess() && resp.StatusCode() != 404 && len(inputs) > 1 {
+		if !resp.IsSuccess() && resp.StatusCode() != 404 && resp.StatusCode() != 403 && len(inputs) > 1 {
 			// HubSpot returns 400 for the whole batch if even one input id is
 			// invalid (deleted/archived). Same thing can happen for 429/5xx that
 			// survived the HTTP client's retries. Split and recurse so the other
@@ -1665,8 +1667,22 @@ func (s *Hubspotsource) fetchAssociationsBatch(ctx context.Context, fromType str
 			continue
 		}
 		if !resp.IsSuccess() {
-			config.Debug("[HUBSPOT] association %s->%s skipped id=%v status=%d: %s", fromType, toType, objectIDs[i:end], resp.StatusCode(), resp.String())
-			continue
+			config.Debug("[HUBSPOT] association %s->%s failed id=%v status=%d: %s", fromType, toType, objectIDs[i:end], resp.StatusCode(), resp.String())
+			switch resp.StatusCode() {
+			case http.StatusBadRequest, http.StatusNotFound:
+				continue
+			case http.StatusForbidden:
+				// The key lacks a scope, which is the same for every id.
+				pair := fromType + "->" + toType
+				if _, warned := s.assocForbidden.LoadOrStore(pair, true); !warned {
+					output.Warnf("\n[HUBSPOT] Warning: %s associations skipped (status 403, insufficient scopes)\n", pair)
+				}
+				continue
+			default:
+				// An expired key, a rate limit or a server error says nothing about the
+				// links. Skipping it would load the records as if they had none.
+				return nil, fmt.Errorf("failed to fetch associations %s->%s: status %d", fromType, toType, resp.StatusCode())
+			}
 		}
 
 		for _, item := range batchResp.Results {
