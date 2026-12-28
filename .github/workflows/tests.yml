@@ -59,7 +59,8 @@ jobs:
             packages=$(go list -f '{{.ImportPath}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./...)
             export SF_DISABLE_MINICORE=true INGESTR_QUIET_PROGRESS=1
             awk '!/\/internal\/adbctest/ {print $1}' <<< "$packages" | xargs go test -short -race -cover -p 4 -timeout 5m
-            awk '/\/internal\/adbctest/ {print $1}' <<< "$packages" | xargs go test -short -race -cover -p 1 -timeout 5m
+            # Lock execution, not compilation and linking.
+            awk '/\/internal\/adbctest/ {print $1}' <<< "$packages" | xargs go test -short -race -cover -p 4 -timeout 5m -exec "flock $RUNNER_TEMP/adbc.lock"
             make test-python
           else
             make test-full
@@ -71,7 +72,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(github.event_name == 'pull_request' && '["packages","clickhouse","trino","postgres","mssql","mysql","streaming","services","destinations","starrocks","other"]' || '["all"]') }}
+        suite: ${{ fromJSON(github.event_name == 'pull_request' && '["packages","clickhouse","trino","postgres-source","postgres","mssql","mysql","streaming","services","destinations","starrocks","other"]' || '["all"]') }}
     env:
       # Skip the testcontainers reaper (ryuk) container. Safe on ephemeral CI
       # runners — they're destroyed after the job, no orphan-container risk.
@@ -84,6 +85,10 @@ jobs:
         # Pull in parallel with go-test compilation; testcontainers will
         # find the image already cached and skip its own pull.
         run: hack/pull-test-images.sh
+
+      - name: Pre-pull StarRocks during setup
+        if: matrix.suite == 'starrocks' || matrix.suite == 'destinations'
+        run: docker pull starrocks/allin1-ubuntu:3.3-latest >/dev/null 2>&1 &
 
       - name: Setup Go
         uses: actions/setup-go@v7.0.0
