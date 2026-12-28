@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/assert"
@@ -151,6 +152,58 @@ func TestBuildSelectQueryAddsExtractPartitionPredicate(t *testing.T) {
 	want := "SELECT \"id\", \"created_at\" FROM \"orders\" WHERE \"updated_at\" >= '2026-01-01 00:00:00' AND \"updated_at\" <= '2026-01-31 00:00:00' AND \"created_at\" >= '2026-01-08 00:00:00' AND \"created_at\" < '2026-01-15 00:00:00'"
 	if query != want {
 		t.Fatalf("query = %q, want %q", query, want)
+	}
+}
+
+func TestReadIntervalOnDateColumn(t *testing.T) {
+	ctx := context.Background()
+	src := NewSQLiteSource()
+	uri := "sqlite:///" + filepath.Join(t.TempDir(), "source.db")
+	require.NoError(t, src.Connect(ctx, uri))
+	t.Cleanup(func() { require.NoError(t, src.Close(ctx)) })
+
+	_, err := src.db.ExecContext(ctx, `
+		CREATE TABLE orders (id INTEGER, day DATE);
+		INSERT INTO orders VALUES
+			(1, '2024-01-01'),
+			(2, '2024-01-02'),
+			(3, '2024-01-03'),
+			(4, '2024-01-03 00:00:00'),
+			(5, '2024-01-03 12:00:00'),
+			(6, '2024-01-04');
+	`)
+	require.NoError(t, err)
+
+	table, err := src.GetTable(ctx, source.TableRequest{Name: "orders", IncrementalKey: "day"})
+	require.NoError(t, err)
+
+	start := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2024, 1, 3, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name string
+		opts source.ReadOptions
+	}{
+		{name: "incremental key only"},
+		{name: "partitioned by the incremental key", opts: source.ReadOptions{ExtractPartitionBy: "day", ExtractPartitionInterval: 24 * time.Hour}},
+		{name: "partitioned by another column", opts: source.ReadOptions{ExtractPartitionBy: "id", ExtractPartitionNumericInterval: 2}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := tt.opts
+			opts.IncrementalKey = "day"
+			opts.IntervalStart = &start
+			opts.IntervalEnd = &end
+			records, err := table.Read(ctx, opts)
+			require.NoError(t, err)
+
+			var ids []int64
+			for result := range records {
+				require.NoError(t, result.Err)
+				ids = append(ids, result.Batch.Column(0).(*array.Int64).Int64Values()...)
+				result.Batch.Release()
+			}
+			assert.ElementsMatch(t, []int64{2, 3, 4, 5}, ids)
+		})
 	}
 }
 
