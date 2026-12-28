@@ -197,8 +197,8 @@ func TestPostgresCDCParallelSnapshotDurableResume(t *testing.T) {
 			cfg.ExtractParallelism = 4
 			cfg.DestinationParallelism = 1
 			cfg.FlushInterval = 50 * time.Millisecond
-			cfg.FlushRecords = 10
-			cfg.PageSize = 10
+			cfg.FlushRecords = 50
+			cfg.PageSize = 50
 			cfg.NoLoadTimestamp, cfg.NoRunID = true, true
 			start := func() (context.CancelFunc, <-chan error) {
 				runCtx, stop := context.WithCancel(ctx)

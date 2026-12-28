@@ -109,6 +109,7 @@ func TestPostgresCDC_StreamingSnapshotResumesAfterRestart(t *testing.T) {
 	}
 	for name, newTarget := range targets {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			database := "snapresume_" + strings.ToLower(uniqueSuffix())
 			target := newTarget(t, database)
 			container, sourceConnString := setupPostgresCDCContainer(t, ctx)
@@ -121,7 +122,8 @@ func TestPostgresCDC_StreamingSnapshotResumesAfterRestart(t *testing.T) {
 				_, err := pool.Exec(ctx, statement)
 				require.NoError(t, err)
 			}
-			const rows = 300_000
+			// Keep several flushes beyond the first durable cursor so the run can be interrupted.
+			const rows = 40_000
 			exec(fmt.Sprintf(`CREATE TABLE public.items (id BIGINT PRIMARY KEY, payload TEXT, dropme TEXT);
 				INSERT INTO public.items SELECT g, 'p' || g, 'd' || g FROM generate_series(1, %[1]d) g;
 				CREATE TABLE public.anchor (id BIGINT PRIMARY KEY, v TEXT);
@@ -130,7 +132,7 @@ func TestPostgresCDC_StreamingSnapshotResumesAfterRestart(t *testing.T) {
 				ALTER USER testuser REPLICATION;`, rows, database))
 
 			cfg := config.DefaultConfig()
-			cfg.SourceURI = "postgres+cdc://" + sourceConnString[len("postgres://"):] + "&publication=" + database + "&slot=" + database + "&dest_schema=" + database
+			cfg.SourceURI = "postgres+cdc://" + sourceConnString[len("postgres://"):] + "&discover_interval=1s&publication=" + database + "&slot=" + database + "&dest_schema=" + database
 			cfg.DestURI = target.uri
 			cfg.CDCTableNaming = config.TableNamingTable
 			cfg.IncrementalStrategy = config.StrategyMerge

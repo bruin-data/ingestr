@@ -18,6 +18,7 @@ import (
 )
 
 func TestNormalSnapshotSpoolCapturesThroughBackpressureAndRecovers(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("requires PostgreSQL logical replication")
 	}
@@ -235,6 +236,7 @@ func TestNormalSnapshotSpoolCapturesThroughBackpressureAndRecovers(t *testing.T)
 }
 
 func TestNormalSnapshotSpoolStandbyKeepsSnapshotWhileCapturing(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("requires PostgreSQL standby logical replication")
 	}

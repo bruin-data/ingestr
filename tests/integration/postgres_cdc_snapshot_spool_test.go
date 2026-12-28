@@ -149,6 +149,7 @@ func TestPostgresCDC_SnapshotSpoolFinite(t *testing.T) {
 	for _, mode := range []string{"destination", "disk"} {
 		for _, restart := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/restart=%t", mode, restart), func(t *testing.T) {
+				t.Parallel()
 				f := newSnapshotSpoolFixture(t, mode, 4096, 256, 3*time.Minute)
 				gate := f.gate(t)
 				cancel, done := f.start(t)

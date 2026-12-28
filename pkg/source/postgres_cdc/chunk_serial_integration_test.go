@@ -107,6 +107,7 @@ func (f *serialSnapshotFixture) assertSnapshotIdle(t *testing.T, initialPID uint
 }
 
 func TestSerialChunkedSnapshotResumesAndCatchesUp(t *testing.T) {
+	t.Parallel()
 	f := newSerialSnapshotFixture(t)
 	first, table := f.open(t)
 	initialPID := first.replConn.PID()
@@ -260,6 +261,7 @@ func TestSerialChunkedSnapshotResumesAndCatchesUp(t *testing.T) {
 }
 
 func TestSerialChunkedSnapshotDefersCheckpointAcrossUploadWindow(t *testing.T) {
+	t.Parallel()
 	f := newSerialSnapshotFixture(t)
 	f.opts.CDCChunkedSnapshot.FlushRecords = 6
 	src, table := f.open(t)
@@ -296,6 +298,7 @@ func TestSerialChunkedSnapshotDefersCheckpointAcrossUploadWindow(t *testing.T) {
 }
 
 func TestSerialChunkedSnapshotRecopiesInterruptedUploadWindow(t *testing.T) {
+	t.Parallel()
 	f := newSerialSnapshotFixture(t)
 	f.opts.CDCChunkedSnapshot.FlushRecords = 6
 	first, table := f.open(t)
@@ -359,6 +362,7 @@ func TestSerialChunkedSnapshotRecopiesInterruptedUploadWindow(t *testing.T) {
 }
 
 func TestSerialChunkedSnapshotResumesCopiedTablesBeforeCertification(t *testing.T) {
+	t.Parallel()
 	f := newSerialSnapshotFixture(t)
 	first, table := f.open(t)
 	readCtx, stopRead := context.WithCancel(f.ctx)
@@ -445,6 +449,7 @@ func TestSerialChunkedSnapshotResumesCopiedTablesBeforeCertification(t *testing.
 }
 
 func TestSerialChunkedSnapshotRejectsTruncateDuringCopy(t *testing.T) {
+	t.Parallel()
 	f := newSerialSnapshotFixture(t)
 	src, table := f.open(t)
 	results, err := table.Read(f.ctx, f.opts)

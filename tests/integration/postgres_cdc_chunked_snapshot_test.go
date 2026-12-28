@@ -227,6 +227,7 @@ func TestPostgresCDC_ChunkedSnapshotFinite(t *testing.T) {
 	for _, mode := range chunkedSnapshotModes() {
 		for _, multi := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/%s/multi=%t", mode.execution, mode.staging, multi), func(t *testing.T) {
+				t.Parallel()
 				f := newChunkedCDCFixture(t, mode.staging, multi)
 				f.cfg.CDCSnapshotExecution = mode.execution
 				require.NoError(t, pipeline.New(f.cfg).Run(f.ctx))

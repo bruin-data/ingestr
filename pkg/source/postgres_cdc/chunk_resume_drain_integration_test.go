@@ -15,6 +15,7 @@ import (
 )
 
 func TestParallelChunkResumeAcknowledgesBacklogBeforeCatchUp(t *testing.T) {
+	t.Parallel()
 	t.Run("bootstrap_hard_delete", func(t *testing.T) { testParallelChunkResumeDrain(t, false, true) })
 	t.Run("completed_snapshot", func(t *testing.T) { testParallelChunkResumeDrain(t, true, false) })
 }

@@ -37,7 +37,7 @@ func TestSnapshotChunkByteCapBoundsServerExecution(t *testing.T) {
 		CREATE ROLE chunk_reader LOGIN REPLICATION PASSWORD 'chunk_pass';
 		CREATE FUNCTION public.count_chunk_row(bigint) RETURNS boolean
 		LANGUAGE plpgsql VOLATILE
-		AS 'BEGIN RETURN true; END';
+		AS 'BEGIN PERFORM pg_stat_force_next_flush(); RETURN true; END';
 		CREATE TABLE public.chunk_width_items (
 			id bigint PRIMARY KEY,
 			payload text NOT NULL
@@ -83,9 +83,8 @@ func TestSnapshotChunkByteCapBoundsServerExecution(t *testing.T) {
 		_, err := pool.Exec(ctx, "SELECT pg_stat_reset_single_function_counters('public.count_chunk_row(bigint)'::regprocedure)")
 		require.NoError(t, err)
 	}
-	// Each backend flushes its function counters to the cumulative stats
-	// asynchronously, up to PGSTAT_IDLE_INTERVAL (10s) after it goes idle, so
-	// wait for the reader's calls to become visible.
+	// The counter requests a flush at transaction end instead of waiting for
+	// the backend's ten-second idle interval. Stats still arrive asynchronously.
 	requireCalls := func(expected int64, msg string) {
 		t.Helper()
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
