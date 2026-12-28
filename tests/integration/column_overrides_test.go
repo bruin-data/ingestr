@@ -19,7 +19,7 @@ import (
 
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/pipeline"
-	_ "github.com/bruin-data/ingestr/pkg/source/adbc"
+	"github.com/bruin-data/ingestr/pkg/source/duckdb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -545,6 +545,7 @@ func TestColumnOverrides_EmptyCSV_AutoAddsPKColumn(t *testing.T) {
 
 func openDuckDBForTest(t *testing.T, path string) *sql.DB {
 	t.Helper()
+	require.NoError(t, duckdb.NewDialect().EnsureDriver(t.Context()))
 	db, err := sql.Open("adbc_generic", fmt.Sprintf("driver=duckdb;path=%s", path))
 	require.NoError(t, err)
 	return db

@@ -186,7 +186,7 @@ func TestPostgresCDCParallelSnapshotDurableResume(t *testing.T) {
 			destinationURI.RawQuery = params.Encode()
 			destinationURI.Scheme = "parallelresumepostgres"
 			cfg := config.DefaultConfig()
-			cfg.SourceURI = strings.Replace(sourceURI, "postgres://", "postgres+cdc://", 1) + "&publication=parallel_resume_pub&slot=parallel_resume_slot&dest_schema=landing"
+			cfg.SourceURI = strings.Replace(sourceURI, "postgres://", "postgres+cdc://", 1) + "&discover_interval=1s&publication=parallel_resume_pub&slot=parallel_resume_slot&dest_schema=landing"
 			cfg.SourceTables = []string{"public.items", "public.anchor"}
 			cfg.DestURI = destinationURI.String()
 			cfg.CDCTableNaming = config.TableNamingTable
@@ -197,8 +197,8 @@ func TestPostgresCDCParallelSnapshotDurableResume(t *testing.T) {
 			cfg.ExtractParallelism = 4
 			cfg.DestinationParallelism = 1
 			cfg.FlushInterval = 50 * time.Millisecond
-			cfg.FlushRecords = 50
-			cfg.PageSize = 50
+			cfg.FlushRecords = 10
+			cfg.PageSize = 10
 			cfg.NoLoadTimestamp, cfg.NoRunID = true, true
 			start := func() (context.CancelFunc, <-chan error) {
 				runCtx, stop := context.WithCancel(ctx)

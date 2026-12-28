@@ -113,7 +113,8 @@ jobs:
       matrix:
         include:
           - name: postgres-cdc-stress-test
-            target: cdc-postgres-stress-test
+            # The postgres PR integration group already runs both schema-evolution tests.
+            target: ${{ github.event_name == 'pull_request' && 'cdc-postgres-stress-workload' || 'cdc-postgres-stress-test' }}
             images: |
               postgres:16-alpine
           - name: mysql-cdc-stress-test
