@@ -237,9 +237,11 @@ func (s *SQLiteSource) readQuery(ctx context.Context, table string, columns []sc
 }
 
 func (s *SQLiteSource) discoverExtractPartitionBounds(ctx context.Context, table string, opts source.ReadOptions) (source.ExtractPartitionBounds, error) {
-	query := source.SQLExtractPartitionBoundsQuery(table, opts.ExtractPartitionBy, opts.IncrementalKey, opts.IncrementalKeyDataType, opts.IntervalStart, opts.IntervalEnd, quoteIdentifier, func(name string) string {
-		return quoteIdentifier(extractTableName(name))
-	}, source.NativeSQLTimeFormat)
+	partition := quoteIdentifier(opts.ExtractPartitionBy)
+	query := fmt.Sprintf("SELECT MIN(%s), MAX(%s), COUNT(*), COUNT(%s) FROM %s", partition, partition, partition, quoteIdentifier(extractTableName(table)))
+	if conditions := temporalRangeConditions(opts.IncrementalKey, opts.IncrementalKeyDataType, opts.IntervalStart, opts.IntervalEnd, "<="); len(conditions) > 0 {
+		query += " WHERE " + strings.Join(conditions, " AND ")
+	}
 
 	var minValue, maxValue any
 	var totalCount, nonNullCount int64
@@ -371,15 +373,8 @@ func buildSelectQuery(table string, columns []schema.Column, opts source.ReadOpt
 
 	query := fmt.Sprintf("SELECT %s FROM %s", strings.Join(colNames, ", "), quoteIdentifier(extractTableName(table)))
 
-	var conditions []string
-	if opts.IncrementalKey != "" {
-		// SQLite compares DATE values as text, where '2024-01-02' sorts before
-		// '2024-01-02 00:00:00'. Only the start needs a date-only bound: the end
-		// matches the day with or without a time part.
-		conditions = append(conditions, source.SQLTemporalRangeConditions(opts.IncrementalKey, opts.IncrementalKeyDataType, opts.IntervalStart, nil, "<=", quoteIdentifier, source.NativeSQLTimeFormat)...)
-		conditions = append(conditions, source.SQLTimeRangeConditions(opts.IncrementalKey, nil, opts.IntervalEnd, "<=", quoteIdentifier, source.NativeSQLTimeFormat)...)
-	}
-	conditions = append(conditions, source.SQLExtractPartitionConditions(opts, quoteIdentifier, source.NativeSQLTimeFormat)...)
+	conditions := temporalRangeConditions(opts.IncrementalKey, opts.IncrementalKeyDataType, opts.IntervalStart, opts.IntervalEnd, "<=")
+	conditions = append(conditions, extractPartitionConditions(opts)...)
 
 	if len(conditions) > 0 {
 		query += " WHERE " + strings.Join(conditions, " AND ")
@@ -390,6 +385,26 @@ func buildSelectQuery(table string, columns []schema.Column, opts source.ReadOpt
 	}
 
 	return query
+}
+
+// SQLite compares DATE values as text, which may carry a time part, so DATE
+// bounds are date-only and an inclusive end becomes "before the next day".
+func temporalRangeConditions(column string, dataType schema.DataType, start, end *time.Time, endOperator string) []string {
+	if dataType != schema.TypeDate {
+		return source.SQLTemporalRangeConditions(column, dataType, start, end, endOperator, quoteIdentifier, source.NativeSQLTimeFormat)
+	}
+	if end != nil && endOperator == "<=" {
+		nextDay := end.AddDate(0, 0, 1)
+		end, endOperator = &nextDay, "<"
+	}
+	return source.SQLDateRangeConditions(column, start, end, endOperator, quoteIdentifier)
+}
+
+func extractPartitionConditions(opts source.ReadOptions) []string {
+	if opts.ExtractPartitionBy == "" || opts.ExtractPartitionIsNull || opts.ExtractPartitionKind == source.ExtractPartitionKindNumeric {
+		return source.SQLExtractPartitionConditions(opts, quoteIdentifier, source.NativeSQLTimeFormat)
+	}
+	return temporalRangeConditions(opts.ExtractPartitionBy, opts.ExtractPartitionDataType, opts.ExtractPartitionStart, opts.ExtractPartitionEnd, opts.ExtractPartitionEndOperator())
 }
 
 func rowsToArrowRecordBatch(rows *sql.Rows, arrowSchema *arrow.Schema, columns []schema.Column, batchSize int, maxBatchBytes int64) (arrow.RecordBatch, int64, error) {

@@ -155,7 +155,7 @@ func TestBuildSelectQueryAddsExtractPartitionPredicate(t *testing.T) {
 	}
 }
 
-func TestReadIncludesIntervalStartForDateColumn(t *testing.T) {
+func TestReadIntervalOnDateColumn(t *testing.T) {
 	ctx := context.Background()
 	src := NewSQLiteSource()
 	uri := "sqlite:///" + filepath.Join(t.TempDir(), "source.db")
@@ -169,7 +169,8 @@ func TestReadIncludesIntervalStartForDateColumn(t *testing.T) {
 			(2, '2024-01-02'),
 			(3, '2024-01-03'),
 			(4, '2024-01-03 00:00:00'),
-			(5, '2024-01-04');
+			(5, '2024-01-03 12:00:00'),
+			(6, '2024-01-04');
 	`)
 	require.NoError(t, err)
 
@@ -178,20 +179,32 @@ func TestReadIncludesIntervalStartForDateColumn(t *testing.T) {
 
 	start := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
 	end := time.Date(2024, 1, 3, 0, 0, 0, 0, time.UTC)
-	records, err := table.Read(ctx, source.ReadOptions{
-		IncrementalKey: "day",
-		IntervalStart:  &start,
-		IntervalEnd:    &end,
-	})
-	require.NoError(t, err)
-
-	var ids []int64
-	for result := range records {
-		require.NoError(t, result.Err)
-		ids = append(ids, result.Batch.Column(0).(*array.Int64).Int64Values()...)
-		result.Batch.Release()
+	tests := []struct {
+		name string
+		opts source.ReadOptions
+	}{
+		{name: "incremental key only"},
+		{name: "partitioned by the incremental key", opts: source.ReadOptions{ExtractPartitionBy: "day", ExtractPartitionInterval: 24 * time.Hour}},
+		{name: "partitioned by another column", opts: source.ReadOptions{ExtractPartitionBy: "id", ExtractPartitionNumericInterval: 2}},
 	}
-	assert.Equal(t, []int64{2, 3, 4}, ids)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := tt.opts
+			opts.IncrementalKey = "day"
+			opts.IntervalStart = &start
+			opts.IntervalEnd = &end
+			records, err := table.Read(ctx, opts)
+			require.NoError(t, err)
+
+			var ids []int64
+			for result := range records {
+				require.NoError(t, result.Err)
+				ids = append(ids, result.Batch.Column(0).(*array.Int64).Int64Values()...)
+				result.Batch.Release()
+			}
+			assert.ElementsMatch(t, []int64{2, 3, 4, 5}, ids)
+		})
+	}
 }
 
 func TestCustomQueryExtractPartitioning(t *testing.T) {
