@@ -283,6 +283,14 @@ func TestTrinoWidensIcebergColumns(t *testing.T) {
 			require.ErrorContains(t, err, wantErr)
 			require.Equal(t, "integer", table.typeOf(t, ctx, "v"))
 
+			if strategy == config.StrategySCD2 {
+				note := arrow.Field{Name: "note", Type: arrow.BinaryTypes.String, Nullable: true}
+				err := table.load(t, ctx, `[{"id":1,"v":1,"note":"new"},{"id":2,"v":2,"note":null}]`, smallV, note)
+				require.ErrorContains(t, err, `cannot add column "note"`)
+				require.ErrorContains(t, err, wantErr)
+				require.Empty(t, table.typeOf(t, ctx, "note"))
+			}
+
 			table.strategy, table.contract = config.StrategySCD2, ""
 			require.Equal(t, []string{"1 1", "2 2"}, table.values(t, ctx, "v"))
 			require.NoError(t, table.load(t, ctx, `[{"id":1,"v":1},{"id":2,"v":5000000000}]`, bigV))
