@@ -9,7 +9,7 @@ import (
 )
 
 var (
-	numericPrecisionRegex = regexp.MustCompile(`(?i)(?:numeric|bignumeric|decimal(?:256)?)\((\d+)(?:,\s*(\d+))?\)`)
+	numericPrecisionRegex = regexp.MustCompile(`(?i)^(?:numeric|bignumeric|decimal(?:256)?)\((\d+)(?:,\s*(\d+))?\)$`)
 	arrayTypeRegex        = regexp.MustCompile(`(?i)^ARRAY<(.+)>$`)
 	structTypeRegex       = regexp.MustCompile(`(?i)^STRUCT<.+>$`)
 )
