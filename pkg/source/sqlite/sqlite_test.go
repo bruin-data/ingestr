@@ -258,6 +258,54 @@ func TestCustomQueryExtractPartitioning(t *testing.T) {
 	assert.Equal(t, int64(4), rowCount)
 }
 
+func TestCustomQueryExtractPartitioningOnDateColumn(t *testing.T) {
+	ctx := context.Background()
+	src := NewSQLiteSource()
+	uri := "sqlite:///" + filepath.Join(t.TempDir(), "source.db")
+	require.NoError(t, src.Connect(ctx, uri))
+	t.Cleanup(func() { require.NoError(t, src.Close(ctx)) })
+
+	_, err := src.db.ExecContext(ctx, `
+		CREATE TABLE orders (id INTEGER, day DATE);
+		INSERT INTO orders VALUES
+			(1, '2024-01-01'),
+			(2, '2024-01-02'),
+			(3, '2024-01-03'),
+			(4, '2024-01-03 00:00:00'),
+			(5, '2024-01-03 12:00:00'),
+			(6, '2024-01-04');
+	`)
+	require.NoError(t, err)
+
+	table, err := src.GetTable(ctx, source.TableRequest{
+		Name:           "query:SELECT id, day FROM orders",
+		IncrementalKey: "day",
+	})
+	require.NoError(t, err)
+
+	start := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2024, 1, 3, 0, 0, 0, 0, time.UTC)
+	opts := source.ReadOptions{
+		IncrementalKey:           "day",
+		IntervalStart:            &start,
+		IntervalEnd:              &end,
+		ExtractPartitionBy:       "day",
+		ExtractPartitionInterval: 24 * time.Hour,
+	}
+	opts.Schema, err = table.(source.ReadSchemaProvider).GetReadSchema(ctx, opts)
+	require.NoError(t, err)
+
+	records, err := table.Read(ctx, opts)
+	require.NoError(t, err)
+	var ids []int64
+	for result := range records {
+		require.NoError(t, result.Err)
+		ids = append(ids, result.Batch.Column(0).(*array.Int64).Int64Values()...)
+		result.Batch.Release()
+	}
+	assert.ElementsMatch(t, []int64{2, 3, 4, 5}, ids)
+}
+
 func TestReadRespectsMaxBatchBytes(t *testing.T) {
 	ctx := context.Background()
 	src := NewSQLiteSource()

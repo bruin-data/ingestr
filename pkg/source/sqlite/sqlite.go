@@ -71,10 +71,11 @@ func (s *SQLiteSource) GetTable(ctx context.Context, req source.TableRequest) (s
 
 	if _, ok := source.IsCustomQuery(req.Name); ok {
 		return source.PartitionedCustomQueryTable(req, s.ExecuteCustomQuery, source.PartitionedCustomQueryOptions{
-			QuoteIdentifier: quoteIdentifier,
-			FormatTime:      source.NativeSQLTimeFormat,
-			GetSchema:       s.getCustomQuerySchema,
-			DiscoverBounds:  s.discoverCustomQueryExtractPartitionBounds,
+			QuoteIdentifier:            quoteIdentifier,
+			FormatTime:                 source.NativeSQLTimeFormat,
+			GetSchema:                  s.getCustomQuerySchema,
+			DiscoverBounds:             s.discoverCustomQueryExtractPartitionBounds,
+			ExtractPartitionConditions: extractPartitionConditions,
 		})
 	}
 
@@ -239,7 +240,7 @@ func (s *SQLiteSource) readQuery(ctx context.Context, table string, columns []sc
 func (s *SQLiteSource) discoverExtractPartitionBounds(ctx context.Context, table string, opts source.ReadOptions) (source.ExtractPartitionBounds, error) {
 	partition := quoteIdentifier(opts.ExtractPartitionBy)
 	query := fmt.Sprintf("SELECT MIN(%s), MAX(%s), COUNT(*), COUNT(%s) FROM %s", partition, partition, partition, quoteIdentifier(extractTableName(table)))
-	if conditions := temporalRangeConditions(opts.IncrementalKey, opts.IncrementalKeyDataType, opts.IntervalStart, opts.IntervalEnd, "<="); len(conditions) > 0 {
+	if conditions := temporalRangeConditions(opts.IncrementalKey, opts.IncrementalKeyDataType, opts.IntervalStart, opts.IntervalEnd, "<=", quoteIdentifier); len(conditions) > 0 {
 		query += " WHERE " + strings.Join(conditions, " AND ")
 	}
 
@@ -373,8 +374,8 @@ func buildSelectQuery(table string, columns []schema.Column, opts source.ReadOpt
 
 	query := fmt.Sprintf("SELECT %s FROM %s", strings.Join(colNames, ", "), quoteIdentifier(extractTableName(table)))
 
-	conditions := temporalRangeConditions(opts.IncrementalKey, opts.IncrementalKeyDataType, opts.IntervalStart, opts.IntervalEnd, "<=")
-	conditions = append(conditions, extractPartitionConditions(opts)...)
+	conditions := temporalRangeConditions(opts.IncrementalKey, opts.IncrementalKeyDataType, opts.IntervalStart, opts.IntervalEnd, "<=", quoteIdentifier)
+	conditions = append(conditions, extractPartitionConditions(opts, quoteIdentifier)...)
 
 	if len(conditions) > 0 {
 		query += " WHERE " + strings.Join(conditions, " AND ")
@@ -389,22 +390,22 @@ func buildSelectQuery(table string, columns []schema.Column, opts source.ReadOpt
 
 // SQLite compares DATE values as text, which may carry a time part, so DATE
 // bounds are date-only and an inclusive end becomes "before the next day".
-func temporalRangeConditions(column string, dataType schema.DataType, start, end *time.Time, endOperator string) []string {
+func temporalRangeConditions(column string, dataType schema.DataType, start, end *time.Time, endOperator string, quote func(string) string) []string {
 	if dataType != schema.TypeDate {
-		return source.SQLTemporalRangeConditions(column, dataType, start, end, endOperator, quoteIdentifier, source.NativeSQLTimeFormat)
+		return source.SQLTemporalRangeConditions(column, dataType, start, end, endOperator, quote, source.NativeSQLTimeFormat)
 	}
 	if end != nil && endOperator == "<=" {
 		nextDay := end.AddDate(0, 0, 1)
 		end, endOperator = &nextDay, "<"
 	}
-	return source.SQLDateRangeConditions(column, start, end, endOperator, quoteIdentifier)
+	return source.SQLDateRangeConditions(column, start, end, endOperator, quote)
 }
 
-func extractPartitionConditions(opts source.ReadOptions) []string {
+func extractPartitionConditions(opts source.ReadOptions, quote func(string) string) []string {
 	if opts.ExtractPartitionBy == "" || opts.ExtractPartitionIsNull || opts.ExtractPartitionKind == source.ExtractPartitionKindNumeric {
-		return source.SQLExtractPartitionConditions(opts, quoteIdentifier, source.NativeSQLTimeFormat)
+		return source.SQLExtractPartitionConditions(opts, quote, source.NativeSQLTimeFormat)
 	}
-	return temporalRangeConditions(opts.ExtractPartitionBy, opts.ExtractPartitionDataType, opts.ExtractPartitionStart, opts.ExtractPartitionEnd, opts.ExtractPartitionEndOperator())
+	return temporalRangeConditions(opts.ExtractPartitionBy, opts.ExtractPartitionDataType, opts.ExtractPartitionStart, opts.ExtractPartitionEnd, opts.ExtractPartitionEndOperator(), quote)
 }
 
 func rowsToArrowRecordBatch(rows *sql.Rows, arrowSchema *arrow.Schema, columns []schema.Column, batchSize int, maxBatchBytes int64) (arrow.RecordBatch, int64, error) {

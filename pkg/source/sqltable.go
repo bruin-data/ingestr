@@ -152,6 +152,9 @@ type PartitionedCustomQueryOptions struct {
 	// ValidatePartitionColumn rejects partition columns the source cannot
 	// filter on, before any partition is read.
 	ValidatePartitionColumn func(col schema.Column) error
+	// ExtractPartitionConditions replaces SQLExtractPartitionConditions for
+	// sources whose partition filters need different SQL.
+	ExtractPartitionConditions func(opts ReadOptions, quote func(string) string) []string
 }
 
 // PartitionedCustomQueryTable builds a custom query table whose result set can
@@ -180,6 +183,12 @@ func PartitionedCustomQueryTable(
 		return query, nil
 	}
 	aliasAS := !partitioning.OmitAliasAS
+	partitionConditions := partitioning.ExtractPartitionConditions
+	if partitionConditions == nil {
+		partitionConditions = func(opts ReadOptions, quote func(string) string) []string {
+			return SQLExtractPartitionConditions(opts, quote, partitioning.FormatTime)
+		}
+	}
 
 	return &DynamicSourceTable{
 		TableName:                        CustomQueryTableName,
@@ -208,7 +217,7 @@ func PartitionedCustomQueryTable(
 			}
 
 			read := func(ctx context.Context, readOpts ReadOptions) (<-chan RecordBatchResult, error) {
-				windowQuery := sqlCustomQuerySelectQuery(query, readOpts, partitioning.QuoteIdentifier, partitioning.FormatTime, aliasAS)
+				windowQuery := sqlCustomQuerySelectQuery(query, readOpts, partitioning.QuoteIdentifier, partitionConditions, aliasAS)
 				return executeFn(ctx, windowQuery, readOpts)
 			}
 			discover := func(ctx context.Context, readOpts ReadOptions) (ExtractPartitionBounds, error) {
