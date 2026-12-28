@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -64,7 +65,39 @@ func TestMain(m *testing.M) {
 		_, _ = os.Stderr.WriteString("skipping clickhouse destination integration tests: Docker provider is not available/healthy\n")
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	if sharedClickHouse.container != nil {
+		_ = sharedClickHouse.container.Terminate(ctx, testcontainers.StopTimeout(0))
+	}
+	os.Exit(code)
+}
+
+var sharedClickHouse struct {
+	sync.Once
+	container testcontainers.Container
+	uri       string
+	err       error
+}
+
+// These tests run serially and use fixed staging and warehouse names. Reset the
+// databases between tests rather than restarting the server for each fixture.
+func clickHouseURI(t *testing.T) string {
+	t.Helper()
+	s := &sharedClickHouse
+	s.Do(func() {
+		s.container, s.uri, s.err = startClickHouseContainer(context.Background())
+	})
+	require.NoError(t, s.err)
+	opts, err := clickhouse.ParseDSN(s.uri)
+	require.NoError(t, err)
+	opts.Auth.Database = "default"
+	db := clickhouse.OpenDB(opts)
+	defer func() { _ = db.Close() }()
+	for _, name := range []string{clickhouseDB, "warehouse", "_bruin_staging"} {
+		execCH(t, db, t.Context(), "DROP DATABASE IF EXISTS "+name)
+	}
+	execCH(t, db, t.Context(), "CREATE DATABASE "+clickhouseDB)
+	return s.uri
 }
 
 func startClickHouseContainer(ctx context.Context) (testcontainers.Container, string, error) {
@@ -109,11 +142,7 @@ func TestClickHouseDestination_Replace(t *testing.T) {
 
 	ctx := context.Background()
 
-	container, uri, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	uri := clickHouseURI(t)
 
 	sourceTable := fmt.Sprintf("source_replace_%d", time.Now().UnixNano())
 	setupClickHouseSourceTable(t, ctx, uri, sourceTable, 10)
@@ -142,11 +171,7 @@ func TestClickHouseDestination_Append(t *testing.T) {
 
 	ctx := context.Background()
 
-	container, uri, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	uri := clickHouseURI(t)
 
 	sourceTable := fmt.Sprintf("source_append_%d", time.Now().UnixNano())
 	setupClickHouseSourceTable(t, ctx, uri, sourceTable, 5)
@@ -178,11 +203,7 @@ func TestClickHouseDestination_Merge(t *testing.T) {
 
 	ctx := context.Background()
 
-	container, uri, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	uri := clickHouseURI(t)
 
 	sourceTable := fmt.Sprintf("source_merge_%d", time.Now().UnixNano())
 	setupClickHouseSourceTable(t, ctx, uri, sourceTable, 5)
@@ -229,11 +250,7 @@ func TestClickHouseDestination_DeleteInsert(t *testing.T) {
 
 	ctx := context.Background()
 
-	container, uri, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	uri := clickHouseURI(t)
 
 	targetTable := fmt.Sprintf("%s.dest_delete_insert_%d", clickhouseDB, time.Now().UnixNano())
 	stagingTable := fmt.Sprintf("%s.staging_delete_insert_%d", clickhouseDB, time.Now().UnixNano())
@@ -285,11 +302,7 @@ func TestClickHouseDestination_MergeDecimalTwice(t *testing.T) {
 
 	ctx := context.Background()
 
-	container, uri, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	uri := clickHouseURI(t)
 
 	sourceTable := fmt.Sprintf("source_decimal_%d", time.Now().UnixNano())
 	createClickHouseDecimalTable(t, ctx, uri, sourceTable)
@@ -317,11 +330,7 @@ func TestClickHouseDestination_GetTableSchemaDecimalAndArray(t *testing.T) {
 
 	ctx := context.Background()
 
-	container, uri, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	uri := clickHouseURI(t)
 
 	table := fmt.Sprintf("%s.dest_schema_%d", clickhouseDB, time.Now().UnixNano())
 	defer cleanupClickHouseTable(ctx, uri, table)
@@ -382,11 +391,7 @@ func TestClickHouseDestination_GetTableSchemaMissingTableReturnsNil(t *testing.T
 
 	ctx := context.Background()
 
-	container, uri, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	uri := clickHouseURI(t)
 
 	dest := chdest.NewClickHouseDestination()
 	require.NoError(t, dest.Connect(ctx, uri))
@@ -535,10 +540,7 @@ func TestClickHouseDestination_SCD2NullTransitions(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
-	ctx := t.Context()
-	container, uri, err := startClickHouseContainer(ctx)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = container.Terminate(context.Background()) })
+	uri := clickHouseURI(t)
 
 	for _, joinUseNulls := range []int{0, 1} {
 		t.Run(fmt.Sprintf("join_use_nulls=%d", joinUseNulls), func(t *testing.T) {
@@ -603,11 +605,7 @@ func TestClickHouseDestination_ArraysKeepNullElements(t *testing.T) {
 		t.Skip("skipping integration test in short mode")
 	}
 	ctx := context.Background()
-	container, uri, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	uri := clickHouseURI(t)
 
 	table := fmt.Sprintf("%s.dest_arrays_%d", clickhouseDB, time.Now().UnixNano())
 	defer cleanupClickHouseTable(ctx, uri, table)
@@ -686,11 +684,7 @@ func TestClickHouseDestination_CDC(t *testing.T) {
 		t.Skip("skipping integration test in short mode")
 	}
 	ctx := context.Background()
-	container, uri, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	uri := clickHouseURI(t)
 
 	dest := chdest.NewClickHouseDestination()
 	require.NoError(t, dest.Connect(ctx, uri))
@@ -1147,11 +1141,7 @@ func TestClickHouseDestination_CDC_FencingAndLease(t *testing.T) {
 		t.Skip("skipping integration test in short mode")
 	}
 	ctx := context.Background()
-	container, uri, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	uri := clickHouseURI(t)
 
 	opts, err := clickhouse.ParseDSN(uri)
 	require.NoError(t, err)
@@ -1916,11 +1906,7 @@ func TestClickHouseDestination_PostgresCDC_EndToEnd(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	chContainer, chURI, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = chContainer.Terminate(ctx) })
+	chURI := clickHouseURI(t)
 
 	pgContainer, pgURI := startPostgresCDCContainerForClickHouse(t, ctx)
 	t.Cleanup(func() { _ = pgContainer.Terminate(ctx) })
@@ -2146,11 +2132,7 @@ func TestClickHouseDestination_MySQLCDC_EndToEnd(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	chContainer, chURI, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = chContainer.Terminate(ctx) })
+	chURI := clickHouseURI(t)
 
 	mysqlContainer, mysqlURI := startMySQLCDCContainerForClickHouse(t, ctx)
 	t.Cleanup(func() { _ = mysqlContainer.Terminate(ctx) })
@@ -2316,11 +2298,7 @@ func TestClickHouseDestination_BackslashIdentifiersAndCDCAppendEngine(t *testing
 		t.Skip("skipping integration test in short mode")
 	}
 	ctx := context.Background()
-	container, uri, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	uri := clickHouseURI(t)
 
 	dest := chdest.NewClickHouseDestination()
 	require.NoError(t, dest.Connect(ctx, uri))
@@ -2474,11 +2452,7 @@ func TestClickHouseDestination_HardDeleteFullRefreshPurgesCatchUpDeletes(t *test
 		t.Skip("skipping integration test in short mode")
 	}
 	ctx := context.Background()
-	container, uri, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	uri := clickHouseURI(t)
 
 	dest := chdest.NewClickHouseDestination()
 	require.NoError(t, dest.Connect(ctx, uri))
@@ -2575,11 +2549,7 @@ func TestClickHouseDestination_ReplaceStagingKeysCollapseVersions(t *testing.T) 
 		t.Skip("skipping integration test in short mode")
 	}
 	ctx := context.Background()
-	container, uri, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	uri := clickHouseURI(t)
 
 	dest := chdest.NewClickHouseDestination()
 	require.NoError(t, dest.Connect(ctx, uri))
@@ -2658,11 +2628,7 @@ func TestClickHouseDestination_PostgresCDC_ManagedAppendFenced(t *testing.T) {
 		t.Skip("skipping integration test in short mode")
 	}
 	ctx := context.Background()
-	chContainer, chURI, err := startClickHouseContainer(ctx)
-	if err != nil {
-		t.Skipf("failed to start ClickHouse container: %v", err)
-	}
-	t.Cleanup(func() { _ = chContainer.Terminate(ctx) })
+	chURI := clickHouseURI(t)
 	pgContainer, pgURI := startPostgresCDCContainerForClickHouse(t, ctx)
 	t.Cleanup(func() { _ = pgContainer.Terminate(ctx) })
 	pool, err := pgxpool.New(ctx, pgURI)
