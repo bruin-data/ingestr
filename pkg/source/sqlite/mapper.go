@@ -41,7 +41,7 @@ func MapSQLiteToDataType(sqliteType string) (schema.DataType, int, int) {
 	case "REAL", "DOUBLE", "DOUBLE PRECISION", "FLOAT":
 		return schema.TypeFloat64, 0, 0
 	case "DECIMAL", "NUMERIC":
-		return schema.TypeDecimal, 0, 0
+		return schema.TypeDecimal, 38, 9
 	case "TEXT", "VARCHAR", "CHARACTER", "CHAR", "VARYING CHARACTER",
 		"NATIVE CHARACTER", "NCHAR", "NVARCHAR", "CLOB":
 		return schema.TypeString, 0, 0
