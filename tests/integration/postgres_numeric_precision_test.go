@@ -458,6 +458,51 @@ func TestPostgresNumericPrecision(t *testing.T) {
 		assert.Equal(t, 2, same, "cdc multiple tables")
 	})
 
+	t.Run("rows stored in an unbounded Postgres column", func(t *testing.T) {
+		exec(t, `CREATE TABLE stored_src (id int PRIMARY KEY, v numeric(10,2), n bigint); INSERT INTO stored_src VALUES (1, 1.50, 7)`)
+		for _, strategy := range []config.IncrementalStrategy{config.StrategyAppend, config.StrategyMerge, config.StrategyDeleteInsert} {
+			t.Run(string(strategy), func(t *testing.T) {
+				exec(t, `DROP TABLE IF EXISTS stored_dst; CREATE TABLE stored_dst (id int PRIMARY KEY, v numeric, n numeric);
+					INSERT INTO stored_dst VALUES (0, 0.1234567890123, 0.1234567890123)`)
+				require.NoError(t, load(t, "", "public.stored_src", "", func(cfg *config.IngestConfig) {
+					cfg.DestURI, cfg.DestTable = sourceURI, "public.stored_dst"
+					cfg.IncrementalStrategy, cfg.PrimaryKeys, cfg.IncrementalKey = strategy, []string{"id"}, "id"
+				}))
+				var rows, types string
+				require.NoError(t, pool.QueryRow(ctx, `SELECT string_agg(concat_ws(' ', id, v, n), ', ' ORDER BY id) FROM stored_dst`).Scan(&rows))
+				require.NoError(t, pool.QueryRow(ctx, `SELECT string_agg(format_type(atttypid, atttypmod), ', ' ORDER BY attnum) FROM pg_attribute
+					WHERE attrelid = 'stored_dst'::regclass AND attname IN ('v', 'n')`).Scan(&types))
+				assert.Equal(t, "0 0.1234567890123 0.1234567890123, 1 1.50 7", rows)
+				assert.Equal(t, "numeric, numeric", types)
+			})
+		}
+	})
+
+	t.Run("values above the declared precision into an unbounded Postgres column", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "wide.duckdb")
+		db := openDuckDBForTest(t, path)
+		_, err := db.Exec(`CREATE TABLE wide AS
+			SELECT 1 AS id, 1234567890.12::DOUBLE AS f, 1234.567::DECIMAL(12,3) AS d, 123456::BIGINT AS n, 170141183460469231731687303715884105727::HUGEINT AS h
+			UNION ALL SELECT 2, -1234567890.12, -1234.567, -123456, -170141183460469231731687303715884105727`)
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+		for _, strategy := range []config.IncrementalStrategy{config.StrategyAppend, config.StrategyMerge, config.StrategyDeleteInsert} {
+			t.Run(string(strategy), func(t *testing.T) {
+				exec(t, `DROP TABLE IF EXISTS wide_dst; CREATE TABLE wide_dst (id int PRIMARY KEY, f numeric, d numeric, n numeric, h numeric)`)
+				require.NoError(t, load(t, "", "main.wide", "f:decimal(10,2),d:decimal(5,2),n:decimal(5,2)", func(cfg *config.IngestConfig) {
+					cfg.SourceURI, cfg.DestURI, cfg.DestTable = "duckdb:///"+path, sourceURI, "public.wide_dst"
+					cfg.IncrementalStrategy, cfg.PrimaryKeys, cfg.IncrementalKey = strategy, []string{"id"}, "id"
+				}))
+				var rows []string
+				require.NoError(t, pool.QueryRow(ctx, `SELECT array_agg(concat_ws(' ', f, d, n, h) ORDER BY id) FROM wide_dst`).Scan(&rows))
+				assert.Equal(t, []string{
+					"1234567890.12 1234.56 123456.00 170141183460469231731687303715884105727",
+					"-1234567890.12 -1234.56 -123456.00 -170141183460469231731687303715884105727",
+				}, rows)
+			})
+		}
+	})
+
 	t.Run("cdc snapshot of a declared NaN", func(t *testing.T) {
 		freeSlots(t)
 		exec(t, `CREATE TABLE cdc_nan (id int PRIMARY KEY, v numeric(10,2)); INSERT INTO cdc_nan VALUES (1, 'NaN'), (2, 19.90);
