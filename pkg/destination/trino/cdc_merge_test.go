@@ -88,7 +88,7 @@ func TestBuildCDCMergeSQL_HardDelete(t *testing.T) {
 		CDCHardDelete:        true,
 	}, []bool{true, false}, map[string]bool{"payload": true}, "")
 
-	const on = ` ON IF(t."tenant" IS NULL, ARRAY[], ARRAY[t."tenant"]) = IF(s."tenant" IS NULL, ARRAY[], ARRAY[s."tenant"]) AND t."tenant" IS NOT DISTINCT FROM s."tenant" AND t."id" = s."id"`
+	const on = ` ON IF(t."tenant" IS NULL, ARRAY[], ARRAY[t."tenant"]) = IF(s."tenant" IS NULL, ARRAY[], ARRAY[s."tenant"]) AND t."id" = s."id"`
 	require.Equal(t, 1, strings.Count(strings.ReplaceAll(got, "\n", " "), on))
 	require.Contains(t, got, `GROUP BY "tenant", "id"`)
 	require.Contains(t, got, "WHEN MATCHED AND (t.\"tenant\" = 'acme') AND s.\"_cdc_deleted\" = true AND (t.\"_cdc_lsn\" IS NULL OR s.\"_cdc_lsn\" >= t.\"_cdc_lsn\") THEN\n  DELETE")

@@ -2,6 +2,7 @@ package trino
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -16,7 +17,7 @@ func expectStagedNullKeyCheck(mock sqlmock.Sqlmock) {
 }
 
 func TestMergeExpectedSQL(t *testing.T) {
-	const nullSafeID = `IF(t."key""id" IS NULL, ARRAY[], ARRAY[t."key""id"]) = IF(s."key""id" IS NULL, ARRAY[], ARRAY[s."key""id"]) AND t."key""id" IS NOT DISTINCT FROM s."key""id"`
+	const nullSafeID = `IF(t."key""id" IS NULL, ARRAY[], ARRAY[t."key""id"]) = IF(s."key""id" IS NULL, ARRAY[], ARRAY[s."key""id"])`
 	for _, tt := range []struct {
 		name   string
 		idNull bool
@@ -43,6 +44,31 @@ WHEN NOT MATCHED THEN INSERT ("tenant", "key""id", "value") VALUES (s."tenant", 
 				IncrementalPredicate: `t."value" > 10 OR t."value" IS NULL`,
 			}))
 			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestMergeKeyCondition(t *testing.T) {
+	array := func(col string) string {
+		return fmt.Sprintf("IF(t.%[1]s IS NULL, ARRAY[], ARRAY[t.%[1]s]) = IF(s.%[1]s IS NULL, ARRAY[], ARRAY[s.%[1]s])", col)
+	}
+	for _, tt := range []struct {
+		name      string
+		keys      []string
+		nullable  []bool
+		predicate string
+		want      string
+	}{
+		{"no NULLs", []string{"a", "b"}, []bool{false, false}, "", `t."a" = s."a" AND t."b" = s."b"`},
+		{"no NULLs with a predicate", []string{"a"}, []bool{false}, "t.d > 1", `t."a" = s."a" AND (t.d > 1)`},
+		{"single key", []string{"a"}, []bool{true}, "", array(`"a"`) + ` AND t."a" IS NOT DISTINCT FROM s."a"`},
+		{"single key with a predicate", []string{"a"}, []bool{true}, "t.d >= s.d", array(`"a"`) + ` AND (t.d >= s.d)`},
+		{"one of two keys", []string{"a", "b"}, []bool{true, false}, "", array(`"a"`) + ` AND t."b" = s."b"`},
+		{"both keys", []string{"a", "b"}, []bool{true, true}, "", array(`"a"`) + ` AND t."a" IS NOT DISTINCT FROM s."a" AND ` + array(`"b"`)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := mergeKeyCondition(tt.keys, tt.nullable, tt.predicate)
+			require.Equal(t, tt.want, got)
 		})
 	}
 }

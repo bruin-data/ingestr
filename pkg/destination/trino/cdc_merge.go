@@ -150,12 +150,9 @@ func (d *TrinoDestination) buildCDCMergeSQL(opts destination.MergeOptions, nullK
 	destColumns := destination.DestinationColumns(opts.Columns)
 
 	pkMap := make(map[string]bool, len(opts.PrimaryKeys))
-	onConditions := make([]string, len(opts.PrimaryKeys))
-	for i, pk := range opts.PrimaryKeys {
+	for _, pk := range opts.PrimaryKeys {
 		pkMap[strings.ToLower(pk)] = true
-		onConditions[i] = mergeKeyCondition(quoteIdentifier(pk), nullKeys[i])
 	}
-	onCondition := strings.Join(onConditions, " AND ")
 
 	lsnCol := quoteIdentifier(destination.CDCLSNColumn)
 	deletedCol := quoteIdentifier(destination.CDCDeletedColumn)
@@ -202,7 +199,7 @@ func (d *TrinoDestination) buildCDCMergeSQL(opts destination.MergeOptions, nullK
 	}
 
 	var sqlBuilder strings.Builder
-	fmt.Fprintf(&sqlBuilder, "MERGE INTO %s AS t\nUSING %s AS s\nON %s\n", targetFQN, latestChanges, onCondition)
+	fmt.Fprintf(&sqlBuilder, "MERGE INTO %s AS t\nUSING %s AS s\nON %s\n", targetFQN, latestChanges, mergeKeyCondition(opts.PrimaryKeys, nullKeys, ""))
 
 	if opts.CDCHardDelete {
 		fmt.Fprintf(
