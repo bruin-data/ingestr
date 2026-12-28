@@ -117,7 +117,11 @@ func extractValue(col arrow.Array, idx int) interface{} {
 	case *array.LargeString:
 		return arr.Value(idx)
 	case *array.Timestamp:
-		return arr.Value(idx).ToTime(arrow.Microsecond)
+		dt, ok := arr.DataType().(*arrow.TimestampType)
+		if !ok {
+			return nil
+		}
+		return arr.Value(idx).ToTime(dt.Unit)
 	case *array.Date32:
 		return arr.Value(idx).ToTime()
 	case *array.Date64:
