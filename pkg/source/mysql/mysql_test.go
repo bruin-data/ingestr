@@ -430,3 +430,33 @@ func TestRowsToArrowRecordBatchReturnsErrorAfterFullBatch(t *testing.T) {
 		t.Fatalf("second batch = %v, %d rows, want nil, 0", record, count)
 	}
 }
+
+func TestRowsToArrowRecordBatchRejectsOutOfRangeTime(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	mock.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRows([]string{"id", "elapsed"}).
+		AddRow(int64(1), []byte("10:00:00")).AddRow(int64(2), []byte("838:59:59")))
+
+	rows, err := db.QueryContext(t.Context(), "SELECT id, elapsed FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	columns := []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64},
+		{Name: "elapsed", DataType: schema.TypeTime, Nullable: true},
+	}
+	record, _, err := rowsToArrowRecordBatch(rows, buildArrowSchema(columns), columns, 10, 0)
+	if err == nil {
+		record.Release()
+		t.Fatal("expected an error for TIME 838:59:59, got none")
+	}
+	if !strings.Contains(err.Error(), "elapsed") {
+		t.Fatalf("error %q does not name the column", err)
+	}
+}
