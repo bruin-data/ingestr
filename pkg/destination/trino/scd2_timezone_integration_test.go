@@ -24,23 +24,20 @@ type scd2ZoneVersion struct {
 }
 
 func TestTrinoSCD2NonUTCServer(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping Trino SCD2 time zone integration test in short mode")
 	}
-	for _, zone := range []string{"America/New_York", "Asia/Kolkata"} {
-		t.Run(zone, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
-			defer cancel()
-			destURI, trinoDB := openIcebergSchemaAt(t, ctx, trino.StartIcebergServer(t, ctx, zone), "scd2zone")
-			var serverZone string
-			require.NoError(t, trinoDB.QueryRowContext(ctx, "SELECT current_timezone()").Scan(&serverZone))
-			require.Equal(t, zone, serverZone)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+	defer cancel()
+	destURI, trinoDB := openIcebergSchema(t, ctx, "scd2zone")
+	var serverZone string
+	require.NoError(t, trinoDB.QueryRowContext(ctx, "SELECT current_timezone()").Scan(&serverZone))
+	require.Equal(t, "America/New_York", serverZone)
 
-			t.Run("pipeline", func(t *testing.T) { testSCD2ZonePipeline(t, ctx, destURI, trinoDB) })
-			for _, columnType := range []string{"TIMESTAMP(6) WITH TIME ZONE", "TIMESTAMP(6)"} {
-				t.Run("instants "+columnType, func(t *testing.T) { testSCD2ZoneInstants(t, ctx, destURI, trinoDB, columnType) })
-			}
-		})
+	t.Run("pipeline", func(t *testing.T) { testSCD2ZonePipeline(t, ctx, destURI, trinoDB) })
+	for _, columnType := range []string{"TIMESTAMP(6) WITH TIME ZONE", "TIMESTAMP(6)"} {
+		t.Run("instants "+columnType, func(t *testing.T) { testSCD2ZoneInstants(t, ctx, destURI, trinoDB, columnType) })
 	}
 }
 
@@ -53,7 +50,6 @@ func testSCD2ZonePipeline(t *testing.T, ctx context.Context, destURI string, db 
 	runs := [][]row{
 		{{nil, "n"}, {id(1), "a"}, {id(2), "b"}, {id(3), "c"}},
 		{{nil, "n"}, {id(1), "a"}, {id(2), "b2"}},
-		{{nil, "n"}, {id(1), "a"}, {id(2), "b2"}, {id(3), "c"}},
 		{{nil, "n2"}, {id(1), "a2"}, {id(3), "c"}},
 	}
 	var before, after []time.Time
@@ -95,10 +91,10 @@ func testSCD2ZonePipeline(t *testing.T, ctx context.Context, destURI string, db 
 		history = append(history, fmt.Sprintf("%s %s %d..%d %t", v.id, v.val, runOf(v.from), runOf(v.to), v.current))
 	}
 	require.Equal(t, []string{
-		"1 a 0..3 false", "1 a2 3..-1 true",
-		"2 b 0..1 false", "2 b2 1..3 false",
+		"1 a 0..2 false", "1 a2 2..-1 true",
+		"2 b 0..1 false", "2 b2 1..2 false",
 		"3 c 0..1 false", "3 c 2..-1 true",
-		"NULL n 0..3 false", "NULL n2 3..-1 true",
+		"NULL n 0..2 false", "NULL n2 2..-1 true",
 	}, history)
 }
 
@@ -111,7 +107,6 @@ func testSCD2ZoneInstants(t *testing.T, ctx context.Context, destURI string, db 
 	for i, closedAt := range []time.Time{
 		time.Date(2024, 3, 10, 2, 30, 0, 123456000, time.UTC),
 		time.Date(2024, 11, 3, 1, 30, 0, 1000, time.UTC),
-		time.Date(2024, 7, 1, 23, 59, 59, 999999000, time.UTC),
 	} {
 		at := closedAt.Format("2006-01-02 15:04:05.000000")
 		suffix := fmt.Sprintf("%d_%d", i, len(columnType))

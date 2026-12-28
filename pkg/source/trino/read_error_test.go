@@ -171,6 +171,19 @@ func TestReadReturnsErrorAfterByteLimitedBatch(t *testing.T) {
 	}
 }
 
+func TestReadInvalidDateAtBatchBoundary(t *testing.T) {
+	for _, good := range []int{0, 2} {
+		rows := [][]any{{"2026-02-01"}, {"2026-02-02"}}
+		rows = append(rows[:good], []any{"+10000-01-01"}, []any{"2026-02-04"})
+		src := fakeTrino(t, fakeColumns("date", "d"), rows, finishOK)
+		results, err := src.ExecuteCustomQuery(t.Context(), "SELECT d FROM t", source.ReadOptions{PageSize: 2})
+		require.NoError(t, err)
+		got, err := collectRows(results)
+		require.ErrorContains(t, err, "+10000-01-01")
+		require.Equal(t, int64(good), got)
+	}
+}
+
 func TestReadSucceedsWithoutError(t *testing.T) {
 	for mode, read := range readModes {
 		for _, rowCount := range []int{0, 1, 2, 3, 4, 6} {

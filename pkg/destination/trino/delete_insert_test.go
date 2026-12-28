@@ -112,8 +112,10 @@ func TestIntervalBoundLiteral(t *testing.T) {
 		{int64(math.MinInt64), "bigint", "BIGINT '-9223372036854775808'"},
 		{int64(5), "decimal(10,2)", "BIGINT '5'"},
 		{0.1, "double", "DOUBLE '0.1'"},
+		{1e300, "double", "DOUBLE '1e+300'"},
 		{math.Inf(-1), "real", "DOUBLE '-Infinity'"},
 		{"it's", "varchar", "'it''s'"},
+		{"ğ", "varchar", "'ğ'"},
 		{"6b1f0e4c-0000-0000-0000-000000000001", "uuid", "UUID '6b1f0e4c-0000-0000-0000-000000000001'"},
 	} {
 		got, err := intervalBoundLiteral(tt.bound, tt.trinoType)

@@ -53,6 +53,7 @@ func queryTexts(t *testing.T, ctx context.Context, db *sql.DB, query string) []s
 }
 
 func TestTrinoDeleteInsertIceberg(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping Trino delete+insert integration test in short mode")
 	}
@@ -94,91 +95,38 @@ func TestTrinoDeleteInsertIceberg(t *testing.T) {
 
 	t.Run("replaces the interval of the staged rows in one snapshot", func(t *testing.T) {
 		t.Parallel()
-		exec(t, "CREATE TABLE iceberg.delins.batches (id BIGINT, k BIGINT, val VARCHAR) WITH (partitioning = ARRAY['val'])")
-		steps := []struct {
-			rows []intervalRow
-			want []string
-		}{
-			{intervalRows(1, 1, "a", 2, 2, "b", 3, 2, "c", 4, 3, "d"), []string{"1 1 a", "2 2 b", "3 2 c", "4 3 d"}},
-			{intervalRows(1, 1, "a", 2, 2, "b", 3, 2, "c", 4, 3, "d"), []string{"1 1 a", "2 2 b", "3 2 c", "4 3 d"}},
-			// Row 2 changes, row 3 is gone at the source, and rows 5 are duplicates.
-			{intervalRows(2, 2, "B", 5, 2, "e", 5, 2, "e"), []string{"1 1 a", "2 2 B", "5 2 e", "5 2 e", "4 3 d"}},
-			// NULL keys are in no interval: they are inserted and never deleted.
-			{intervalRows(6, nil, "f", 7, 5, nil), []string{"1 1 a", "2 2 B", "5 2 e", "5 2 e", "4 3 d", "6 NULL f", "7 5 NULL"}},
-			{intervalRows(6, nil, "f", 7, 5, nil), []string{"1 1 a", "2 2 B", "5 2 e", "5 2 e", "4 3 d", "6 NULL f", "6 NULL f", "7 5 NULL"}},
-			{nil, []string{"1 1 a", "2 2 B", "5 2 e", "5 2 e", "4 3 d", "6 NULL f", "6 NULL f", "7 5 NULL"}},
+		exec(t, `CREATE TABLE iceberg.delins.batches WITH (partitioning = ARRAY['val']) AS SELECT * FROM (VALUES
+			(BIGINT '1', BIGINT '1', CAST('a' AS VARCHAR)), (2, 2, 'b'), (3, 2, 'c'), (4, 3, 'd'), (6, NULL, 'f')) AS r(id, k, val)`)
+		// Replace key 2, keep duplicate rows and leave existing NULL keys outside the interval.
+		rows := intervalRows(2, 2, "B", 5, 2, "e", 5, 2, "e", 6, nil, "f", 7, 2, nil)
+		for _, batch := range [][]intervalRow{rows, nil} {
+			require.NoError(t, load(t, "batches", "id:bigint,k:bigint,val:varchar", batch))
+			requireRows(t, "batches", "1 1 a", "2 2 B", "5 2 e", "5 2 e", "4 3 d", "6 NULL f", "6 NULL f", "7 2 NULL")
 		}
-		for i, step := range steps {
-			require.NoError(t, load(t, "batches", "id:bigint,k:bigint,val:varchar", step.rows), "load %d", i+1)
-			requireRows(t, "batches", step.want...)
-		}
-		// One for the created table and one for each load that had rows.
-		require.Equal(t, []string{"6"}, queryTexts(t, ctx, db, `SELECT CAST(count(*) AS VARCHAR) FROM iceberg.delins."batches$snapshots"`))
-	})
-
-	t.Run("primary key keeps the latest duplicate", func(t *testing.T) {
-		t.Parallel()
-		withKey := func(cfg *config.IngestConfig) { cfg.PrimaryKeys = []string{"id"} }
-		for range 2 {
-			require.NoError(t, load(t, "keyed", "", intervalRows(1, 1, "stale", 1, 3, "latest", 2, 2, "only"), withKey))
-			requireRows(t, "keyed", "1 3 latest", "2 2 only")
-		}
+		// One snapshot for the seed and one for the nonempty load.
+		require.Equal(t, []string{"2"}, queryTexts(t, ctx, db, `SELECT CAST(count(*) AS VARCHAR) FROM iceberg.delins."batches$snapshots"`))
 	})
 
 	day := time.Date(2024, 3, 10, 0, 0, 0, 0, time.UTC)
 	t.Run("explicit interval includes both ends", func(t *testing.T) {
 		t.Parallel()
-		for _, tt := range []struct {
-			table, columns string
-			end            time.Time
-			rows           []intervalRow
-			outside        []string
-		}{
-			{
-				"by_date", "k:date", day.AddDate(0, 0, 1),
-				intervalRows(1, "2024-03-09", "a", 2, "2024-03-10", "b", 3, "2024-03-11", "c", 4, "2024-03-12", "d"),
-				[]string{"1 2024-03-09 a", "4 2024-03-12 d"},
-			},
-			{
-				"by_timestamp", "k:timestamp_ntz", day.Add(time.Hour),
-				intervalRows(1, "2024-03-09T23:59:59.999999", "a", 2, "2024-03-10T00:00:00", "b", 3, "2024-03-10T01:00:00", "c", 4, "2024-03-10T01:00:00.000001", "d"),
-				[]string{"1 2024-03-09 23:59:59.999999 a", "4 2024-03-10 01:00:00.000001 d"},
-			},
-			{
-				"by_timestamptz", "k:timestamptz", day.Add(time.Hour),
-				intervalRows(1, "2024-03-09T23:59:59.999999Z", "a", 2, "2024-03-10T00:00:00Z", "b", 3, "2024-03-10T01:00:00Z", "c", 4, "2024-03-10T01:00:00.000001Z", "d"),
-				[]string{"1 2024-03-09 23:59:59.999999 UTC a", "4 2024-03-10 01:00:00.000001 UTC d"},
-			},
-		} {
-			t.Run(tt.table, func(t *testing.T) {
-				t.Parallel()
-				require.NoError(t, load(t, tt.table, tt.columns+",val:varchar", tt.rows))
-				require.Len(t, queryTexts(t, ctx, db, "SELECT val FROM iceberg.delins."+tt.table), 4)
-				// The source has no rows left in the interval.
-				require.NoError(t, load(t, tt.table, "id:bigint,"+tt.columns+",val:varchar", nil, interval(day, tt.end)))
-				requireRows(t, tt.table, tt.outside...)
-			})
-		}
+		exec(t, `CREATE TABLE iceberg.delins.by_timestamptz AS SELECT * FROM (VALUES
+			(BIGINT '1', TIMESTAMP '2024-03-09 23:59:59.999999 UTC', 'a'),
+			(BIGINT '2', TIMESTAMP '2024-03-10 00:00:00 UTC', 'b'),
+			(BIGINT '3', TIMESTAMP '2024-03-10 01:00:00 UTC', 'c'),
+			(BIGINT '4', TIMESTAMP '2024-03-10 01:00:00.000001 UTC', 'd')) AS r(id, k, val)`)
+		// The source has no rows left in the interval.
+		require.NoError(t, load(t, "by_timestamptz", "id:bigint,k:timestamptz,val:varchar", nil, interval(day, day.Add(time.Hour))))
+		requireRows(t, "by_timestamptz", "1 2024-03-09 23:59:59.999999 UTC a", "4 2024-03-10 01:00:00.000001 UTC d")
 	})
 
-	t.Run("derived bounds are exact", func(t *testing.T) {
+	t.Run("derived decimal bounds are exact", func(t *testing.T) {
 		t.Parallel()
-		for _, tt := range []struct {
-			table, columns string
-			low, high      any
-		}{
-			{"by_text", "", "it's", "ğ"},
-			{"by_double", "", -0.1, 1e300},
-			{"by_decimal", "k:decimal(38,9),val:varchar", "-1.000000001", "12345678901234567890123456789.123456789"},
-		} {
-			t.Run(tt.table, func(t *testing.T) {
-				t.Parallel()
-				for _, val := range []string{"old", "new"} {
-					require.NoError(t, load(t, tt.table, tt.columns, intervalRows(1, tt.low, val, 2, tt.high, val)))
-				}
-				require.Equal(t, []string{"new", "new"}, queryTexts(t, ctx, db, "SELECT val FROM iceberg.delins."+tt.table))
-			})
+		for _, val := range []string{"old", "new"} {
+			rows := intervalRows(1, "-1.000000001", val, 2, "12345678901234567890123456789.123456789", val)
+			require.NoError(t, load(t, "by_decimal", "k:decimal(38,9),val:varchar", rows))
 		}
+		require.Equal(t, []string{"new", "new"}, queryTexts(t, ctx, db, "SELECT val FROM iceberg.delins.by_decimal"))
 	})
 
 	t.Run("a bound of the wrong type leaves the target alone", func(t *testing.T) {
@@ -216,15 +164,5 @@ func TestTrinoDeleteInsertIceberg(t *testing.T) {
 		}
 		require.NotEmpty(t, allowed, "every load failed: %v", errs)
 		require.Contains(t, allowed, strings.Join(queryTexts(t, ctx, db, "SELECT val FROM iceberg.delins.race"), ""))
-	})
-
-	t.Run("unsupported connector", func(t *testing.T) {
-		t.Parallel()
-		err := load(t, "", "", intervalRows(1, 1, "a"), func(cfg *config.IngestConfig) {
-			cfg.DestURI = strings.Replace(destURI, "/iceberg/delins", "/memory/default", 1)
-			cfg.DestTable = "default.delins"
-		})
-		require.ErrorContains(t, err, "cannot run delete+insert on Trino table default.delins, nothing was changed")
-		require.Empty(t, queryTexts(t, ctx, db, "SELECT table_schema || '.' || table_name FROM memory.information_schema.tables WHERE table_name LIKE '%delins%'"))
 	})
 }

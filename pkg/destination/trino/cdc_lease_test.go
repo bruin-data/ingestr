@@ -405,6 +405,28 @@ func TestLockWithoutWaiting(t *testing.T) {
 	})
 }
 
+func TestManagedRunLeaseContention(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeLeaseTrino()
+		owner, contender := f.connect(t, 0), f.connect(t, 0)
+		lease, err := owner.AcquireManagedCDCRunLease(t.Context(), "orders")
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		_, err = contender.AcquireManagedCDCRunLease(ctx, "orders")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NoError(t, lease.Err())
+		require.NoError(t, lease.Release())
+
+		started := time.Now()
+		next, err := contender.AcquireManagedCDCRunLease(t.Context(), "orders")
+		require.NoError(t, err)
+		require.Zero(t, time.Since(started))
+		require.NoError(t, next.Release())
+	})
+}
+
 func TestLeaseIsFreedAtOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFakeLeaseTrino()
@@ -474,10 +496,10 @@ func TestLeaseTableIsTrimmed(t *testing.T) {
 		f := newFakeLeaseTrino()
 		lease, err := acquireTestLease(t.Context(), f.connect(t, 0))
 		require.NoError(t, err)
-		time.Sleep(3*24*time.Hour + 5*time.Second)
+		time.Sleep(3*trinoCDCLeaseTrimEvery*trinoCDCLeaseHeartbeat + 5*time.Second)
 		require.True(t, lease.holds())
 		heartbeats := f.count("UPDATE")
-		require.InDelta(t, 3*24*360, heartbeats, 5)
+		require.InDelta(t, 3*trinoCDCLeaseTrimEvery, heartbeats, 5)
 		require.Len(t, f.rows(testLeaseTable), 1)
 		require.Equal(t, 1, f.count("ALTER TABLE "+testLeaseTable+" SET PROPERTIES"))
 		require.Equal(t, heartbeats/trinoCDCLeaseTrimEvery, f.count("ALTER TABLE "+testLeaseTable+" EXECUTE optimize"))
@@ -576,6 +598,7 @@ func TestTrimmingLeavesTimeForHeartbeats(t *testing.T) {
 // with them. At no time may two of the three hold the lock.
 func TestLeaseHasAtMostOneOwner(t *testing.T) {
 	output.Init(io.Discard, io.Discard, output.ModeText)
+	t.Parallel()
 	acquired, lost := 0, 0
 	for seed := range int64(150) {
 		synctest.Test(t, func(t *testing.T) {

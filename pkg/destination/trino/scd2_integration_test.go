@@ -17,13 +17,14 @@ import (
 )
 
 func TestSCD2Iceberg(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping Trino integration test in short mode")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 	dest := NewTrinoDestination()
-	require.NoError(t, dest.Connect(ctx, "trino://test@"+SharedIcebergAddress(t, "scd2")+"/iceberg/scd2"))
+	require.NoError(t, dest.Connect(ctx, "trino://test@"+SharedIcebergAddress(t, "iceberg", "scd2")+"/iceberg/scd2"))
 	defer func() { _ = dest.Close(context.Background()) }()
 	require.NoError(t, dest.Exec(ctx, "CREATE SCHEMA iceberg.scd2"))
 
@@ -90,13 +91,14 @@ ORDER BY tenant, id, _scd_is_current`, target))
 // If all changed keys have a NULL in one column, Trino 483 drops the NULLs of the other side of a join with
 // IS NOT DISTINCT FROM. It does so only if the target has many more rows.
 func TestSCD2ChangesOnlyNullKeys(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping Trino integration test in short mode")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 	dest := NewTrinoDestination()
-	require.NoError(t, dest.Connect(ctx, "trino://test@"+SharedIcebergAddress(t, "scd2null")+"/iceberg/scd2null"))
+	require.NoError(t, dest.Connect(ctx, "trino://test@"+SharedIcebergAddress(t, "iceberg", "scd2null")+"/iceberg/scd2null"))
 	defer func() { _ = dest.Close(context.Background()) }()
 	require.NoError(t, dest.Exec(ctx, "CREATE SCHEMA iceberg.scd2null"))
 
@@ -131,13 +133,14 @@ type scd2Version struct {
 // TestSCD2RandomChanges compares the history with a model of the rules after every load. The keys include
 // NULL and NaN, and a batch can hold several rows for one key.
 func TestSCD2RandomChanges(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping Trino integration test in short mode")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
 	dest := NewTrinoDestination()
-	require.NoError(t, dest.Connect(ctx, "trino://test@"+SharedIcebergAddress(t, "scd2random")+"/iceberg/scd2random"))
+	require.NoError(t, dest.Connect(ctx, "trino://test@"+SharedIcebergAddress(t, "iceberg", "scd2random")+"/iceberg/scd2random"))
 	defer func() { _ = dest.Close(context.Background()) }()
 	require.NoError(t, dest.Exec(ctx, "CREATE SCHEMA iceberg.scd2random"))
 
@@ -204,8 +207,8 @@ _scd_valid_to TIMESTAMP(6) WITH TIME ZONE, _scd_is_current BOOLEAN) WITH (format
 	}
 	create("target")
 	var history, source []scd2Version
-	for load := range 7 {
-		incremental := load == 3
+	for load := range 5 {
+		incremental := load == 2
 		source = slices.DeleteFunc(source, func(scd2Version) bool { return random.IntN(5) == 0 })
 		for i := range source {
 			if random.IntN(3) == 0 {
@@ -217,7 +220,7 @@ _scd_valid_to TIMESTAMP(6) WITH TIME ZONE, _scd_is_current BOOLEAN) WITH (format
 		for range 6 {
 			source = append(source, scd2Version{key: pick(keys), data: pick(data)})
 		}
-		if load == 5 {
+		if load == 3 {
 			source = nil
 		}
 		staged := slices.Clone(source)

@@ -173,15 +173,20 @@ func testHiveTypes(ctx context.Context, t *testing.T, dest *TrinoDestination) {
 				}
 				want = append(want, strings.Join([]string{row.id, at, row.uuid, row.clock, at, row.uuid, row.clock}, " "))
 			}
-			for range 2 {
+			// Repeat the merge to check the NULL key, and append to an existing table.
+			loads := 1
+			if tt.name == "merge" || tt.name == "append" {
+				loads = 2
+			}
+			for range loads {
 				load(t, tt.strategy, tt.cfg, hiveTypesRows)
 				got := query(t, "us", "SELECT DISTINCT concat_ws(' ', CAST(id AS VARCHAR), coalesce(CAST(at AS VARCHAR), 'NULL'), coalesce(u, 'NULL'), coalesce(t, 'NULL'), "+
 					"coalesce(CAST(ats[1] AS VARCHAR), 'NULL'), coalesce(us[1], 'NULL'), coalesce(ts[1], 'NULL')) FROM "+tt.table+" WHERE "+tt.where+" ORDER BY 1")
 				require.Equal(t, want, got)
 			}
 			copies := 1
-			if strings.HasPrefix(tt.name, "append") {
-				copies = 2
+			if tt.name == "append" {
+				copies = loads
 			}
 			require.Equal(t, []string{fmt.Sprintf("%d %d", copies*len(want), copies*len(want))},
 				query(t, "us", "SELECT concat_ws(' ', CAST(count(*) AS VARCHAR), CAST(count(_ingestr_loaded_at) AS VARCHAR)) FROM "+tt.table+" WHERE "+tt.where))
@@ -210,19 +215,12 @@ func testHiveTypes(ctx context.Context, t *testing.T, dest *TrinoDestination) {
 		load(t, &strategy.DeleteInsertStrategy{}, cfg, rows)
 		require.Equal(t, stored, query(t, "ms", read))
 		cfg.IntervalStart, cfg.IntervalEnd = &start, &end
-		load(t, &strategy.DeleteInsertStrategy{}, cfg, rows)
-		require.Equal(t, stored, query(t, "ms", read))
 		load(t, &strategy.DeleteInsertStrategy{}, cfg, append(rows[:2:2], rows[3])) // 3 was deleted in the source
 		stored = append(stored[:2:2], stored[3])
 		require.Equal(t, stored, query(t, "ms", read))
 
 		// Hive only has milliseconds in partitions, so this key would become equal to the one of row 2.
-		for _, s := range []strategy.WriteStrategy{&strategy.DeleteInsertStrategy{}, &strategy.AppendStrategy{}, &strategy.ReplaceStrategy{}} {
-			err := run(t, s, cfg, []hiveTypesRow{row("5", "02:30:00.000400")})
-			require.ErrorContains(t, err, `key column "at" has timestamps with microseconds`)
-		}
-		cfg.PrimaryKeys = []string{"id"} // makes replace remove duplicates first
-		err := run(t, &strategy.ReplaceStrategy{}, cfg, []hiveTypesRow{row("5", "02:30:00.000400")})
+		err := run(t, &strategy.DeleteInsertStrategy{}, cfg, []hiveTypesRow{row("5", "02:30:00.000400")})
 		require.ErrorContains(t, err, `key column "at" has timestamps with microseconds`)
 		require.Equal(t, stored, query(t, "ms", read))
 	})

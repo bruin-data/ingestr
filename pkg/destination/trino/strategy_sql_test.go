@@ -93,20 +93,27 @@ func TestMergeDedupOrder(t *testing.T) {
 			require.NoError(t, err)
 			defer func() { _ = db.Close() }()
 			d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics", jsonType: tt.jsonType}
-			mock.ExpectQuery(`SELECT count_if("id" IS NULL) > 0 FROM "iceberg"."analytics"."stage"`).
-				WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(false))
-			mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."orders" AS t
-USING (SELECT "id", "updated""at" FROM (SELECT "id", "updated""at", ROW_NUMBER() OVER (PARTITION BY "id"` + tt.wantOrder + `) AS __bruin_dedup_rn FROM "iceberg"."analytics"."stage") AS _numbered WHERE __bruin_dedup_rn = 1) AS s
-ON t."id" = s."id"
-WHEN MATCHED THEN UPDATE SET "id" = s."id", "updated""at" = s."updated""at"
-WHEN NOT MATCHED THEN INSERT ("id", "updated""at") VALUES (s."id", s."updated""at")`).WillReturnResult(sqlmock.NewResult(0, 1))
-			require.NoError(t, d.MergeTable(t.Context(), destination.MergeOptions{
+			opts := destination.MergeOptions{
 				TargetTable: "orders", StagingTable: "stage", PrimaryKeys: []string{"id"},
 				Columns: []string{"id", `updated"at`}, IncrementalKey: tt.incrementalKey,
 				Schema: &schema.TableSchema{Columns: []schema.Column{
 					{Name: "id", DataType: schema.TypeInt64}, {Name: `updated"at`, DataType: tt.keyType},
 				}},
-			}))
+			}
+			winners := `SELECT "id", "updated""at" FROM (SELECT "id", "updated""at", ROW_NUMBER() OVER (PARTITION BY "id"` + tt.wantOrder + `) AS __bruin_dedup_rn FROM "iceberg"."analytics"."stage") AS _numbered WHERE __bruin_dedup_rn = 1`
+			mock.ExpectQuery(`SELECT count_if("id" IS NULL) > 0 FROM "iceberg"."analytics"."stage"`).
+				WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(false))
+			mock.ExpectExec(`MERGE INTO "iceberg"."analytics"."orders" AS t
+USING (` + winners + `) AS s
+ON t."id" = s."id"
+WHEN MATCHED THEN UPDATE SET "id" = s."id", "updated""at" = s."updated""at"
+WHEN NOT MATCHED THEN INSERT ("id", "updated""at") VALUES (s."id", s."updated""at")`).WillReturnResult(sqlmock.NewResult(0, 1))
+			require.NoError(t, d.MergeTable(t.Context(), opts))
+
+			// Replace deduplicates into an empty table, including on connectors without MERGE.
+			opts.TargetEmpty = true
+			mock.ExpectExec(`INSERT INTO "iceberg"."analytics"."orders" ("id", "updated""at") ` + winners).WillReturnResult(sqlmock.NewResult(0, 1))
+			require.NoError(t, d.MergeTable(t.Context(), opts))
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}

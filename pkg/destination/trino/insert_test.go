@@ -180,6 +180,7 @@ func TestWriteSplitsInserts(t *testing.T) {
 		{name: "three-byte characters count once", texts: repeated(4, strings.Repeat("漢", 200_000)), want: []int{4}},
 		{name: "emoji count twice", texts: repeated(4, strings.Repeat("😀", 200_000)), want: []int{2, 2}},
 		{name: "lower server limit", limit: 1000, texts: repeated(20, strings.Repeat("x", 100)), want: []int{7, 7, 6}, wantRejected: 1},
+		{name: "oversized row after learning a lower limit", limit: 1000, texts: with(repeated(12, strings.Repeat("x'", 35)), 3, strings.Repeat("o", 1200)), want: []int{3, 1, 7, 1}, wantPrepared: 1, wantRejected: 2},
 		{name: "lower server limit not reported", limit: 1000, hideLimit: true, texts: repeated(10, strings.Repeat("x", 100)), want: []int{4, 4, 2}, wantRejected: 1},
 		{name: "higher server limit", limit: 3_000_000, texts: []string{over, "x"}, want: []int{1, 1}},
 	} {

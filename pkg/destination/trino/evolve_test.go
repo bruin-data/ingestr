@@ -41,6 +41,8 @@ func TestRelateTrinoTypes(t *testing.T) {
 		{"decimal(5,2)", "decimal(12,2)", widens, fits},
 		{"decimal(5,2)", "decimal(7,4)", widens, fits},
 		{"decimal(5,2)", "decimal(5,3)", impossible, impossible},
+		{"decimal(5,2)", "decimal(6,3)", widens, fits},
+		{"decimal(38,2)", "decimal(38,10)", impossible, impossible},
 		{"decimal(12,4)", "decimal(14,2)", impossible, impossible},
 		{"varchar(5)", "varchar(10)", widens, fits},
 		{"varchar(5)", "varchar", widens, fits},

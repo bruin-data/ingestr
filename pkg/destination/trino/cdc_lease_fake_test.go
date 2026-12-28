@@ -285,19 +285,19 @@ func (c fakeLeaseConn) QueryContext(ctx context.Context, query string, _ []drive
 	if result.row != nil {
 		result.more = append(result.more, result.row)
 	}
-	return &fakeLeaseRows{result.more}, nil
+	return &fakeTrinoRows{result.more}, nil
 }
 
-type fakeLeaseRows struct{ rows [][]driver.Value }
+type fakeTrinoRows struct{ rows [][]driver.Value }
 
-func (r *fakeLeaseRows) Columns() []string {
+func (r *fakeTrinoRows) Columns() []string {
 	if len(r.rows) == 0 {
 		return make([]string, 1)
 	}
 	return make([]string, len(r.rows[0]))
 }
-func (r *fakeLeaseRows) Close() error { return nil }
-func (r *fakeLeaseRows) Next(dest []driver.Value) error {
+func (r *fakeTrinoRows) Close() error { return nil }
+func (r *fakeTrinoRows) Next(dest []driver.Value) error {
 	if len(r.rows) == 0 {
 		return io.EOF
 	}

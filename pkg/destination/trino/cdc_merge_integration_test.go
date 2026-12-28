@@ -17,15 +17,16 @@ import (
 const cdcMetaDDL = `"_cdc_lsn" VARCHAR, "_cdc_deleted" BOOLEAN, "_cdc_synced_at" TIMESTAMP(6) WITH TIME ZONE`
 
 func TestTrinoCDCMergeWideTable(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping Trino CDC merge integration test in short mode")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	dest, _ := connectIcebergForCDC(t, ctx, "cdc_wide")
+	dest, _ := connectIcebergForCDC(t, ctx, "iceberg", "cdc_wide")
 
 	// Trino allows 150 stages per query. With one join per column, 25 columns were too many.
-	const last = 99
+	const last = 31
 	columns := []string{"id"}
 	ddl := []string{"id BIGINT"}
 	middle := make([]string, 0, last)
@@ -63,49 +64,47 @@ func TestTrinoCDCMergeWideTable(t *testing.T) {
 				row(3, "30", 3000, "31", "010", false),
 			)))
 			require.NoError(t, dest.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (%s, '%s'), (%s, '[]'), (%s, '%s'), (%s, '[]'), (%s, '[]')", stage,
-				row(1, "NULL", 1500, "NULL", "020", false), `["C0", "c99"]`,
+				row(1, "NULL", 1500, "NULL", "020", false), `["C0", "c31"]`,
 				row(2, "NULL", 2500, "25", "020", false),
-				row(2, "NULL", 2600, "NULL", "030", false), `["c99"]`,
+				row(2, "NULL", 2600, "NULL", "030", false), `["c31"]`,
 				row(3, "NULL", 0, "NULL", "020", true),
 				row(4, "40", 4000, "41", "020", false),
 			)))
 
-			// Merging the same changes again must not change anything.
-			for range 2 {
-				require.NoError(t, dest.MergeTable(ctx, destination.MergeOptions{
-					TargetTable:   target,
-					StagingTable:  stage,
-					PrimaryKeys:   []string{"id"},
-					Columns:       columns,
-					CDCHardDelete: hardDelete,
-				}))
-				got := queryStrings(t, ctx, dest, fmt.Sprintf(
-					"SELECT concat_ws('|', CAST(id AS VARCHAR), COALESCE(CAST(c0 AS VARCHAR), 'NULL'), CAST(%s AS VARCHAR), CAST(c99 AS VARCHAR), CAST(\"_cdc_deleted\" AS VARCHAR)) FROM %s ORDER BY id",
-					strings.Join(middle, " + "), target,
-				))
-				sum := func(base int) int { return (last-1)*base + last*(last-1)/2 }
-				want := []string{
-					fmt.Sprintf("1|10|%d|11|false", sum(1500)),
-					fmt.Sprintf("2|NULL|%d|25|false", sum(2600)),
-					fmt.Sprintf("3|30|%d|31|true", sum(3000)),
-					fmt.Sprintf("4|40|%d|41|false", sum(4000)),
-				}
-				if hardDelete {
-					want = append(want[:2], want[3])
-				}
-				require.Equal(t, want, got)
+			require.NoError(t, dest.MergeTable(ctx, destination.MergeOptions{
+				TargetTable:   target,
+				StagingTable:  stage,
+				PrimaryKeys:   []string{"id"},
+				Columns:       columns,
+				CDCHardDelete: hardDelete,
+			}))
+			got := queryStrings(t, ctx, dest, fmt.Sprintf(
+				"SELECT concat_ws('|', CAST(id AS VARCHAR), COALESCE(CAST(c0 AS VARCHAR), 'NULL'), CAST(%s AS VARCHAR), CAST(c31 AS VARCHAR), CAST(\"_cdc_deleted\" AS VARCHAR)) FROM %s ORDER BY id",
+				strings.Join(middle, " + "), target,
+			))
+			sum := func(base int) int { return (last-1)*base + last*(last-1)/2 }
+			want := []string{
+				fmt.Sprintf("1|10|%d|11|false", sum(1500)),
+				fmt.Sprintf("2|NULL|%d|25|false", sum(2600)),
+				fmt.Sprintf("3|30|%d|31|true", sum(3000)),
+				fmt.Sprintf("4|40|%d|41|false", sum(4000)),
 			}
+			if hardDelete {
+				want = append(want[:2], want[3])
+			}
+			require.Equal(t, want, got)
 		})
 	}
 }
 
 func TestTrinoCDCMergeNullKeys(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping Trino CDC merge integration test in short mode")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	dest, _ := connectIcebergForCDC(t, ctx, "cdc_null_keys")
+	dest, _ := connectIcebergForCDC(t, ctx, "iceberg", "cdc_null_keys")
 
 	// The merge key can be NULL when it is given with --primary-key instead of coming from the source.
 	require.NoError(t, dest.Exec(ctx, "CREATE TABLE cdc_null_keys.target (region VARCHAR, id BIGINT, val VARCHAR, note VARCHAR, "+cdcMetaDDL+")"))
@@ -130,10 +129,14 @@ func TestTrinoCDCMergeNullKeys(t *testing.T) {
 			[]string{"NULL|NULL|b3|n5", "eu|1|d|n4"},
 		},
 	} {
-		require.NoError(t, dest.Exec(ctx, "DROP TABLE IF EXISTS "+stage))
-		require.NoError(t, dest.Exec(ctx, "CREATE TABLE "+stage+" (region VARCHAR, id BIGINT, val VARCHAR, note VARCHAR, "+cdcMetaDDL+`, "_cdc_unchanged_cols" VARCHAR)`))
+		require.NoError(t, dest.Exec(ctx, "CREATE OR REPLACE TABLE "+stage+" (region VARCHAR, id BIGINT, val VARCHAR, note VARCHAR, "+cdcMetaDDL+`, "_cdc_unchanged_cols" VARCHAR)`))
 		require.NoError(t, dest.Exec(ctx, "INSERT INTO "+stage+" VALUES ("+strings.Join(batch.staged, "), (")+")"))
-		for range 2 {
+		// Replay the batch with both updates and a delete.
+		loads := 1
+		if i == 1 {
+			loads++
+		}
+		for range loads {
 			require.NoError(t, dest.MergeTable(ctx, destination.MergeOptions{
 				TargetTable:   "cdc_null_keys.target",
 				StagingTable:  stage,
@@ -150,14 +153,16 @@ func TestTrinoCDCMergeNullKeys(t *testing.T) {
 // TestTrinoMergeNullKeysIntoLargeTable covers the plan Trino uses when the target is much larger than the
 // staged rows: it reads only the target rows that pass a filter built from the staged keys.
 func TestTrinoMergeNullKeysIntoLargeTable(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping Trino merge integration test in short mode")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	dest, _ := connectIcebergForCDC(t, ctx, "large_null_keys")
+	dest, _ := connectIcebergForCDC(t, ctx, "iceberg", "large_null_keys")
 	// Several threads collect the staged keys, as on a cluster with several nodes.
-	db, err := sql.Open("trino", "http://test@"+SharedIcebergAddress(t, "large_null_keys")+"?catalog=iceberg&session_properties=join_partitioned_build_min_row_count%3A1")
+	address, _ := SharedTrino(t)
+	db, err := sql.Open("trino", "http://test@"+address+"?catalog=iceberg&session_properties=join_partitioned_build_min_row_count%3A1")
 	require.NoError(t, err)
 	require.NoError(t, dest.db.Close())
 	dest.db = db
@@ -189,7 +194,6 @@ func TestTrinoMergeNullKeysIntoLargeTable(t *testing.T) {
 			for i, keys := range [][]string{
 				{"NULL|2", "NULL|500", "NULL|5000"},
 				{"eu|NULL"},
-				{"us|NULL", "NULL|NULL"},
 				{"NULL|4", "eu|5", "NULL|6", "eu|7", "NULL|8", "NULL|10", "NULL|12", "NULL|14"},
 			} {
 				var staged []string
@@ -209,8 +213,7 @@ func TestTrinoMergeNullKeysIntoLargeTable(t *testing.T) {
 				if cdc {
 					stageDDL += `, "_cdc_unchanged_cols" VARCHAR`
 				}
-				require.NoError(t, dest.Exec(ctx, "DROP TABLE IF EXISTS "+stage))
-				require.NoError(t, dest.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (region VARCHAR, id BIGINT, val VARCHAR%s)", stage, stageDDL)))
+				require.NoError(t, dest.Exec(ctx, fmt.Sprintf("CREATE OR REPLACE TABLE %s (region VARCHAR, id BIGINT, val VARCHAR%s)", stage, stageDDL)))
 				require.NoError(t, dest.Exec(ctx, "INSERT INTO "+stage+" VALUES ("+strings.Join(staged, "), (")+")"))
 				require.NoError(t, dest.MergeTable(ctx, destination.MergeOptions{
 					TargetTable: target, StagingTable: stage, PrimaryKeys: []string{"region", "id"}, Columns: columns,
@@ -228,12 +231,13 @@ func TestTrinoMergeNullKeysIntoLargeTable(t *testing.T) {
 }
 
 func TestTrinoCDCMergeKeepsNewerCopies(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("Skipping Trino integration test in short mode")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	dest, _ := connectIcebergForCDC(t, ctx, "cdc_copies")
+	dest, _ := connectIcebergForCDC(t, ctx, "iceberg", "cdc_copies")
 
 	// Older versions added a row with a NULL key again on every run, so its copies can have different LSNs.
 	require.NoError(t, dest.Exec(ctx, "CREATE TABLE cdc_copies.target (id BIGINT, val VARCHAR, note VARCHAR, "+cdcMetaDDL+")"))

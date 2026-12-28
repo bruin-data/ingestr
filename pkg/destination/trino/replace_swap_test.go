@@ -2,14 +2,11 @@ package trino
 
 import (
 	"context"
-	"encoding/json"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -77,18 +74,47 @@ var (
 	fakeInsertRe  = regexp.MustCompile(`^INSERT INTO (\S+) \(.*\) SELECT .* FROM (\S+)$`)
 )
 
-func (f *fakeTrino) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// The client only reads rows from a follow-up page.
-	if r.Method == http.MethodGet {
-		page, _ := url.QueryUnescape(r.URL.RawQuery)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, page)
-		return
+type fakeSwapConn struct {
+	f        *fakeTrino
+	user     string
+	registry *transactionRegistry
+}
+
+func (c fakeSwapConn) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c fakeSwapConn) Driver() driver.Driver                        { return nil }
+func (c fakeSwapConn) Prepare(string) (driver.Stmt, error)          { return nil, driver.ErrSkip }
+func (c fakeSwapConn) Close() error                                 { return nil }
+func (c fakeSwapConn) Begin() (driver.Tx, error)                    { return nil, driver.ErrSkip }
+
+func (c fakeSwapConn) ExecContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	_, err := c.statement(ctx, query)
+	return driver.RowsAffected(0), err
+}
+
+func (c fakeSwapConn) QueryContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	rows, err := c.statement(ctx, query)
+	if err != nil {
+		return nil, err
 	}
-	body, _ := io.ReadAll(r.Body)
-	statement := strings.Join(strings.Fields(string(body)), " ")
+	result := &fakeTrinoRows{}
+	for _, row := range rows {
+		var values []driver.Value
+		for value := range strings.SplitSeq(row, "|") {
+			values = append(values, value)
+		}
+		result.rows = append(result.rows, values)
+	}
+	return result, nil
+}
+
+func (c fakeSwapConn) statement(ctx context.Context, query string) ([]string, error) {
+	f := c.f
+	statement := strings.Join(strings.Fields(query), " ")
 	if f.before != nil {
-		f.before(r.Header.Get("X-Trino-User"), statement)
+		f.before(c.user, statement)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -99,20 +125,16 @@ func (f *fakeTrino) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var rows []string
 	errorName := "GENERIC_INTERNAL_ERROR"
 	if !fails || f.lost && n == f.failAt {
-		rows, errorName = f.run(w, statement)
+		rows, errorName = f.run(statement)
 	} else if statement == "COMMIT" && n == f.failAt {
 		// Hive can publish some partitions before a commit fails.
 		f.tables[fakeTarget] = fakeTable{f.tables[fakeTarget].columns, "mixed"}
 		f.committed = nil
 	}
 	if fails && f.lost {
-		http.Error(w, "response lost", http.StatusInternalServerError)
-		return
+		return nil, errors.New("response lost")
 	}
-	w.Header().Set("Content-Type", "application/json")
-	response := map[string]any{"id": "q", "stats": map[string]any{"state": "FINISHED"}}
-	switch {
-	case errorName != "":
+	if errorName != "" {
 		message := "rejected: " + statement
 		if strings.HasPrefix(statement, "CREATE OR REPLACE ") {
 			message = "This connector does not support replacing tables"
@@ -120,24 +142,15 @@ func (f *fakeTrino) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if errorName == "TABLE_NOT_FOUND" {
 			message = "Table does not exist: " + statement
 		}
-		response["error"] = map[string]any{"message": message, "errorName": errorName, "errorType": "USER_ERROR"}
-	case strings.HasPrefix(statement, "SELECT "):
-		var columns []map[string]any
-		for _, name := range []string{"a", "b", "c"}[:1+2*strings.Count(statement, "is_nullable")] {
-			columns = append(columns, map[string]any{"name": name, "type": "varchar", "typeSignature": map[string]any{"rawType": "varchar", "arguments": []any{map[string]any{"kind": "LONG", "value": 2147483647}}}})
-		}
-		data := [][]string{}
-		for _, row := range rows {
-			data = append(data, strings.Split(row, "|"))
-		}
-		response["columns"], response["data"] = columns, data
-		page, _ := json.Marshal(response)
-		response = map[string]any{"id": "q", "nextUri": "http://" + r.Host + "/page?" + url.QueryEscape(string(page)), "stats": map[string]any{"state": "RUNNING"}}
+		return nil, &trino.ErrQueryFailed{Reason: &trino.ErrTrino{Message: message, ErrorName: errorName}}
 	}
-	_ = json.NewEncoder(w).Encode(response)
+	if strings.HasPrefix(statement, "START TRANSACTION") {
+		c.registry.setTransactionID(ctx.Value(transactionContextKey{}).(transactionToken), "tx-1")
+	}
+	return rows, nil
 }
 
-func (f *fakeTrino) run(w http.ResponseWriter, statement string) (rows []string, errorName string) {
+func (f *fakeTrino) run(statement string) (rows []string, errorName string) {
 	if m := fakeTablesRe.FindStringSubmatch(statement); m != nil {
 		for name := range strings.SplitSeq(m[3], ", ") {
 			name = strings.Trim(name, "'")
@@ -221,16 +234,13 @@ func (f *fakeTrino) run(w http.ResponseWriter, statement string) (rows []string,
 		return nil, "NOT_SUPPORTED"
 	case strings.HasPrefix(statement, "START TRANSACTION"):
 		f.committed, f.deleted = maps.Clone(f.tables), false
-		w.Header().Set(startedTransactionIDHeader, "tx-1")
 	case statement == "COMMIT":
 		f.committed = nil
-		w.Header().Set(clearTransactionIDHeader, "true")
 	case statement == "ROLLBACK":
 		if f.deleted {
 			f.tables = f.committed
 		}
 		f.committed = nil
-		w.Header().Set(clearTransactionIDHeader, "true")
 	case strings.HasPrefix(statement, "DELETE FROM "):
 		if f.connector.deleteError != "" {
 			return nil, f.connector.deleteError
@@ -256,14 +266,13 @@ func (f *fakeTrino) newTables() map[string]fakeTable {
 	return found
 }
 
-func connectFakeTrino(t *testing.T, f *fakeTrino) *TrinoDestination {
+func (f *fakeTrino) connect(t *testing.T, user string) *TrinoDestination {
 	t.Helper()
-	server := httptest.NewServer(f)
-	t.Cleanup(server.Close)
 	dest := NewTrinoDestination()
-	require.NoError(t, dest.Connect(t.Context(), fmt.Sprintf("trino://user@%s/cat/public", strings.TrimPrefix(server.URL, "http://"))))
+	dest.catalog, dest.schema = "cat", "public"
+	dest.transactions = newTransactionRegistry()
+	dest.db = sql.OpenDB(fakeSwapConn{f, user, dest.transactions})
 	t.Cleanup(func() { _ = dest.Close(t.Context()) })
-	dest.atomicRecoveryEnabled = false
 	dest.hiveCatalogs = map[string]*hiveTypes{"cat": nil}
 	return dest
 }
@@ -305,7 +314,7 @@ func TestReplaceWithoutCreateOrReplaceKeepsACompleteTable(t *testing.T) {
 			t.Run(connectorName+"/"+tc.name, func(t *testing.T) {
 				t.Parallel()
 				f := &fakeTrino{connector: connector}
-				dest := connectFakeTrino(t, f)
+				dest := f.connect(t, "user")
 				reset := func() {
 					f.tables = maps.Clone(tc.tables)
 					if f.tables == nil {
@@ -384,7 +393,7 @@ func TestReplaceRestoresTableThatCannotBeDropped(t *testing.T) {
 	t.Parallel()
 
 	f := &fakeTrino{connector: fakeConnectors["postgresql"], pinned: "old", tables: map[string]fakeTable{fakeTarget: {"id", "old"}}}
-	dest := connectFakeTrino(t, f)
+	dest := f.connect(t, "user")
 	f.tables[fakeOldNew] = fakeTable{"id", "stale"}
 	for run := 1; run <= 2; run++ {
 		err := replaceWithFake(t, f, dest, "id")
@@ -406,7 +415,7 @@ func TestReplaceKeepsNewRowsWhenTargetIsUnknown(t *testing.T) {
 
 	for name, connector := range fakeConnectors {
 		f := &fakeTrino{connector: connector, tables: map[string]fakeTable{}, failures: 1}
-		dest := connectFakeTrino(t, f)
+		dest := f.connect(t, "user")
 		placed := false
 		f.before = func(_, statement string) {
 			placed = placed || strings.HasPrefix(statement, "ALTER TABLE ") || strings.HasPrefix(statement, "CREATE TABLE ")
@@ -429,7 +438,7 @@ func TestReplaceCancelledAfterPlacingNewRows(t *testing.T) {
 	for _, tables := range []map[string]fakeTable{{}, {fakeTarget: {"id,extra", "old"}}} {
 		f := &fakeTrino{connector: fakeConnectors["postgresql"], tables: maps.Clone(tables)}
 		f.tables[fakeStaging] = fakeTable{"id", "new"}
-		dest := connectFakeTrino(t, f)
+		dest := f.connect(t, "user")
 		ctx, cancel := context.WithCancel(t.Context())
 		placed := false
 		f.before = func(_, statement string) {
@@ -457,37 +466,29 @@ func TestReplaceCancelledAfterPlacingNewRows(t *testing.T) {
 func TestReplaceAtTheSameTime(t *testing.T) {
 	t.Parallel()
 
+	// Only the tables and the interleaving change between races. Reuse both clients.
+	f := &fakeTrino{}
+	clients := map[string]*TrinoDestination{"a": f.connect(t, "a"), "b": f.connect(t, "b")}
+	run := func(user string) error {
+		return clients[user].SwapTable(t.Context(), destination.SwapOptions{
+			StagingTable: "_bruin_staging.stg_" + user, TargetTable: "public.people",
+			Schema: &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}},
+		})
+	}
+
 	for _, connector := range []string{"postgresql", "memory"} {
 		for _, tables := range []map[string]fakeTable{{}, {fakeTarget: {"id", "old"}}, {fakeBackup: {"id", "old"}}, {fakeTarget: {"id", "old"}, fakeBackup: {"id", "older"}}} {
 			for i := 1; i <= 16; i++ {
 				for j := 1; j <= 16; j++ {
-					f := &fakeTrino{connector: fakeConnectors[connector], tables: maps.Clone(tables)}
+					*f = fakeTrino{connector: fakeConnectors[connector], tables: maps.Clone(tables)}
 					var mu sync.Mutex
 					counts := map[string]int{}
 					bArrived, aDone := make(chan struct{}), make(chan struct{})
 					arrive := sync.OnceFunc(func() { close(bArrived) })
-					run := func(user string) error {
-						dest := NewTrinoDestination()
-						server := httptest.NewServer(f)
-						defer server.Close()
-						if err := dest.Connect(t.Context(), fmt.Sprintf("trino://%s@%s/cat/public", user, strings.TrimPrefix(server.URL, "http://"))); err != nil {
-							return err
-						}
-						defer func() { _ = dest.Close(t.Context()) }()
-						dest.atomicRecoveryEnabled = false
-						dest.hiveCatalogs = map[string]*hiveTypes{"cat": nil}
-						return dest.SwapTable(t.Context(), destination.SwapOptions{
-							StagingTable: "_bruin_staging.stg_" + user, TargetTable: "public.people",
-							Schema: &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}},
-						})
-					}
-					for _, user := range []string{"a", "b"} {
+					for user := range clients {
 						f.tables[`"cat"."_bruin_staging"."stg_`+user+`"`] = fakeTable{"id", "new " + user}
 					}
-					f.before = func(user, statement string) {
-						if statement == "SELECT 1" {
-							return
-						}
+					f.before = func(user, _ string) {
 						mu.Lock()
 						counts[user]++
 						n := counts[user]
@@ -531,7 +532,7 @@ func TestGetTableSchemaNeverHidesABackup(t *testing.T) {
 		for _, lost := range []bool{false, true} {
 			for failAt := 1; ; failAt++ {
 				f := &fakeTrino{connector: fakeConnectors[connector], failAt: failAt, failures: 1, lost: lost, tables: map[string]fakeTable{fakeBackup: {"id", "old"}}}
-				dest := connectFakeTrino(t, f)
+				dest := f.connect(t, "user")
 				f.statements = nil
 				found, err := dest.GetTableSchema(t.Context(), "public.people")
 				if err == nil {
