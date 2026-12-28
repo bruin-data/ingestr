@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -267,5 +268,39 @@ func TestMySQLScanDestinationUsesRawBytesOnlyForByteBackedTypes(t *testing.T) {
 		if _, ok := mysqlScanDestination(dataType).(*interface{}); !ok {
 			t.Fatalf("%s scan destination is not *interface{}", dataType)
 		}
+	}
+}
+
+func TestDriverRowsToArrowRecordBatchRejectsOutOfRangeTime(t *testing.T) {
+	columns := []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64},
+		{Name: "elapsed", DataType: schema.TypeTime},
+	}
+	for _, value := range []string{"-01:00:00", "25:00:00"} {
+		rows := &testDriverRows{
+			columns: []string{"id", "elapsed"},
+			values:  [][]driver.Value{{int64(1), []byte(value)}},
+		}
+		record, _, err := driverRowsToArrowRecordBatch(rows, buildArrowSchema(columns), columns, 25_000, 0, make([]int, len(columns)))
+		if err == nil {
+			record.Release()
+			t.Fatalf("TIME %q: expected an error, got none", value)
+		}
+		if !strings.Contains(err.Error(), "elapsed") {
+			t.Fatalf("TIME %q: error %q does not name the column", value, err)
+		}
+	}
+
+	rows := &testDriverRows{
+		columns: []string{"id", "elapsed"},
+		values:  [][]driver.Value{{int64(1), []byte("23:59:59")}, {int64(2), nil}},
+	}
+	record, count, err := driverRowsToArrowRecordBatch(rows, buildArrowSchema(columns), columns, 25_000, 0, make([]int, len(columns)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer record.Release()
+	if count != 2 {
+		t.Fatalf("row count = %d, want 2", count)
 	}
 }

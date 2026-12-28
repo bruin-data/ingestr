@@ -826,6 +826,8 @@ func rowsToArrowRecordBatch(rows *sql.Rows, arrowSchema *arrow.Schema, columns [
 		scanDest[i] = mysqlScanDestination(column.DataType)
 	}
 
+	timeColumns := mysqlTimeColumnIndexes(columns)
+
 	var rowCount int64
 	var accBytes int64
 	for rows.Next() {
@@ -834,6 +836,14 @@ func rowsToArrowRecordBatch(rows *sql.Rows, arrowSchema *arrow.Schema, columns [
 				b.Release()
 			}
 			return nil, 0, fmt.Errorf("failed to scan row: %w", err)
+		}
+		for _, i := range timeColumns {
+			if err := validateMySQLCDCTimeValue([]byte(*scanDest[i].(*sql.RawBytes)), columns[i]); err != nil {
+				for _, b := range builders {
+					b.Release()
+				}
+				return nil, 0, err
+			}
 		}
 
 		for i, dest := range scanDest {
@@ -906,6 +916,7 @@ func driverRowsToArrowRecordBatchWithAllocator(rows driver.Rows, arrowSchema *ar
 		appenders[i] = mysqlValueAppender(builder, batchSize > 0)
 	}
 
+	timeColumns := mysqlTimeColumnIndexes(columns)
 	values := make([]driver.Value, len(columns))
 	var rowCount int64
 	var accBytes int64
@@ -917,6 +928,12 @@ func driverRowsToArrowRecordBatchWithAllocator(rows driver.Rows, arrowSchema *ar
 		if err != nil {
 			releaseBuilders()
 			return nil, 0, fmt.Errorf("error iterating rows: %w", err)
+		}
+		for _, i := range timeColumns {
+			if err := validateMySQLCDCTimeValue(values[i], columns[i]); err != nil {
+				releaseBuilders()
+				return nil, 0, err
+			}
 		}
 		for i, value := range values {
 			appenders[i](value)
@@ -1227,6 +1244,16 @@ func mysqlBuilderDataLen(builder array.Builder) int {
 		}
 	}
 	return 0
+}
+
+func mysqlTimeColumnIndexes(columns []schema.Column) []int {
+	var indexes []int
+	for i, column := range columns {
+		if column.DataType == schema.TypeTime {
+			indexes = append(indexes, i)
+		}
+	}
+	return indexes
 }
 
 func mysqlScanDestination(dataType schema.DataType) interface{} {
