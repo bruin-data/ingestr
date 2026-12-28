@@ -21,7 +21,7 @@ var singleCommitMergeConnectors = []string{"iceberg", "delta_lake", "hive", "lak
 
 // CheckDeleteInsert fails before the load changes anything if the target can't take a delete+insert.
 // A target that doesn't exist yet is judged by a table created the same way under the staging name.
-func (d *TrinoDestination) CheckDeleteInsert(ctx context.Context, opts destination.DeleteInsertCheckOptions) error {
+func (d *TrinoDestination) CheckDeleteInsert(ctx context.Context, opts destination.DeleteInsertCheckOptions) (err error) {
 	if d.db == nil {
 		return errors.New("trino destination is not connected")
 	}
@@ -35,19 +35,23 @@ func (d *TrinoDestination) CheckDeleteInsert(ctx context.Context, opts destinati
 	}
 	if existing == nil {
 		probe = opts.StagingTable
+		defer func() {
+			// Also if creating it failed: Trino may have created it without us getting the answer.
+			if err != nil {
+				dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+				defer cancel()
+				_ = d.DropTable(dropCtx, probe)
+			}
+		}()
 		if err := d.PrepareTable(ctx, destination.PrepareOptions{Table: probe, Schema: opts.Schema, DropFirst: true}); err != nil {
 			return fmt.Errorf("failed to prepare staging table: %w", err)
 		}
 	}
 
-	err = d.checkDeleteInsertTable(ctx, probe, key)
-	if err != nil {
-		err = fmt.Errorf("cannot run delete+insert on Trino table %s, nothing was changed: %w", opts.TargetTable, err)
+	if err := d.checkDeleteInsertTable(ctx, probe, key); err != nil {
+		return fmt.Errorf("cannot run delete+insert on Trino table %s, nothing was changed: %w", opts.TargetTable, err)
 	}
-	if err != nil && existing == nil {
-		_ = d.DropTable(context.WithoutCancel(ctx), probe)
-	}
-	return err
+	return nil
 }
 
 func (d *TrinoDestination) checkDeleteInsertTable(ctx context.Context, table, key string) error {

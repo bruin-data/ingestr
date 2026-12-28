@@ -1,6 +1,8 @@
 package trino
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
 	"testing"
@@ -8,6 +10,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/bruin-data/ingestr/pkg/destination"
+	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/stretchr/testify/require"
 	"github.com/trinodb/trino-go-client/trino"
 )
@@ -29,8 +32,11 @@ WHEN NOT MATCHED AND s."__ingestr_deletes_" = 0 THEN INSERT ("id", "day", "__ing
 func newEventsMock(t *testing.T) (*TrinoDestination, sqlmock.Sqlmock) {
 	t.Helper()
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherFunc(func(expected, actual string) error {
-		if expected == "columns" {
+		switch expected {
+		case "columns":
 			return sqlmock.QueryMatcherRegexp.Match("information_schema.columns", actual)
+		case "create":
+			return sqlmock.QueryMatcherRegexp.Match("^CREATE TABLE", actual)
 		}
 		return sqlmock.QueryMatcherEqual.Match(expected, actual)
 	})))
@@ -165,6 +171,47 @@ func TestCheckDeleteInsertTableConnectors(t *testing.T) {
 				require.NoError(t, err)
 				return
 			}
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestCheckDeleteInsertDropsItsTable(t *testing.T) {
+	const drop = `DROP TABLE IF EXISTS "lake"."stage"."events"`
+	for _, tt := range []struct {
+		name      string
+		createErr error
+		cancel    bool
+		wantErr   string
+	}{
+		{name: "table is refused", wantErr: "nothing was changed"},
+		{name: "answer to CREATE is lost", createErr: errors.New("connection reset"), wantErr: "connection reset"},
+		{name: "canceled during CREATE", cancel: true, wantErr: "failed to create table"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d, mock := newEventsMock(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			mock.ExpectQuery("columns").WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}))
+			mock.ExpectQuery(`SELECT 1 FROM "lake"."prod"."events__ingestr_backup" WHERE false`).WillReturnError(errors.New("table does not exist"))
+			mock.ExpectExec(`CREATE SCHEMA IF NOT EXISTS "lake"."stage"`).WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectExec(drop).WillReturnResult(sqlmock.NewResult(0, 0))
+			create := mock.ExpectExec("create").WillReturnResult(sqlmock.NewResult(0, 0))
+			switch {
+			case tt.cancel:
+				create.WillDelayFor(time.Minute)
+				time.AfterFunc(20*time.Millisecond, cancel)
+			case tt.createErr != nil:
+				create.WillReturnError(tt.createErr)
+			default:
+				expectEventsConnector(mock, "postgresql")
+			}
+			mock.ExpectExec(drop).WillReturnResult(sqlmock.NewResult(0, 0))
+
+			err := d.CheckDeleteInsert(ctx, destination.DeleteInsertCheckOptions{
+				StagingTable: "stage.events", TargetTable: "prod.events", IncrementalKey: "id",
+				Schema: &schema.TableSchema{Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}},
+			})
 			require.ErrorContains(t, err, tt.wantErr)
 		})
 	}
