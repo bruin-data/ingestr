@@ -1118,6 +1118,13 @@ func TestListStagingTables(t *testing.T) {
 	tables, err := d.ListStagingTables(t.Context(), "iceberg._bruin_staging", "")
 	require.NoError(t, err)
 	require.Equal(t, []string{"orders_stream_1", "orders_stream_2", "other_table"}, tables)
+
+	mock.ExpectQuery(`WHERE table_schema = '_bruin_staging'`).
+		WillReturnRows(sqlmock.NewRows([]string{"table_name"}).
+			AddRow("orders_stream_1").AddRow("other_orders_stream_1").AddRow("orders_stream_2"))
+	tables, err = d.ListStagingTables(t.Context(), "_Bruin_Staging", "orders_stream_")
+	require.NoError(t, err)
+	require.Equal(t, []string{"orders_stream_1", "orders_stream_2"}, tables)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

@@ -792,11 +792,9 @@ func TestMergeCDCTablesAtomically_Unit(t *testing.T) {
 			"backup_name", "backup_marker", "shadow_name",
 		}
 
-		// 1) Default catalog ("iceberg"): no journal table, no staging tables.
+		// 1) Default catalog ("iceberg"): no journal table, no staging scan.
 		mock.ExpectQuery(`SELECT DISTINCT "batch_id" FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).
 			WillReturnError(errors.New("TABLE_NOT_FOUND: Table 'iceberg._bruin_staging.__ingestr_cdc_batch_journal' does not exist"))
-		mock.ExpectQuery(`SELECT table_name FROM "iceberg".information_schema.tables`).
-			WillReturnRows(sqlmock.NewRows([]string{"table_name"}))
 
 		// 2) Hinted catalog ("lakehouse"): recovers expired batch using "lakehouse" throughout!
 		mock.ExpectQuery(`SELECT DISTINCT "batch_id" FROM "lakehouse"."_bruin_staging"."__ingestr_cdc_batch_journal"`).

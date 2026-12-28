@@ -24,8 +24,8 @@ func TestReplacementInsertColumns_MatchesTargetByName(t *testing.T) {
 		}
 		return rows
 	}
-	targetCols := `FROM "iceberg".information_schema.columns\s+WHERE lower\(table_schema\) = lower\('analytics'\) AND lower\(table_name\) = lower\('people'\)`
-	stagingCols := `FROM "iceberg".information_schema.columns\s+WHERE lower\(table_schema\) = lower\('_bruin_staging'\) AND lower\(table_name\) = lower\('people_stg'\)`
+	targetCols := `FROM "iceberg".information_schema.columns\s+WHERE table_schema = 'analytics' AND table_name = 'people'`
+	stagingCols := `FROM "iceberg".information_schema.columns\s+WHERE table_schema = '_bruin_staging' AND table_name = 'people_stg'`
 	replacement := &schema.TableSchema{Columns: []schema.Column{
 		{Name: "last_name", DataType: schema.TypeString},
 		{Name: "first_name", DataType: schema.TypeString},
@@ -73,7 +73,7 @@ func TestReplacementInsertColumns_MatchesTargetByName(t *testing.T) {
 			mock.ExpectQuery(targetCols).WillReturnRows(colsRows(tc.target...))
 			mock.ExpectQuery(stagingCols).WillReturnRows(colsRows(tc.staging...))
 
-			got, err := d.replacementInsertColumns(t.Context(), "iceberg", "analytics", "people", "iceberg", "_bruin_staging", "people_stg", replacement)
+			got, err := d.replacementInsertColumns(t.Context(), "iceberg", "Analytics", "People", "iceberg", "_bruin_staging", "people_stg", replacement)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 			} else {

@@ -1187,35 +1187,37 @@ func (d *TrinoDestination) recoverInterruptedAtomicBatchesForCatalog(ctx context
 	)
 	rows, err := d.db.QueryContext(ctx, expiredSQL)
 	if err != nil {
-		if !isTrinoMissingObject(err) {
-			config.LogFailedQuery(expiredSQL, err)
-			return fmt.Errorf("query expired Trino CDC atomic batches in %s: %w", batchCatalog, err)
+		// The journal is created before any backup or shadow table. Catalogs without
+		// one don't need an information_schema scan on every ordinary load.
+		if isTrinoMissingObject(err) {
+			return nil
 		}
-	} else {
-		var batchIDs []string
-		for rows.Next() {
-			var id string
-			if scanErr := rows.Scan(&id); scanErr != nil {
-				_ = rows.Close()
-				return fmt.Errorf("scan expired Trino CDC atomic batch ID: %w", scanErr)
-			}
-			batchIDs = append(batchIDs, id)
-		}
-		if rowsErr := rows.Err(); rowsErr != nil {
+		config.LogFailedQuery(expiredSQL, err)
+		return fmt.Errorf("query expired Trino CDC atomic batches in %s: %w", batchCatalog, err)
+	}
+	var batchIDs []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
 			_ = rows.Close()
-			return fmt.Errorf("iterate expired Trino CDC atomic batches: %w", rowsErr)
+			return fmt.Errorf("scan expired Trino CDC atomic batch ID: %w", scanErr)
 		}
+		batchIDs = append(batchIDs, id)
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
 		_ = rows.Close()
+		return fmt.Errorf("iterate expired Trino CDC atomic batches: %w", rowsErr)
+	}
+	_ = rows.Close()
 
-		for _, batchID := range batchIDs {
-			if err := d.recoverSingleExpiredAtomicBatch(ctx, batchCatalog, journalFQN, batchID, hintKeys); err != nil {
-				// A stuck batch on another target must not fail this unrelated call; any write to that
-				// target settles the batch strictly under its target lock.
-				if d.atomicBatchTouchesTargets(ctx, journalFQN, batchID, hintKeys) {
-					return err
-				}
-				config.Debug("[TRINO] Deferring recovery of CDC atomic batch %s in %s: %v", batchID, batchCatalog, err)
+	for _, batchID := range batchIDs {
+		if err := d.recoverSingleExpiredAtomicBatch(ctx, batchCatalog, journalFQN, batchID, hintKeys); err != nil {
+			// A stuck batch on another target must not fail this unrelated call; any write to that
+			// target settles the batch strictly under its target lock.
+			if d.atomicBatchTouchesTargets(ctx, journalFQN, batchID, hintKeys) {
+				return err
 			}
+			config.Debug("[TRINO] Deferring recovery of CDC atomic batch %s in %s: %v", batchID, batchCatalog, err)
 		}
 	}
 
@@ -1225,7 +1227,7 @@ func (d *TrinoDestination) recoverInterruptedAtomicBatchesForCatalog(ctx context
 func (d *TrinoDestination) sweepStaleOrphanAtomicStagingTables(ctx context.Context, batchCatalog, journalFQN string) error {
 	listSQL := fmt.Sprintf(
 		`SELECT table_name FROM %s.information_schema.tables
-		WHERE lower(table_schema) = lower(%s)
+		WHERE table_schema = %s
 		  AND table_type = 'BASE TABLE'
 		  AND (lower(table_name) LIKE '__ingestr_cdc_bak_%%' OR lower(table_name) LIKE '__ingestr_cdc_shd_%%')`,
 		quoteIdentifier(batchCatalog),

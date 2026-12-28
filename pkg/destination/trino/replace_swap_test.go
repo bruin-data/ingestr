@@ -70,7 +70,7 @@ var (
 	fakeTablesRe  = regexp.MustCompile(`^SELECT table_name FROM ("\w+")\.information_schema\.tables WHERE table_schema = '(\w+)' AND table_name IN \((.*)\)$`)
 	fakePrefixRe  = regexp.MustCompile(`^SELECT table_name FROM ("\w+")\.information_schema\.tables WHERE table_schema = '(\w+)' AND starts_with\(table_name, '(\w+)'\)$`)
 	fakeProbeRe   = regexp.MustCompile(`^SELECT 1 FROM (\S+) WHERE false$`)
-	fakeColumnsRe = regexp.MustCompile(`^SELECT column_name, .* FROM ("\w+")\.information_schema\.columns WHERE lower\(table_schema\) = lower\('(\w+)'\) AND lower\(table_name\) = lower\('(\w+)'\)`)
+	fakeColumnsRe = regexp.MustCompile(`^SELECT column_name, .* FROM ("\w+")\.information_schema\.columns WHERE table_schema = '(\w+)' AND table_name = '(\w+)'`)
 	fakeDropRe    = regexp.MustCompile(`^DROP TABLE IF EXISTS (\S+)$`)
 	fakeRenameRe  = regexp.MustCompile(`^ALTER TABLE (\S+) RENAME TO (\S+)$`)
 	fakeCopyRe    = regexp.MustCompile(`^CREATE TABLE (\S+) AS SELECT \* FROM (\S+)$`)

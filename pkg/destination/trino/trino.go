@@ -745,16 +745,22 @@ func (d *TrinoDestination) alignTargetColumnsForConditionalSwap(
 	return mergeCols, allColNames, nil
 }
 
-func (d *TrinoDestination) readTrinoSwapColumnSpecs(ctx context.Context, catalog, schemaName, tableName string) ([]trinoSwapColumnSpec, error) {
-	query := fmt.Sprintf(
+// Trino exposes lowercase table names. Keeping the metadata columns bare lets
+// the connector fetch one table instead of listing columns across the catalog.
+func tableColumnsSQL(catalog, schemaName, tableName string) string {
+	return fmt.Sprintf(
 		`SELECT column_name, data_type, is_nullable
 		FROM %s.information_schema.columns
-		WHERE lower(table_schema) = lower(%s) AND lower(table_name) = lower(%s)
+		WHERE table_schema = %s AND table_name = %s
 		ORDER BY ordinal_position`,
 		quoteIdentifier(catalog),
-		escapeString(schemaName),
-		escapeString(tableName),
+		escapeString(strings.ToLower(schemaName)),
+		escapeString(strings.ToLower(tableName)),
 	)
+}
+
+func (d *TrinoDestination) readTrinoSwapColumnSpecs(ctx context.Context, catalog, schemaName, tableName string) ([]trinoSwapColumnSpec, error) {
+	query := tableColumnsSQL(catalog, schemaName, tableName)
 	rows, err := d.db.QueryContext(ctx, query)
 	if err != nil {
 		if isTrinoMissingObject(err) {
@@ -1461,15 +1467,7 @@ func (d *TrinoDestination) GetTableSchema(ctx context.Context, table string) (*s
 }
 
 func (d *TrinoDestination) readTableSchema(ctx context.Context, table, catalog, schemaName, tableName string) (*schema.TableSchema, error) {
-	query := fmt.Sprintf(
-		`SELECT column_name, data_type, is_nullable
-		FROM %s.information_schema.columns
-		WHERE lower(table_schema) = lower(%s) AND lower(table_name) = lower(%s)
-		ORDER BY ordinal_position`,
-		quoteIdentifier(catalog),
-		escapeString(schemaName),
-		escapeString(tableName),
-	)
+	query := tableColumnsSQL(catalog, schemaName, tableName)
 	rows, err := d.db.QueryContext(ctx, query)
 	if err != nil {
 		if isTrinoMissingObject(err) {

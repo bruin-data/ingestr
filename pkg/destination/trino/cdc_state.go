@@ -97,10 +97,10 @@ func (d *TrinoDestination) EnsureCDCStatePositionColumn(ctx context.Context, tab
 	}
 	query := fmt.Sprintf(
 		`SELECT data_type FROM %s.information_schema.columns
-		WHERE lower(table_schema) = lower(%s) AND lower(table_name) = lower(%s) AND lower(column_name) = lower(%s)`,
+		WHERE table_schema = %s AND table_name = %s AND lower(column_name) = %s`,
 		quoteIdentifier(catalog),
-		escapeString(schemaName),
-		escapeString(tableName),
+		escapeString(strings.ToLower(schemaName)),
+		escapeString(strings.ToLower(tableName)),
 		escapeString(destination.CDCLSNColumn),
 	)
 	var dataType string
@@ -335,15 +335,16 @@ func (d *TrinoDestination) trinoTargetMetadata(ctx context.Context, table string
 	if err != nil {
 		return trinoTargetMeta{}, false, err
 	}
-	// Trino's names are lower case. With lower() around the columns, it would read the comment of every table in
-	// the catalog.
+	// Trino pushes all three predicates into table_comments. Without the catalog
+	// predicate it asks every connector for the same table's comment.
 	existsSQL := fmt.Sprintf(
 		`SELECT t.table_catalog, t.table_schema, t.table_name, tc.comment
 		FROM %s.information_schema.tables AS t
 		LEFT JOIN system.metadata.table_comments AS tc
 		  ON tc.catalog_name = t.table_catalog AND tc.schema_name = t.table_schema AND tc.table_name = t.table_name
-		WHERE t.table_schema = %s AND t.table_name = %s AND t.table_type = 'BASE TABLE'`,
+		WHERE t.table_catalog = %s AND t.table_schema = %s AND t.table_name = %s AND t.table_type = 'BASE TABLE'`,
 		quoteIdentifier(catalog),
+		escapeString(strings.ToLower(catalog)),
 		escapeString(strings.ToLower(schemaName)),
 		escapeString(strings.ToLower(tableName)),
 	)
@@ -944,9 +945,9 @@ func (d *TrinoDestination) ListStagingTables(ctx context.Context, schemaName, pr
 	}
 	query := fmt.Sprintf(
 		`SELECT table_name FROM %s.information_schema.tables
-		WHERE lower(table_schema) = lower(%s) AND table_type = 'BASE TABLE'`,
+		WHERE table_schema = %s AND table_type = 'BASE TABLE'`,
 		quoteIdentifier(catalog),
-		escapeString(parsedSchema),
+		escapeString(strings.ToLower(parsedSchema)),
 	)
 	rows, err := d.db.QueryContext(ctx, query)
 	if err != nil {
