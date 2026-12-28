@@ -111,6 +111,10 @@ func TestFitWideDecimals(t *testing.T) {
 	array := func(precision, scale int) schema.Column {
 		return schema.Column{Name: "v", DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: precision, Scale: scale}
 	}
+	key := func(col schema.Column) schema.Column {
+		col.IsPrimaryKey = true
+		return col
+	}
 	for name, tt := range map[string]struct {
 		max          int
 		column, want schema.Column
@@ -124,6 +128,9 @@ func TestFitWideDecimals(t *testing.T) {
 		"array":                   {38, array(76, 38), array(38, 9)},
 		"fits":                    {38, decimal(38, 20), decimal(38, 20)},
 		"bare":                    {38, decimal(0, 0), decimal(0, 0)},
+		"scale above precision":   {38, decimal(40, 50), decimal(40, 50)},
+		"key keeps its decimals":  {38, key(decimal(50, 10)), key(decimal(38, 10))},
+		"key too wide to fit":     {38, key(decimal(76, 38)), key(decimal(76, 38))},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var out bytes.Buffer
