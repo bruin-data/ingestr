@@ -779,6 +779,14 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 			return fmt.Errorf("failed to apply column overrides: %w", err)
 		}
 	}
+	if limiter, ok := p.dest.(destination.DecimalPrecisionLimiter); ok {
+		if destSchema == tableSchema {
+			copied := *tableSchema
+			copied.Columns = slices.Clone(tableSchema.Columns)
+			destSchema = &copied
+		}
+		fitWideDecimals(destSchema, limiter.MaxDecimalPrecision(), p.dest.GetScheme())
+	}
 	p.applyDestinationSchemaConstraints(destSchema)
 
 	if !p.config.NoLoadTimestamp {
@@ -2539,6 +2547,23 @@ func markPrimaryKeyColumns(tableSchema *schema.TableSchema) {
 	}
 	for i := range tableSchema.Columns {
 		tableSchema.Columns[i].IsPrimaryKey = primaryKeys[strings.ToLower(tableSchema.Columns[i].Name)]
+	}
+}
+
+// fitWideDecimals shrinks decimal columns wider than the destination can store.
+// It keeps up to 9 decimals and gives the rest to integer digits, so larger values fail loudly.
+func fitWideDecimals(tableSchema *schema.TableSchema, maxPrecision int, destination string) {
+	for i := range tableSchema.Columns {
+		col := &tableSchema.Columns[i]
+		isDecimal := col.DataType == schema.TypeDecimal || (col.DataType == schema.TypeArray && col.ArrayType == schema.TypeDecimal)
+		if !isDecimal || col.Precision <= maxPrecision {
+			continue
+		}
+		intDigits := min(col.Precision-col.Scale, maxPrecision-min(col.Scale, 9))
+		precision, scale := maxPrecision, maxPrecision-intDigits
+		output.Warnf("Warning: column %q is DECIMAL(%d,%d), but %s stores at most %d digits; loading it as DECIMAL(%d,%d), which rounds extra decimals and fails on values with more than %d integer digits. Use --columns \"%s:string\" to keep every digit\n",
+			col.Name, col.Precision, col.Scale, destination, maxPrecision, precision, scale, intDigits, col.Name)
+		col.Precision, col.Scale = precision, scale
 	}
 }
 

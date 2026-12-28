@@ -103,3 +103,38 @@ func TestKeepUnboundedDecimals(t *testing.T) {
 		})
 	}
 }
+
+func TestFitWideDecimals(t *testing.T) {
+	decimal := func(precision, scale int) schema.Column {
+		return schema.Column{Name: "v", DataType: schema.TypeDecimal, Precision: precision, Scale: scale}
+	}
+	array := func(precision, scale int) schema.Column {
+		return schema.Column{Name: "v", DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: precision, Scale: scale}
+	}
+	for name, tt := range map[string]struct {
+		max          int
+		column, want schema.Column
+	}{
+		"BIGNUMERIC":              {38, decimal(76, 38), decimal(38, 9)},
+		"too many integer digits": {38, decimal(50, 10), decimal(38, 9)},
+		"few decimals":            {38, decimal(40, 5), decimal(38, 5)},
+		"no decimals":             {38, decimal(60, 0), decimal(38, 0)},
+		"mostly decimals":         {38, decimal(39, 30), decimal(38, 29)},
+		"wider limit":             {65, decimal(76, 38), decimal(65, 27)},
+		"array":                   {38, array(76, 38), array(38, 9)},
+		"fits":                    {38, decimal(38, 20), decimal(38, 20)},
+		"bare":                    {38, decimal(0, 0), decimal(0, 0)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			prevOut, prevErr, prevMode := output.Current()
+			t.Cleanup(func() { output.Init(prevOut, prevErr, prevMode) })
+			output.Init(&out, &out, output.ModeText)
+			s := &schema.TableSchema{Columns: []schema.Column{tt.column}}
+			fitWideDecimals(s, tt.max, "duckdb")
+			require.Equal(t, tt.want, s.Columns[0])
+			shrunk := tt.want.Precision != tt.column.Precision || tt.want.Scale != tt.column.Scale
+			require.Equal(t, shrunk, out.Len() > 0, "warns only when the type shrinks")
+		})
+	}
+}
