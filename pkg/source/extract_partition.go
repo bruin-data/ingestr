@@ -573,15 +573,17 @@ func sqlCustomQuerySchemaQuery(query string, quote func(string) string, aliasAS 
 }
 
 func SQLCustomQuerySelectQuery(query string, opts ReadOptions, quote func(string) string, format func(time.Time) string) string {
-	return sqlCustomQuerySelectQuery(query, opts, quote, format, true)
+	return sqlCustomQuerySelectQuery(query, opts, quote, func(opts ReadOptions, quote func(string) string) []string {
+		return SQLExtractPartitionConditions(opts, quote, format)
+	}, true)
 }
 
-func sqlCustomQuerySelectQuery(query string, opts ReadOptions, quote func(string) string, format func(time.Time) string, aliasAS bool) string {
+func sqlCustomQuerySelectQuery(query string, opts ReadOptions, quote func(string) string, partitionConditions func(ReadOptions, func(string) string) []string, aliasAS bool) string {
 	alias := quote(customQueryAlias)
 	qualifiedQuote := func(column string) string {
 		return alias + "." + quote(column)
 	}
-	conditions := SQLExtractPartitionConditions(opts, qualifiedQuote, format)
+	conditions := partitionConditions(opts, qualifiedQuote)
 
 	result := "SELECT * FROM " + customQuerySubquery(query, quote, aliasAS)
 	if len(conditions) > 0 {
