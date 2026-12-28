@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"sort"
@@ -647,13 +649,43 @@ func (s *CustomerIOSource) paginateAndSendPost(ctx context.Context, endpoint str
 	return nil
 }
 
+type statusError struct {
+	endpoint string
+	status   int
+	body     string
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("customerio API %s returned status %d: %s", e.endpoint, e.status, e.body)
+}
+
+// isUnavailableItemErr reports whether Customer.io answered that this individual
+// child item has no data (400, 403, or 404). Other errors (network, expired
+// token, rate limit, server) say nothing about the item and must fail the load.
+func isUnavailableItemErr(err error) bool {
+	var se *statusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	return isUnavailableStatus(se.status)
+}
+
+func isUnavailableStatus(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *CustomerIOSource) fetchSingle(ctx context.Context, endpoint, dataKey string) ([]map[string]interface{}, error) {
 	resp, err := s.client.R(ctx).Get(endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch %s: %w", endpoint, err)
 	}
 	if !resp.IsSuccess() {
-		return nil, fmt.Errorf("customerio API %s returned status %d: %s", endpoint, resp.StatusCode(), resp.String())
+		return nil, &statusError{endpoint: endpoint, status: resp.StatusCode(), body: resp.String()}
 	}
 
 	body, err := jsonDecode(resp.Body())
@@ -689,7 +721,7 @@ func (s *CustomerIOSource) fetchAll(ctx context.Context, endpoint, dataKey strin
 			return nil, fmt.Errorf("failed to fetch %s: %w", endpoint, err)
 		}
 		if !resp.IsSuccess() {
-			return nil, fmt.Errorf("customerio API %s returned status %d: %s", endpoint, resp.StatusCode(), resp.String())
+			return nil, &statusError{endpoint: endpoint, status: resp.StatusCode(), body: resp.String()}
 		}
 
 		body, err := jsonDecode(resp.Body())
@@ -1030,8 +1062,11 @@ func (s *CustomerIOSource) readBroadcastActions(ctx context.Context, opts source
 		endpoint := fmt.Sprintf("/v1/broadcasts/%s/actions", p.id)
 		items, err := s.fetchSingle(ctx, endpoint, "actions")
 		if err != nil {
-			config.Debug("[CUSTOMERIO] Failed to fetch actions for broadcast %s: %v", p.id, err)
-			return nil
+			if isUnavailableItemErr(err) {
+				config.Debug("[CUSTOMERIO] Skipping actions for broadcast %s: %v", p.id, err)
+				return nil
+			}
+			return fmt.Errorf("failed to fetch actions for broadcast %s: %w", p.id, err)
 		}
 
 		for i := range items {
@@ -1071,8 +1106,11 @@ func (s *CustomerIOSource) readCampaignActions(ctx context.Context, opts source.
 		endpoint := fmt.Sprintf("/v1/campaigns/%s/actions", p.id)
 		items, err := s.fetchSingle(ctx, endpoint, "actions")
 		if err != nil {
-			config.Debug("[CUSTOMERIO] Failed to fetch actions for campaign %s: %v", p.id, err)
-			return nil
+			if isUnavailableItemErr(err) {
+				config.Debug("[CUSTOMERIO] Skipping actions for campaign %s: %v", p.id, err)
+				return nil
+			}
+			return fmt.Errorf("failed to fetch actions for campaign %s: %w", p.id, err)
 		}
 
 		for i := range items {
@@ -1114,8 +1152,11 @@ func (s *CustomerIOSource) readNewsletterTestGroups(ctx context.Context, opts so
 		endpoint := fmt.Sprintf("/v1/newsletters/%s/test_groups", p.id)
 		items, err := s.fetchSingle(ctx, endpoint, "test_groups")
 		if err != nil {
-			config.Debug("[CUSTOMERIO] Failed to fetch test_groups for newsletter %s: %v", p.id, err)
-			return nil
+			if isUnavailableItemErr(err) {
+				config.Debug("[CUSTOMERIO] Skipping test_groups for newsletter %s: %v", p.id, err)
+				return nil
+			}
+			return fmt.Errorf("failed to fetch test_groups for newsletter %s: %w", p.id, err)
 		}
 
 		for i := range items {
@@ -1185,8 +1226,11 @@ func (s *CustomerIOSource) readCustomers(ctx context.Context, opts source.ReadOp
 				return fmt.Errorf("failed to fetch segment %s membership: %w", segmentID, err)
 			}
 			if !resp.IsSuccess() {
-				config.Debug("[CUSTOMERIO] Segment %s membership returned status %d, skipping", segmentID, resp.StatusCode())
-				break
+				if isUnavailableStatus(resp.StatusCode()) {
+					config.Debug("[CUSTOMERIO] Segment %s membership returned status %d, skipping", segmentID, resp.StatusCode())
+					break
+				}
+				return &statusError{endpoint: endpoint, status: resp.StatusCode(), body: resp.String()}
 			}
 
 			body, err := jsonDecode(resp.Body())
@@ -1249,18 +1293,19 @@ func (s *CustomerIOSource) readCustomerAttributes(ctx context.Context, opts sour
 		endpoint := fmt.Sprintf("/v1/customers/%s/attributes", p.id)
 		resp, err := s.client.R(ctx).Get(endpoint)
 		if err != nil {
-			config.Debug("[CUSTOMERIO] Failed to fetch attributes for customer %s: %v", p.id, err)
-			return nil
+			return fmt.Errorf("failed to fetch attributes for customer %s: %w", p.id, err)
 		}
 		if !resp.IsSuccess() {
-			config.Debug("[CUSTOMERIO] Customer %s attributes returned status %d, skipping", p.id, resp.StatusCode())
-			return nil
+			if isUnavailableStatus(resp.StatusCode()) {
+				config.Debug("[CUSTOMERIO] Customer %s attributes returned status %d, skipping", p.id, resp.StatusCode())
+				return nil
+			}
+			return &statusError{endpoint: endpoint, status: resp.StatusCode(), body: resp.String()}
 		}
 
 		body, err := jsonDecode(resp.Body())
 		if err != nil {
-			config.Debug("[CUSTOMERIO] Failed to parse attributes for customer %s: %v", p.id, err)
-			return nil
+			return fmt.Errorf("failed to parse attributes for customer %s: %w", p.id, err)
 		}
 
 		raw, ok := body["customer"]
@@ -1328,8 +1373,11 @@ func (s *CustomerIOSource) readCustomerRelationships(ctx context.Context, opts s
 		endpoint := fmt.Sprintf("/v1/customers/%s/relationships", p.id)
 		allItems, err := s.fetchAll(ctx, endpoint, "cio_relationships", nil)
 		if err != nil {
-			config.Debug("[CUSTOMERIO] Failed to fetch relationships for customer %s: %v", p.id, err)
-			return nil
+			if isUnavailableItemErr(err) {
+				config.Debug("[CUSTOMERIO] Skipping relationships for customer %s: %v", p.id, err)
+				return nil
+			}
+			return fmt.Errorf("failed to fetch relationships for customer %s: %w", p.id, err)
 		}
 
 		var processed []map[string]interface{}
@@ -1404,8 +1452,11 @@ func (s *CustomerIOSource) readBroadcastMetrics(ctx context.Context, period stri
 		endpoint := fmt.Sprintf("/v1/broadcasts/%s/metrics", p.id)
 		items, err := s.fetchMetrics(ctx, endpoint, period, steps, nil)
 		if err != nil {
-			config.Debug("[CUSTOMERIO] Failed to fetch metrics for broadcast %s: %v", p.id, err)
-			return nil
+			if isUnavailableItemErr(err) {
+				config.Debug("[CUSTOMERIO] Skipping metrics for broadcast %s: %v", p.id, err)
+				return nil
+			}
+			return fmt.Errorf("failed to fetch metrics for broadcast %s: %w", p.id, err)
 		}
 
 		for i := range items {
@@ -1430,8 +1481,11 @@ func (s *CustomerIOSource) readBroadcastActionMetrics(ctx context.Context, perio
 	return s.runParallel(ctx, toParentItems(broadcasts, "id"), func(ctx context.Context, p parentItem) error {
 		actions, err := s.fetchSingle(ctx, fmt.Sprintf("/v1/broadcasts/%s/actions", p.id), "actions")
 		if err != nil {
-			config.Debug("[CUSTOMERIO] Failed to fetch actions for broadcast %s: %v", p.id, err)
-			return nil
+			if isUnavailableItemErr(err) {
+				config.Debug("[CUSTOMERIO] Skipping actions for broadcast %s: %v", p.id, err)
+				return nil
+			}
+			return fmt.Errorf("failed to fetch actions for broadcast %s: %w", p.id, err)
 		}
 
 		for _, action := range actions {
@@ -1443,8 +1497,11 @@ func (s *CustomerIOSource) readBroadcastActionMetrics(ctx context.Context, perio
 			endpoint := fmt.Sprintf("/v1/broadcasts/%s/actions/%s/metrics", p.id, actionID)
 			items, err := s.fetchMetrics(ctx, endpoint, period, steps, nil)
 			if err != nil {
-				config.Debug("[CUSTOMERIO] Failed to fetch metrics for broadcast %s action %s: %v", p.id, actionID, err)
-				continue
+				if isUnavailableItemErr(err) {
+					config.Debug("[CUSTOMERIO] Skipping metrics for broadcast %s action %s: %v", p.id, actionID, err)
+					continue
+				}
+				return fmt.Errorf("failed to fetch metrics for broadcast %s action %s: %w", p.id, actionID, err)
 			}
 
 			for i := range items {
@@ -1472,8 +1529,11 @@ func (s *CustomerIOSource) readCampaignMetrics(ctx context.Context, period strin
 		endpoint := fmt.Sprintf("/v1/campaigns/%s/metrics", p.id)
 		items, err := s.fetchCampaignMetrics(ctx, endpoint, period, opts)
 		if err != nil {
-			config.Debug("[CUSTOMERIO] Failed to fetch metrics for campaign %s: %v", p.id, err)
-			return nil
+			if isUnavailableItemErr(err) {
+				config.Debug("[CUSTOMERIO] Skipping metrics for campaign %s: %v", p.id, err)
+				return nil
+			}
+			return fmt.Errorf("failed to fetch metrics for campaign %s: %w", p.id, err)
 		}
 
 		for i := range items {
@@ -1496,8 +1556,11 @@ func (s *CustomerIOSource) readCampaignActionMetrics(ctx context.Context, period
 	return s.runParallel(ctx, toParentItems(campaigns, "id"), func(ctx context.Context, p parentItem) error {
 		actions, err := s.fetchSingle(ctx, fmt.Sprintf("/v1/campaigns/%s/actions", p.id), "actions")
 		if err != nil {
-			config.Debug("[CUSTOMERIO] Failed to fetch actions for campaign %s: %v", p.id, err)
-			return nil
+			if isUnavailableItemErr(err) {
+				config.Debug("[CUSTOMERIO] Skipping actions for campaign %s: %v", p.id, err)
+				return nil
+			}
+			return fmt.Errorf("failed to fetch actions for campaign %s: %w", p.id, err)
 		}
 
 		for _, action := range actions {
@@ -1509,8 +1572,11 @@ func (s *CustomerIOSource) readCampaignActionMetrics(ctx context.Context, period
 			endpoint := fmt.Sprintf("/v1/campaigns/%s/actions/%s/metrics", p.id, actionID)
 			items, err := s.fetchCampaignMetrics(ctx, endpoint, period, opts)
 			if err != nil {
-				config.Debug("[CUSTOMERIO] Failed to fetch metrics for campaign %s action %s: %v", p.id, actionID, err)
-				continue
+				if isUnavailableItemErr(err) {
+					config.Debug("[CUSTOMERIO] Skipping metrics for campaign %s action %s: %v", p.id, actionID, err)
+					continue
+				}
+				return fmt.Errorf("failed to fetch metrics for campaign %s action %s: %w", p.id, actionID, err)
 			}
 
 			for i := range items {
@@ -1543,8 +1609,11 @@ func (s *CustomerIOSource) readNewsletterMetrics(ctx context.Context, period str
 		endpoint := fmt.Sprintf("/v1/newsletters/%s/metrics", p.id)
 		items, err := s.fetchMetrics(ctx, endpoint, period, steps, nil)
 		if err != nil {
-			config.Debug("[CUSTOMERIO] Failed to fetch metrics for newsletter %s: %v", p.id, err)
-			return nil
+			if isUnavailableItemErr(err) {
+				config.Debug("[CUSTOMERIO] Skipping metrics for newsletter %s: %v", p.id, err)
+				return nil
+			}
+			return fmt.Errorf("failed to fetch metrics for newsletter %s: %w", p.id, err)
 		}
 
 		for i := range items {
@@ -1574,7 +1643,7 @@ func (s *CustomerIOSource) fetchMetrics(ctx context.Context, endpoint, period st
 		return nil, fmt.Errorf("failed to fetch %s: %w", endpoint, err)
 	}
 	if !resp.IsSuccess() {
-		return nil, fmt.Errorf("customerio API %s returned status %d: %s", endpoint, resp.StatusCode(), resp.String())
+		return nil, &statusError{endpoint: endpoint, status: resp.StatusCode(), body: resp.String()}
 	}
 
 	body, err := jsonDecode(resp.Body())
@@ -1602,7 +1671,7 @@ func (s *CustomerIOSource) fetchCampaignMetrics(ctx context.Context, endpoint, p
 		return nil, fmt.Errorf("failed to fetch %s: %w", endpoint, err)
 	}
 	if !resp.IsSuccess() {
-		return nil, fmt.Errorf("customerio API %s returned status %d: %s", endpoint, resp.StatusCode(), resp.String())
+		return nil, &statusError{endpoint: endpoint, status: resp.StatusCode(), body: resp.String()}
 	}
 
 	body, err := jsonDecode(resp.Body())
@@ -1725,8 +1794,11 @@ func (s *CustomerIOSource) getAllCustomerIDs(ctx context.Context) ([]string, err
 				return nil, fmt.Errorf("failed to fetch segment %s membership: %w", segmentID, err)
 			}
 			if !resp.IsSuccess() {
-				config.Debug("[CUSTOMERIO] Segment %s membership returned status %d, skipping", segmentID, resp.StatusCode())
-				break
+				if isUnavailableStatus(resp.StatusCode()) {
+					config.Debug("[CUSTOMERIO] Segment %s membership returned status %d, skipping", segmentID, resp.StatusCode())
+					break
+				}
+				return nil, &statusError{endpoint: endpoint, status: resp.StatusCode(), body: resp.String()}
 			}
 
 			body, err := jsonDecode(resp.Body())
