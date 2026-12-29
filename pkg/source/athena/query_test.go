@@ -110,6 +110,7 @@ func TestArraySelectExpr(t *testing.T) {
 		{"array(row(x time(3), y integer))", ""},
 		{"array(time with time zone)", `json_format(CAST(CAST("c" AS array(varchar)) AS JSON)) AS "c"`},
 		{"array(array(varbinary))", ""},
+		{"array<array<binary>>", ""},
 		{"varchar", ""},
 	}
 	for _, tt := range tests {

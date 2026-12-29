@@ -94,7 +94,7 @@ func buildSelectQuery(database, table string, columns []schema.Column, selectExp
 // jsonUnsafeTypeRe matches the table column types Athena cannot cast to JSON. Row field names
 // are always followed by a space and their type, so they never match.
 var (
-	jsonUnsafeTypeRe = regexp.MustCompile(`\b(varbinary|binary|char|time|zone|uuid)(\s*[(),]| with|$)`)
+	jsonUnsafeTypeRe = regexp.MustCompile(`\b(varbinary|binary|char|time|zone|uuid)(\s*[(),<>]| with|$)`)
 	complexTypeRe    = regexp.MustCompile(`^(array|row|map|struct)\b`)
 )
 
