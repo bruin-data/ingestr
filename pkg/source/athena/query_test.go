@@ -29,7 +29,7 @@ func TestBuildSelectQuery_IncrementalLiteralMatchesColumnType(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cols := []schema.Column{{Name: "k", DataType: tt.dt}}
-			q := buildSelectQuery("db", "tbl", cols, tt.dt, source.ReadOptions{IncrementalKey: "k", IntervalStart: &start, IntervalEnd: &end})
+			q := buildSelectQuery("db", "tbl", cols, nil, tt.dt, source.ReadOptions{IncrementalKey: "k", IntervalStart: &start, IntervalEnd: &end})
 			assert.Contains(t, q, tt.want)
 		})
 	}
@@ -91,15 +91,28 @@ func TestAppendFromString(t *testing.T) {
 	}
 }
 
-func TestBuildSelectQuery_ReadsArraysAsJSON(t *testing.T) {
-	cols := []schema.Column{
-		{Name: "id", DataType: schema.TypeInt64},
-		{Name: "tags", DataType: schema.TypeArray, ArrayType: schema.TypeString},
-		{Name: "amounts", DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: 22, Scale: 2},
-		{Name: "blobs", DataType: schema.TypeArray, ArrayType: schema.TypeBinary},
+func TestArraySelectExpr(t *testing.T) {
+	tests := []struct {
+		athenaType string
+		want       string // empty when the column must be read as text
+	}{
+		{"array(varchar(6))", `json_format(CAST("c" AS JSON)) AS "c"`},
+		{"array(decimal(22,2))", `json_format(CAST("c" AS JSON)) AS "c"`},
+		{"array(timestamp(3))", `json_format(CAST("c" AS JSON)) AS "c"`},
+		{"array(row(x integer, y varchar))", `json_format(CAST("c" AS JSON)) AS "c"`},
+		{"array(varbinary)", `json_format(CAST(transform("c", x -> '0x' || to_hex(x)) AS JSON)) AS "c"`},
+		{"array(char(3))", `json_format(CAST(CAST("c" AS array(varchar)) AS JSON)) AS "c"`},
+		{"array(timestamp(6) with time zone)", `json_format(CAST(CAST("c" AS array(varchar)) AS JSON)) AS "c"`},
+		{"array(uuid)", `json_format(CAST(CAST("c" AS array(varchar)) AS JSON)) AS "c"`},
+		{"array(row(b varbinary))", ""},
+		{"array(array(varbinary))", ""},
+		{"varchar", ""},
 	}
-	q := buildSelectQuery("db", "tbl", cols, schema.TypeString, source.ReadOptions{})
-	assert.Equal(t, `SELECT "id", json_format(CAST("tags" AS JSON)) AS "tags", `+
-		`json_format(CAST("amounts" AS JSON)) AS "amounts", `+
-		`json_format(CAST(transform("blobs", x -> '0x' || to_hex(x)) AS JSON)) AS "blobs" FROM "db"."tbl"`, q)
+	for _, tt := range tests {
+		t.Run(tt.athenaType, func(t *testing.T) {
+			got, ok := arraySelectExpr("c", tt.athenaType)
+			assert.Equal(t, tt.want != "", ok)
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -61,20 +62,13 @@ func quoteQualifiedTable(database, table string) string {
 	return quoteIdent(database) + "." + quoteIdent(table)
 }
 
-func buildSelectQuery(database, table string, columns []schema.Column, incrementalType schema.DataType, opts source.ReadOptions) string {
+func buildSelectQuery(database, table string, columns []schema.Column, selectExprs map[string]string, incrementalType schema.DataType, opts source.ReadOptions) string {
 	colNames := make([]string, len(columns))
 	for i, col := range columns {
 		colNames[i] = quoteIdent(col.Name)
-		if col.DataType != schema.TypeArray {
-			continue
+		if expr, ok := selectExprs[col.Name]; ok {
+			colNames[i] = expr
 		}
-		// Array text is ambiguous ('null' vs NULL, commas in strings), so arrays are read as JSON.
-		// varbinary cannot be cast to JSON, so it is sent as hex.
-		arr := colNames[i]
-		if col.ArrayType == schema.TypeBinary {
-			arr = fmt.Sprintf("transform(%s, x -> '0x' || to_hex(x))", arr)
-		}
-		colNames[i] = fmt.Sprintf("json_format(CAST(%s AS JSON)) AS %s", arr, quoteIdent(col.Name))
 	}
 
 	query := fmt.Sprintf("SELECT %s FROM %s", strings.Join(colNames, ", "), quoteQualifiedTable(database, table))
@@ -95,6 +89,33 @@ func buildSelectQuery(database, table string, columns []schema.Column, increment
 		query += fmt.Sprintf(" LIMIT %d", opts.Limit)
 	}
 	return query
+}
+
+// jsonUnsafeTypeRe matches the table column types Athena cannot cast to JSON.
+var (
+	jsonUnsafeTypeRe = regexp.MustCompile(`\b(varbinary|binary|char|time|zone|uuid)\b`)
+	complexTypeRe    = regexp.MustCompile(`^(array|row|map|struct)\b`)
+)
+
+// arraySelectExpr returns the expression that reads an array column as JSON, since array text
+// is ambiguous ('null' vs NULL, commas in strings). It returns false when Athena cannot cast it.
+func arraySelectExpr(name, athenaType string) (string, bool) {
+	m := arrayRe.FindStringSubmatch(strings.ToLower(strings.TrimSpace(athenaType)))
+	if m == nil {
+		return "", false
+	}
+	inner := strings.TrimSpace(m[1] + m[2])
+	expr := quoteIdent(name)
+	switch {
+	case !jsonUnsafeTypeRe.MatchString(inner):
+	case inner == "varbinary" || inner == "binary":
+		expr = fmt.Sprintf("transform(%s, x -> '0x' || to_hex(x))", expr)
+	case complexTypeRe.MatchString(inner):
+		return "", false
+	default:
+		expr = fmt.Sprintf("CAST(%s AS array(varchar))", expr)
+	}
+	return fmt.Sprintf("json_format(CAST(%s AS JSON)) AS %s", expr, quoteIdent(name)), true
 }
 
 func incrementalKeyType(columns []schema.Column, name string) schema.DataType {
