@@ -962,6 +962,11 @@ func parseClickHouseURI(uri string) (*clickhouse.Options, string, string, string
 		opts.TLS.InsecureSkipVerify = true
 	}
 
+	opts.Compression, err = parseCompression(query.Get("compress"))
+	if err != nil {
+		return nil, "", "", "", nil, err
+	}
+
 	engineType := query.Get("engine")
 	cluster := query.Get("cluster")
 	engineSettings := map[string]string{}
@@ -973,6 +978,19 @@ func parseClickHouseURI(uri string) (*clickhouse.Options, string, string, string
 	}
 
 	return opts, database, cluster, engineType, engineSettings, nil
+}
+
+func parseCompression(value string) (*clickhouse.Compression, error) {
+	switch value {
+	case "", "none", "false", "0":
+		return nil, nil
+	case "lz4", "true", "1":
+		return &clickhouse.Compression{Method: clickhouse.CompressionLZ4}, nil
+	case "zstd":
+		return &clickhouse.Compression{Method: clickhouse.CompressionZSTD}, nil
+	default:
+		return nil, fmt.Errorf("invalid compress value %q: use lz4, zstd or none", value)
+	}
 }
 
 func (d *ClickHouseDestination) parseTableName(table string) (string, string) {

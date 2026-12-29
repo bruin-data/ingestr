@@ -3,10 +3,12 @@ package clickhouse
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
@@ -253,6 +255,41 @@ func TestParseClickHouseURI_Engine(t *testing.T) {
 				if engineSettings[k] != v {
 					t.Errorf("settings[%q]: got %q, want %q", k, engineSettings[k], v)
 				}
+			}
+		})
+	}
+}
+
+func TestParseClickHouseURI_Compress(t *testing.T) {
+	tests := []struct {
+		name    string
+		query   string
+		want    *clickhouse.Compression
+		wantErr bool
+	}{
+		{name: "unset", query: ""},
+		{name: "none", query: "?compress=none"},
+		{name: "false", query: "?compress=false"},
+		{name: "true", query: "?compress=true", want: &clickhouse.Compression{Method: clickhouse.CompressionLZ4}},
+		{name: "lz4", query: "?compress=lz4", want: &clickhouse.Compression{Method: clickhouse.CompressionLZ4}},
+		{name: "zstd", query: "?secure=1&compress=zstd", want: &clickhouse.Compression{Method: clickhouse.CompressionZSTD}},
+		{name: "http-only method", query: "?compress=gzip", wantErr: true},
+		{name: "unknown", query: "?compress=fast", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts, _, _, _, _, err := parseClickHouseURI("clickhouse://user:pw@localhost:9000/db" + tt.query)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(opts.Compression, tt.want) {
+				t.Errorf("compression: got %+v, want %+v", opts.Compression, tt.want)
 			}
 		})
 	}
