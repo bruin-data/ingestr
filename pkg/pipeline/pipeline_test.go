@@ -4587,6 +4587,12 @@ func TestApplyReverseETLNamingRejectsUnknownConvention(t *testing.T) {
 	}
 }
 
+func TestCanonicalCDCStateURIIgnoresDatabricksCredentials(t *testing.T) {
+	base := canonicalCDCStateURI("databricks://token:pat@host?http_path=warehouse&catalog=main")
+	require.Equal(t, base, canonicalCDCStateURI("databricks://host?http_path=warehouse&catalog=main&client_id=app&client_secret=secret"))
+	require.NotEqual(t, base, canonicalCDCStateURI("databricks://host?http_path=warehouse&catalog=other&client_id=app&client_secret=secret"))
+}
+
 func TestCanonicalCDCStateURIIgnoresStarRocksConnectionSettings(t *testing.T) {
 	base := canonicalCDCStateURI("starrocks://root:pw@sr:9030/analytics")
 	require.Equal(t, base, canonicalCDCStateURI("starrocks://other@sr:9030/analytics?http_port=8040&replication_num=1&ssl=true"))

@@ -3488,6 +3488,10 @@ func canonicalCDCStateURI(rawURI string) string {
 			query.Del(key)
 		}
 	}
+	if parsed.Scheme == "databricks" {
+		query.Del("client_id")
+		query.Del("client_secret")
+	}
 	// StarRocks connection settings do not identify the destination; fixing a
 	// wrong load port must not orphan the connector's existing claims.
 	if strings.EqualFold(parsed.Scheme, "starrocks") {
