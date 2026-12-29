@@ -10,7 +10,9 @@ ingestr ingest \
   --dest-table dest.orders
 ```
 
-Set `stream` to the stream name and `--source-table` to the topic name. URL-encode special characters in credentials. Use a trusted network because this connection uses plaintext TCP.
+Set `stream` to the stream name and `--source-table` to the topic name. URL-encode special characters in credentials.
+
+The connection is unencrypted by default. Add `&tls=true` to use TLS. Set `tls_ca_file` to the path of a CA certificate if the system does not trust the server certificate, and `tls_domain` if the certificate names a different host.
 
 ## Batch
 

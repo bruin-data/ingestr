@@ -1,6 +1,7 @@
 package iggy
 
 import (
+	"net/url"
 	"testing"
 
 	"github.com/bruin-data/ingestr/internal/config"
@@ -18,6 +19,28 @@ func TestPayload(t *testing.T) {
 		value, kind := encodePayload([]byte(tc.input))
 		require.Equal(t, tc.expected, value)
 		require.Equal(t, tc.kind, kind)
+	}
+}
+
+func TestTLSOptions(t *testing.T) {
+	for _, tc := range []struct {
+		query   string
+		options int
+		valid   bool
+	}{
+		{"", 0, true},
+		{"tls=false", 0, true},
+		{"tls=true", 1, true},
+		{"tls=true&tls_domain=iggy.internal&tls_ca_file=/ca.pem", 1, true},
+		{"tls=yes", 0, false},
+		{"tls_ca_file=/ca.pem", 0, false},
+		{"tls=false&tls_domain=iggy.internal", 0, false},
+	} {
+		query, err := url.ParseQuery(tc.query)
+		require.NoError(t, err)
+		options, err := tlsOptions(query)
+		require.Equal(t, tc.valid, err == nil, tc.query)
+		require.Len(t, options, tc.options, tc.query)
 	}
 }
 
