@@ -3,9 +3,11 @@ package athena
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -60,10 +62,13 @@ func quoteQualifiedTable(database, table string) string {
 	return quoteIdent(database) + "." + quoteIdent(table)
 }
 
-func buildSelectQuery(database, table string, columns []schema.Column, incrementalType schema.DataType, opts source.ReadOptions) string {
+func buildSelectQuery(database, table string, columns []schema.Column, selectExprs map[string]string, incrementalType schema.DataType, opts source.ReadOptions) string {
 	colNames := make([]string, len(columns))
 	for i, col := range columns {
 		colNames[i] = quoteIdent(col.Name)
+		if expr, ok := selectExprs[col.Name]; ok {
+			colNames[i] = expr
+		}
 	}
 
 	query := fmt.Sprintf("SELECT %s FROM %s", strings.Join(colNames, ", "), quoteQualifiedTable(database, table))
@@ -84,6 +89,34 @@ func buildSelectQuery(database, table string, columns []schema.Column, increment
 		query += fmt.Sprintf(" LIMIT %d", opts.Limit)
 	}
 	return query
+}
+
+// jsonUnsafeTypeRe matches the table column types Athena cannot cast to JSON. Row field names
+// are always followed by a space and their type, so they never match.
+var (
+	jsonUnsafeTypeRe = regexp.MustCompile(`\b(varbinary|binary|char|time|zone|uuid)(\s*[(),<>]| with|$)`)
+	complexTypeRe    = regexp.MustCompile(`^(array|row|map|struct)\b`)
+)
+
+// arraySelectExpr returns the expression that reads an array column as JSON, since array text
+// is ambiguous ('null' vs NULL, commas in strings). It returns false when Athena cannot cast it.
+func arraySelectExpr(name, athenaType string) (string, bool) {
+	m := arrayRe.FindStringSubmatch(strings.ToLower(strings.TrimSpace(athenaType)))
+	if m == nil {
+		return "", false
+	}
+	inner := strings.TrimSpace(m[1] + m[2])
+	expr := quoteIdent(name)
+	switch {
+	case !jsonUnsafeTypeRe.MatchString(inner):
+	case inner == "varbinary" || inner == "binary":
+		expr = fmt.Sprintf("transform(%s, x -> '0x' || to_hex(x))", expr)
+	case complexTypeRe.MatchString(inner):
+		return "", false
+	default:
+		expr = fmt.Sprintf("CAST(%s AS array(varchar))", expr)
+	}
+	return fmt.Sprintf("json_format(CAST(%s AS JSON)) AS %s", expr, quoteIdent(name)), true
 }
 
 func incrementalKeyType(columns []schema.Column, name string) schema.DataType {
@@ -423,21 +456,15 @@ func appendFromString(builder array.Builder, val *string, col schema.Column) err
 			b.Append(dec)
 		}
 	case *array.ListBuilder:
-		elems, err := parseArrayLiteral(s)
-		if err != nil {
-			b.AppendNull()
-			return nil
+		var elems []json.RawMessage
+		if err := json.Unmarshal([]byte(s), &elems); err != nil {
+			return fmt.Errorf("invalid JSON array %q: %w", s, err)
 		}
 		b.Append(true)
 		vb := b.ValueBuilder()
 		elemCol := schema.Column{DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale}
-		for _, e := range elems {
-			ev := &e
-			// Inside an array the text null is the only sign of a NULL element.
-			if strings.EqualFold(e, "null") {
-				ev = nil
-			}
-			if err := appendFromString(vb, ev, elemCol); err != nil {
+		for _, raw := range elems {
+			if err := appendFromString(vb, jsonElementText(raw), elemCol); err != nil {
 				return err
 			}
 		}
@@ -478,78 +505,15 @@ func parseTimestamp(s string) (time.Time, error) {
 	return time.Time{}, errors.New("invalid timestamp")
 }
 
-func parseArrayLiteral(s string) ([]string, error) {
-	s = strings.TrimSpace(s)
-	if s == "" || strings.EqualFold(s, "null") {
-		return nil, errors.New("null array")
+// jsonElementText returns a JSON array element as the text appendFromString parses: strings unquoted,
+// other values as raw JSON, and JSON null as a missing value.
+func jsonElementText(raw json.RawMessage) *string {
+	if string(raw) == "null" {
+		return nil
 	}
-	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
-		s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		text = string(raw)
 	}
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return []string{}, nil
-	}
-
-	out, balanced := splitArrayElements(s, true)
-	if !balanced {
-		// A bracket that is part of a string, not a nested value.
-		out, _ = splitArrayElements(s, false)
-	}
-	return out, nil
-}
-
-// splitArrayElements splits on commas outside quotes and, if nested is set, outside inner arrays and rows.
-// It also reports whether every bracket was closed.
-func splitArrayElements(s string, nested bool) ([]string, bool) {
-	var (
-		out      []string
-		current  strings.Builder
-		inQuotes bool
-		escaped  bool
-		depth    int
-	)
-	balanced := true
-
-	flush := func() {
-		tok := strings.TrimSpace(current.String())
-		current.Reset()
-		if len(tok) >= 2 && tok[0] == '"' && tok[len(tok)-1] == '"' {
-			tok = tok[1 : len(tok)-1]
-		}
-		out = append(out, tok)
-	}
-
-	for _, r := range s {
-		if escaped {
-			current.WriteRune(r)
-			escaped = false
-			continue
-		}
-		if r == '\\' && inQuotes {
-			escaped = true
-			continue
-		}
-		if r == '"' {
-			inQuotes = !inQuotes
-			current.WriteRune(r)
-			continue
-		}
-		if nested && !inQuotes {
-			switch r {
-			case '[', '{':
-				depth++
-			case ']', '}':
-				depth--
-				balanced = balanced && depth >= 0
-			}
-		}
-		if r == ',' && !inQuotes && depth <= 0 {
-			flush()
-			continue
-		}
-		current.WriteRune(r)
-	}
-	flush()
-	return out, balanced && depth == 0
+	return &text
 }

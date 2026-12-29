@@ -29,7 +29,7 @@ func TestBuildSelectQuery_IncrementalLiteralMatchesColumnType(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cols := []schema.Column{{Name: "k", DataType: tt.dt}}
-			q := buildSelectQuery("db", "tbl", cols, tt.dt, source.ReadOptions{IncrementalKey: "k", IntervalStart: &start, IntervalEnd: &end})
+			q := buildSelectQuery("db", "tbl", cols, nil, tt.dt, source.ReadOptions{IncrementalKey: "k", IntervalStart: &start, IntervalEnd: &end})
 			assert.Contains(t, q, tt.want)
 		})
 	}
@@ -58,17 +58,13 @@ func TestAppendFromString(t *testing.T) {
 		{"json", nil, `[null]`},
 		{"integer", text(" 7 "), `[7]`},
 		{"integer", text(""), `[null]`},
-		{"array<varchar>", text("[a, null, b]"), `[["a",null,"b"]]`},
-		{"array<varchar>", text("[a, , b]"), `[["a","","b"]]`},
-		{"array<varchar>", text(`[C:\tmp, x]`), `[["C:\\tmp","x"]]`},
-		{"array<varchar>", text(`["a, \"b\"", c]`), `[["a, \"b\"","c"]]`},
-		{"array<varchar>", text("[a[, b]"), `[["a[","b"]]`},
-		{"array<varchar>", text("[a], b[]"), `[["a]","b["]]`},
-		{"array<varchar>", text("[]"), `[[]]`},
-		{"array<integer>", text("[1, null, 3]"), `[[1,null,3]]`},
-		{"array<array<integer>>", text("[[1, 2], [3]]"), `[[["1","2"],["3"]]]`},
-		{"array(varchar)", text("[a, b]"), `[["a","b"]]`},
-		{"array(row(x integer, y integer))", text("[{x=1, y=2}, {x=3, y=4}]"), `[["{x=1, y=2}","{x=3, y=4}"]]`},
+		{"array(varchar)", text(`["a","null",null,""," sp ","x, y","q\"u","C:\\tmp","[b"]`), `[["a","null",null,""," sp ","x, y","q\"u","C:\\tmp","[b"]]`},
+		{"array(varchar)", text(`[]`), `[[]]`},
+		{"array(integer)", text(`[1,null,3]`), `[[1,null,3]]`},
+		{"array(decimal(22,2))", text(`[12345678901234567890.12]`), `[["12345678901234567890.12"]]`},
+		{"array(varbinary)", text(`["0x00FF"]`), `[["AP8="]]`},
+		{"array(array(integer))", text(`[[1,2],[3]]`), `[[["1","2"],["3"]]]`},
+		{"array(row(x integer, y varchar))", text(`[{"x":1,"y":"a"}]`), `[["{\"x\":1,\"y\":\"a\"}"]]`},
 	}
 
 	for _, tt := range tests {
@@ -91,6 +87,37 @@ func TestAppendFromString(t *testing.T) {
 			got, err := arr.MarshalJSON()
 			require.NoError(t, err)
 			assert.JSONEq(t, tt.want, string(got))
+		})
+	}
+}
+
+func TestArraySelectExpr(t *testing.T) {
+	tests := []struct {
+		athenaType string
+		want       string // empty when the column must be read as text
+	}{
+		{"array(varchar(6))", `json_format(CAST("c" AS JSON)) AS "c"`},
+		{"array(decimal(22,2))", `json_format(CAST("c" AS JSON)) AS "c"`},
+		{"array(timestamp(3))", `json_format(CAST("c" AS JSON)) AS "c"`},
+		{"array(row(x integer, y varchar))", `json_format(CAST("c" AS JSON)) AS "c"`},
+		{"array(varbinary)", `json_format(CAST(transform("c", x -> '0x' || to_hex(x)) AS JSON)) AS "c"`},
+		{"array(char(3))", `json_format(CAST(CAST("c" AS array(varchar)) AS JSON)) AS "c"`},
+		{"array(timestamp(6) with time zone)", `json_format(CAST(CAST("c" AS array(varchar)) AS JSON)) AS "c"`},
+		{"array(uuid)", `json_format(CAST(CAST("c" AS array(varchar)) AS JSON)) AS "c"`},
+		{"array(row(time integer, uuid varchar))", `json_format(CAST("c" AS JSON)) AS "c"`},
+		{"array(row(b varbinary))", ""},
+		{"array(row(time integer, mixed case varbinary))", ""},
+		{"array(row(x time(3), y integer))", ""},
+		{"array(time with time zone)", `json_format(CAST(CAST("c" AS array(varchar)) AS JSON)) AS "c"`},
+		{"array(array(varbinary))", ""},
+		{"array<array<binary>>", ""},
+		{"varchar", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.athenaType, func(t *testing.T) {
+			got, ok := arraySelectExpr("c", tt.athenaType)
+			assert.Equal(t, tt.want != "", ok)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

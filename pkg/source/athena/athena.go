@@ -87,7 +87,7 @@ func (s *AthenaSource) GetTable(ctx context.Context, req source.TableRequest) (s
 		return source.CustomQueryTable(req, s.ExecuteCustomQuery)
 	}
 
-	tableSchema, err := s.getSchema(ctx, req.Name)
+	tableSchema, selectExprs, err := s.getSchema(ctx, req.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -113,15 +113,15 @@ func (s *AthenaSource) GetTable(ctx context.Context, req source.TableRequest) (s
 			return tableSchema, nil
 		},
 		ReadFn: func(ctx context.Context, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
-			return s.read(ctx, tableName, tableSchema, opts)
+			return s.read(ctx, tableName, tableSchema, selectExprs, opts)
 		},
 	}, nil
 }
 
-func (s *AthenaSource) getSchema(ctx context.Context, table string) (*schema.TableSchema, error) {
+func (s *AthenaSource) getSchema(ctx context.Context, table string) (*schema.TableSchema, map[string]string, error) {
 	db, tbl, err := s.parseQualifiedTable(table)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	q := fmt.Sprintf(
@@ -132,19 +132,20 @@ func (s *AthenaSource) getSchema(ctx context.Context, table string) (*schema.Tab
 
 	cols, rows, err := s.queryAll(ctx, q, db)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(cols) < 3 {
-		return nil, fmt.Errorf("unexpected schema query result: expected 3 columns, got %d", len(cols))
+		return nil, nil, fmt.Errorf("unexpected schema query result: expected 3 columns, got %d", len(cols))
 	}
 	if len(rows) == 0 {
-		return nil, fmt.Errorf("table %s not found or has no columns", table)
+		return nil, nil, fmt.Errorf("table %s not found or has no columns", table)
 	}
 
 	result := &schema.TableSchema{
 		Name:   tbl,
 		Schema: db,
 	}
+	selectExprs := map[string]string{}
 	for _, r := range rows {
 		if len(r) < 3 {
 			continue
@@ -154,6 +155,13 @@ func (s *AthenaSource) getSchema(ctx context.Context, table string) (*schema.Tab
 		nullable := strings.EqualFold(r[2], "YES")
 
 		dt, precision, scale, arrayType := MapAthenaToDataType(typ)
+		if dt == schema.TypeArray {
+			if expr, ok := arraySelectExpr(name, typ); ok {
+				selectExprs[name] = expr
+			} else {
+				dt, precision, scale, arrayType = schema.TypeString, 0, 0, schema.TypeUnknown
+			}
+		}
 		result.Columns = append(result.Columns, schema.Column{
 			Name:      name,
 			DataType:  dt,
@@ -164,10 +172,10 @@ func (s *AthenaSource) getSchema(ctx context.Context, table string) (*schema.Tab
 		})
 	}
 
-	return result, nil
+	return result, selectExprs, nil
 }
 
-func (s *AthenaSource) read(ctx context.Context, table string, tableSchema *schema.TableSchema, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
+func (s *AthenaSource) read(ctx context.Context, table string, tableSchema *schema.TableSchema, selectExprs map[string]string, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
 	if s.client == nil {
 		return nil, errors.New("athena source not connected")
 	}
@@ -188,7 +196,7 @@ func (s *AthenaSource) read(ctx context.Context, table string, tableSchema *sche
 	out := make(chan source.RecordBatchResult, 8)
 	go func() {
 		defer close(out)
-		query := buildSelectQuery(db, tbl, columns, incrementalKeyType(tableSchema.Columns, opts.IncrementalKey), opts)
+		query := buildSelectQuery(db, tbl, columns, selectExprs, incrementalKeyType(tableSchema.Columns, opts.IncrementalKey), opts)
 		if err := s.streamQuery(ctx, query, db, arrowSchema, columns, batchSize, opts.MaxBatchBytes, out); err != nil {
 			out <- source.RecordBatchResult{Err: err}
 		}
