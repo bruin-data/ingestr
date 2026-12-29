@@ -68,6 +68,9 @@ func TestLive(t *testing.T) {
 	require.EqualValues(t, 2, count(out))
 	require.EqualValues(t, 2, count(read(source.ReadOptions{IntervalEnd: &cutoff})))
 	require.EqualValues(t, 1, count(read(source.ReadOptions{IntervalStart: &cutoff})))
+	epoch, future := time.Unix(-1, 0), time.Now().Add(time.Hour)
+	require.EqualValues(t, 3, count(read(source.ReadOptions{IntervalStart: &epoch})))
+	require.Zero(t, count(read(source.ReadOptions{IntervalStart: &future})))
 	consume := func(want int64, commit bool) {
 		s := connect()
 		defer func() { require.NoError(t, s.Close(ctx)) }()
