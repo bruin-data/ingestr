@@ -409,8 +409,13 @@ func CheckDecimalPrecision(tableSchema *schema.TableSchema, maxPrecision int, de
 		if !isDecimal || col.Precision <= maxPrecision {
 			continue
 		}
-		return fmt.Errorf("column %q is DECIMAL(%d,%d), but %s stores at most %d digits; use --columns \"%s:decimal(%d,%d)\" to load it with fewer digits, or --columns \"%s:string\" to keep every digit",
-			col.Name, col.Precision, col.Scale, destinationName, maxPrecision, col.Name, maxPrecision, min(col.Scale, 9), col.Name)
+		prefix := fmt.Sprintf("column %q is DECIMAL(%d,%d), but %s stores at most %d digits", col.Name, col.Precision, col.Scale, destinationName, maxPrecision)
+		// A decimal override replaces the whole list for most sources, so arrays only get the string fix.
+		if col.DataType == schema.TypeArray {
+			return fmt.Errorf("%s; use --columns \"%s:string\" to load it", prefix, col.Name)
+		}
+		return fmt.Errorf("%s; use --columns \"%s:decimal(%d,%d)\" to load it with fewer digits, or --columns \"%s:string\" to keep every digit",
+			prefix, col.Name, maxPrecision, min(col.Scale, 9), col.Name)
 	}
 	return nil
 }

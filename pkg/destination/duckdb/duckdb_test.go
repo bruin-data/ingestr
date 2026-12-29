@@ -957,16 +957,21 @@ func TestPrepareTableRejectsDecimalsWiderThanDuckDB(t *testing.T) {
 	dest, _ := connectTestDuckDB(t, ctx)
 	require.NoError(t, dest.Exec(ctx, `CREATE TABLE wide (id BIGINT); INSERT INTO wide VALUES (1)`))
 
-	for _, col := range []schema.Column{
-		{Name: "bn", DataType: schema.TypeDecimal, Precision: 76, Scale: 38},
-		{Name: "bn", DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: 40, Scale: 2},
+	for _, tt := range []struct {
+		col schema.Column
+		fix string
+	}{
+		{schema.Column{Name: "bn", DataType: schema.TypeDecimal, Precision: 76, Scale: 38}, `--columns "bn:decimal(38,9)"`},
+		{schema.Column{Name: "bn", DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: 40, Scale: 2}, `--columns "bn:string"`},
 	} {
 		err := dest.PrepareTable(ctx, destination.PrepareOptions{
-			Table: "wide", Schema: &schema.TableSchema{Columns: []schema.Column{col}}, DropFirst: true,
+			Table: "wide", Schema: &schema.TableSchema{Columns: []schema.Column{tt.col}}, DropFirst: true,
 		})
 		require.ErrorContains(t, err, `column "bn"`)
-		require.ErrorContains(t, err, fmt.Sprintf(`--columns "bn:decimal(38,%d)"`, min(col.Scale, 9)))
-		require.ErrorContains(t, err, `--columns "bn:string"`)
+		require.ErrorContains(t, err, tt.fix)
+		if tt.col.DataType == schema.TypeArray {
+			require.NotContains(t, err.Error(), "decimal(", "a decimal override would replace the whole list")
+		}
 	}
 	existing, err := dest.GetTableSchema(ctx, "wide")
 	require.NoError(t, err)
