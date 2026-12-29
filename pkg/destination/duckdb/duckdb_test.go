@@ -952,6 +952,27 @@ func TestPrepareTable_CreateTable(t *testing.T) {
 	assert.Equal(t, 1, count, "table should exist")
 }
 
+func TestPrepareTableRejectsDecimalsWiderThanDuckDB(t *testing.T) {
+	ctx := t.Context()
+	dest, _ := connectTestDuckDB(t, ctx)
+	require.NoError(t, dest.Exec(ctx, `CREATE TABLE wide (id BIGINT); INSERT INTO wide VALUES (1)`))
+
+	for _, col := range []schema.Column{
+		{Name: "bn", DataType: schema.TypeDecimal, Precision: 76, Scale: 38},
+		{Name: "bn", DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: 40, Scale: 2},
+	} {
+		err := dest.PrepareTable(ctx, destination.PrepareOptions{
+			Table: "wide", Schema: &schema.TableSchema{Columns: []schema.Column{col}}, DropFirst: true,
+		})
+		require.ErrorContains(t, err, `column "bn"`)
+		require.ErrorContains(t, err, fmt.Sprintf(`--columns "bn:decimal(38,%d)"`, min(col.Scale, 9)))
+		require.ErrorContains(t, err, `--columns "bn:string"`)
+	}
+	existing, err := dest.GetTableSchema(ctx, "wide")
+	require.NoError(t, err)
+	require.NotNil(t, existing, "a failed replace keeps the existing table")
+}
+
 func TestPrepareTable_AppendSkipsPrimaryKeyConstraint(t *testing.T) {
 	ctx := context.Background()
 	dest, _ := connectTestDuckDB(t, ctx)

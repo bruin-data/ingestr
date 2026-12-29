@@ -401,6 +401,20 @@ type DecimalPrecisionLimiter interface {
 	MaxDecimalPrecision() int
 }
 
+// CheckDecimalPrecision fails before table creation when a decimal column is wider than
+// the destination stores, naming the column and the --columns setting that loads it.
+func CheckDecimalPrecision(tableSchema *schema.TableSchema, maxPrecision int, destinationName string) error {
+	for _, col := range tableSchema.Columns {
+		isDecimal := col.DataType == schema.TypeDecimal || (col.DataType == schema.TypeArray && col.ArrayType == schema.TypeDecimal)
+		if !isDecimal || col.Precision <= maxPrecision {
+			continue
+		}
+		return fmt.Errorf("column %q is DECIMAL(%d,%d), but %s stores at most %d digits; use --columns \"%s:decimal(%d,%d)\" to load it with fewer digits, or --columns \"%s:string\" to keep every digit",
+			col.Name, col.Precision, col.Scale, destinationName, maxPrecision, col.Name, maxPrecision, min(col.Scale, 9), col.Name)
+	}
+	return nil
+}
+
 // TableWriteConfig contains per-table write configuration for multi-table writes.
 type TableWriteConfig struct {
 	DestTable              string

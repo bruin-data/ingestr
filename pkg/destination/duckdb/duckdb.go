@@ -263,6 +263,9 @@ func (d *DuckDBDestination) PrepareTable(ctx context.Context, opts destination.P
 	if opts.Schema == nil {
 		return fmt.Errorf("schema is required")
 	}
+	if err := destination.CheckDecimalPrecision(opts.Schema, d.MaxDecimalPrecision(), "DuckDB"); err != nil {
+		return err
+	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
