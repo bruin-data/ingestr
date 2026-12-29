@@ -399,7 +399,7 @@ func TestConditionalSchemaEvolutionRejectsReplacementAfterRebuild(t *testing.T) 
 		WillReturnRows(sqlmock.NewRows([]string{"TABLE_COMMENT"}).AddRow(""))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT @@SESSION.sql_mode")).
 		WillReturnRows(sqlmock.NewRows([]string{"sql_mode"}).AddRow(""))
-	mock.ExpectExec("^ALTER TABLE app\\.events ADD COLUMN `status` TEXT NULL, COMMENT = '__ingestr_cdc_schema_guard_[0-9a-f]{32}'$").
+	mock.ExpectExec("^ALTER TABLE app\\.events ADD COLUMN `status` LONGTEXT NULL, COMMENT = '__ingestr_cdc_schema_guard_[0-9a-f]{32}'$").
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec(regexp.QuoteMeta("LOCK TABLES `app`.`events` WRITE")).WillReturnResult(sqlmock.NewResult(0, 0))
 	expectMySQLSchemaEvolutionGuard(mock, "app", "events", false)
@@ -940,8 +940,27 @@ func TestBuildLoadDataSQL(t *testing.T) {
 
 func TestMapDataTypeToMySQLStringLength(t *testing.T) {
 	assert.Equal(t, "VARCHAR(16383)", MapDataTypeToMySQL(schema.Column{DataType: schema.TypeString, MaxLength: 16383}))
-	assert.Equal(t, "TEXT", MapDataTypeToMySQL(schema.Column{DataType: schema.TypeString, MaxLength: 16384}))
-	assert.Equal(t, "TEXT", MapDataTypeToMySQL(schema.Column{DataType: schema.TypeString, MaxLength: 65535}))
+	assert.Equal(t, "LONGTEXT", MapDataTypeToMySQL(schema.Column{DataType: schema.TypeString, MaxLength: 16384}))
+	assert.Equal(t, "LONGTEXT", MapDataTypeToMySQL(schema.Column{DataType: schema.TypeString, MaxLength: 65535}))
+}
+
+// TEXT and BLOB stop at 65,535 bytes, and LOAD DATA LOCAL cuts longer values
+// off with only a warning. Created and added columns must both hold them.
+func TestUnboundedColumnsHoldValuesOver64KiB(t *testing.T) {
+	for _, tt := range []struct {
+		dataType schema.DataType
+		want     string
+	}{
+		{schema.TypeString, "LONGTEXT"},
+		{schema.TypeBinary, "LONGBLOB"},
+		{schema.TypeUnknown, "LONGTEXT"},
+	} {
+		t.Run(tt.dataType.String(), func(t *testing.T) {
+			col := schema.Column{Name: "body", DataType: tt.dataType, Nullable: true}
+			assert.Equal(t, tt.want, MapDataTypeToMySQL(col))
+			assert.Equal(t, "ALTER TABLE docs ADD COLUMN `body` "+tt.want+" NULL", (&Dialect{}).AddColumnSQL("docs", col))
+		})
+	}
 }
 
 func TestWriteLoadDataFieldEscaping(t *testing.T) {
@@ -1070,7 +1089,7 @@ func TestBuildCreateTableSQL(t *testing.T) {
 				{Name: "name", DataType: schema.TypeString, Nullable: true},
 			},
 			primaryKeys: nil,
-			want:        "CREATE TABLE IF NOT EXISTS `users` (\n  `id` BIGINT,\n  `name` TEXT\n)",
+			want:        "CREATE TABLE IF NOT EXISTS `users` (\n  `id` BIGINT,\n  `name` LONGTEXT\n)",
 		},
 		{
 			name:  "table with primary key",
@@ -1080,7 +1099,7 @@ func TestBuildCreateTableSQL(t *testing.T) {
 				{Name: "name", DataType: schema.TypeString, Nullable: true},
 			},
 			primaryKeys: []string{"id"},
-			want:        "CREATE TABLE IF NOT EXISTS `users` (\n  `id` BIGINT,\n  `name` TEXT,\n  PRIMARY KEY (`id`)\n)",
+			want:        "CREATE TABLE IF NOT EXISTS `users` (\n  `id` BIGINT,\n  `name` LONGTEXT,\n  PRIMARY KEY (`id`)\n)",
 		},
 		{
 			name:  "table with composite primary key",
@@ -1114,7 +1133,7 @@ func TestBuildCreateTableSQL(t *testing.T) {
 				{Name: "created_at", DataType: schema.TypeTimestampTZ, Nullable: true},
 			},
 			primaryKeys: []string{"id"},
-			want:        "CREATE TABLE IF NOT EXISTS `test_table` (\n  `id` BIGINT,\n  `name` TEXT,\n  `active` BOOLEAN,\n  `score` DOUBLE,\n  `amount` DECIMAL(10,2),\n  `created_at` TIMESTAMP(6),\n  PRIMARY KEY (`id`)\n)",
+			want:        "CREATE TABLE IF NOT EXISTS `test_table` (\n  `id` BIGINT,\n  `name` LONGTEXT,\n  `active` BOOLEAN,\n  `score` DOUBLE,\n  `amount` DECIMAL(10,2),\n  `created_at` TIMESTAMP(6),\n  PRIMARY KEY (`id`)\n)",
 		},
 		{
 			name:  "unbounded string primary keys bounded at indexable width",
@@ -1126,7 +1145,7 @@ func TestBuildCreateTableSQL(t *testing.T) {
 				{Name: "note", DataType: schema.TypeString, Nullable: true},
 			},
 			primaryKeys: []string{"UNBOUNDED", "narrow", "wide"},
-			want:        "CREATE TABLE IF NOT EXISTS `keys` (\n  `unbounded` VARCHAR(768),\n  `narrow` VARCHAR(100),\n  `wide` VARCHAR(1000),\n  `note` TEXT,\n  PRIMARY KEY (`UNBOUNDED`, `narrow`, `wide`)\n)",
+			want:        "CREATE TABLE IF NOT EXISTS `keys` (\n  `unbounded` VARCHAR(768),\n  `narrow` VARCHAR(100),\n  `wide` VARCHAR(1000),\n  `note` LONGTEXT,\n  PRIMARY KEY (`UNBOUNDED`, `narrow`, `wide`)\n)",
 		},
 	}
 
