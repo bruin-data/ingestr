@@ -139,3 +139,27 @@ func TestWrapArrayColumns(t *testing.T) {
 	assert.Equal(t, "SELECT * FROM t", q)
 	assert.Nil(t, arrayTypes)
 }
+
+func TestParseTimestamp_TimeZone(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string // UTC
+	}{
+		{"2024-01-02 03:04:05.123456 UTC", "2024-01-02T03:04:05.123456Z"},
+		{"2024-01-02 03:04:05.123 Europe/Istanbul", "2024-01-02T00:04:05.123Z"},
+		{"2024-07-01 12:00:00 America/New_York", "2024-07-01T16:00:00Z"},
+		{"2024-01-02 03:04:05 +03:00", "2024-01-02T00:04:05Z"},
+		{"2024-01-02 03:04:05 -05:30", "2024-01-02T08:34:05Z"},
+		{"2024-01-02 03:04:05.5", "2024-01-02T03:04:05.5Z"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			got, err := parseTimestamp(tt.in)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got.UTC().Format(time.RFC3339Nano))
+		})
+	}
+
+	_, err := parseTimestamp("2024-01-02 03:04:05 Not/AZone")
+	assert.Error(t, err)
+}

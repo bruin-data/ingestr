@@ -508,6 +508,26 @@ func parseTimestamp(s string) (time.Time, error) {
 			return t, nil
 		}
 	}
+
+	// timestamp with time zone ends with a zone name or offset: "... UTC", "... Europe/Istanbul", "... +03:00".
+	i := strings.LastIndexByte(s, ' ')
+	if i < 0 {
+		return time.Time{}, errors.New("invalid timestamp")
+	}
+	local, zone := s[:i], s[i+1:]
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		offset, perr := time.Parse("-07:00", zone)
+		if perr != nil {
+			return time.Time{}, fmt.Errorf("invalid timestamp zone %q: %w", zone, err)
+		}
+		loc = offset.Location()
+	}
+	for _, l := range layouts[1:] {
+		if t, err := time.ParseInLocation(l, local, loc); err == nil {
+			return t, nil
+		}
+	}
 	return time.Time{}, errors.New("invalid timestamp")
 }
 
