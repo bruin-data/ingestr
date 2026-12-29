@@ -306,6 +306,18 @@ func appendFromString(builder array.Builder, val *string, col schema.Column) err
 		return nil
 	}
 
+	// A missing value is the only NULL, so text is kept exactly as returned.
+	switch b := builder.(type) {
+	case *array.StringBuilder:
+		b.Append(*val)
+		return nil
+	case *array.ExtensionBuilder:
+		if storage, ok := b.StorageBuilder().(*array.StringBuilder); ok {
+			storage.Append(*val)
+			return nil
+		}
+	}
+
 	s := strings.TrimSpace(*val)
 	if s == "" || strings.EqualFold(s, "null") {
 		builder.AppendNull()
@@ -357,8 +369,6 @@ func appendFromString(builder array.Builder, val *string, col schema.Column) err
 		} else {
 			b.Append(f)
 		}
-	case *array.StringBuilder:
-		b.Append(s)
 	case *array.BinaryBuilder:
 		if strings.HasPrefix(s, "0x") {
 			raw, err := hex.DecodeString(strings.TrimPrefix(s, "0x"))
@@ -422,8 +432,12 @@ func appendFromString(builder array.Builder, val *string, col schema.Column) err
 		vb := b.ValueBuilder()
 		elemCol := schema.Column{DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale}
 		for _, e := range elems {
-			ev := e
-			if err := appendFromString(vb, &ev, elemCol); err != nil {
+			ev := &e
+			// Inside an array the text null is the only sign of a NULL element.
+			if strings.EqualFold(e, "null") {
+				ev = nil
+			}
+			if err := appendFromString(vb, ev, elemCol); err != nil {
 				return err
 			}
 		}
@@ -477,12 +491,25 @@ func parseArrayLiteral(s string) ([]string, error) {
 		return []string{}, nil
 	}
 
+	out, balanced := splitArrayElements(s, true)
+	if !balanced {
+		// A bracket that is part of a string, not a nested value.
+		out, _ = splitArrayElements(s, false)
+	}
+	return out, nil
+}
+
+// splitArrayElements splits on commas outside quotes and, if nested is set, outside inner arrays and rows.
+// It also reports whether every bracket was closed.
+func splitArrayElements(s string, nested bool) ([]string, bool) {
 	var (
 		out      []string
 		current  strings.Builder
 		inQuotes bool
 		escaped  bool
+		depth    int
 	)
+	balanced := true
 
 	flush := func() {
 		tok := strings.TrimSpace(current.String())
@@ -499,7 +526,7 @@ func parseArrayLiteral(s string) ([]string, error) {
 			escaped = false
 			continue
 		}
-		if r == '\\' {
+		if r == '\\' && inQuotes {
 			escaped = true
 			continue
 		}
@@ -508,12 +535,21 @@ func parseArrayLiteral(s string) ([]string, error) {
 			current.WriteRune(r)
 			continue
 		}
-		if r == ',' && !inQuotes {
+		if nested && !inQuotes {
+			switch r {
+			case '[', '{':
+				depth++
+			case ']', '}':
+				depth--
+				balanced = balanced && depth >= 0
+			}
+		}
+		if r == ',' && !inQuotes && depth <= 0 {
 			flush()
 			continue
 		}
 		current.WriteRune(r)
 	}
 	flush()
-	return out, nil
+	return out, balanced && depth == 0
 }

@@ -42,3 +42,19 @@ func TestMapAthenaToDataType_Array(t *testing.T) {
 	require.Equal(t, 0, s)
 	require.Equal(t, schema.TypeString, at)
 }
+
+func TestMapAthenaToDataType_ArrayWithParentheses(t *testing.T) {
+	dt, _, _, at := MapAthenaToDataType("array(varchar)")
+	require.Equal(t, schema.TypeArray, dt)
+	require.Equal(t, schema.TypeString, at)
+
+	dt, p, s, at := MapAthenaToDataType("array(decimal(12, 5))")
+	require.Equal(t, schema.TypeArray, dt)
+	require.Equal(t, 12, p)
+	require.Equal(t, 5, s)
+	require.Equal(t, schema.TypeDecimal, at)
+
+	dt, _, _, at = MapAthenaToDataType("array(array(integer))")
+	require.Equal(t, schema.TypeArray, dt)
+	require.Equal(t, schema.TypeArray, at)
+}

@@ -4,9 +4,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestBuildSelectQuery_IncrementalLiteralMatchesColumnType(t *testing.T) {
@@ -36,4 +39,58 @@ func TestIncrementalKeyType(t *testing.T) {
 	cols := []schema.Column{{Name: "id", DataType: schema.TypeInt64}, {Name: "Received_At", DataType: schema.TypeTimestamp}}
 	assert.Equal(t, schema.TypeTimestamp, incrementalKeyType(cols, "received_at"))
 	assert.Equal(t, schema.TypeString, incrementalKeyType(cols, "missing"))
+}
+
+func TestAppendFromString(t *testing.T) {
+	text := func(s string) *string { return &s }
+
+	tests := []struct {
+		athenaType string
+		value      *string
+		want       string // JSON
+	}{
+		{"varchar", text("null"), `["null"]`},
+		{"varchar", text("NULL"), `["NULL"]`},
+		{"varchar", text(""), `[""]`},
+		{"varchar", text(" a "), `[" a "]`},
+		{"varchar", nil, `[null]`},
+		{"json", text(`{"a":1}`), `["{\"a\":1}"]`},
+		{"json", nil, `[null]`},
+		{"integer", text(" 7 "), `[7]`},
+		{"integer", text(""), `[null]`},
+		{"array<varchar>", text("[a, null, b]"), `[["a",null,"b"]]`},
+		{"array<varchar>", text("[a, , b]"), `[["a","","b"]]`},
+		{"array<varchar>", text(`[C:\tmp, x]`), `[["C:\\tmp","x"]]`},
+		{"array<varchar>", text(`["a, \"b\"", c]`), `[["a, \"b\"","c"]]`},
+		{"array<varchar>", text("[a[, b]"), `[["a[","b"]]`},
+		{"array<varchar>", text("[a], b[]"), `[["a]","b["]]`},
+		{"array<varchar>", text("[]"), `[[]]`},
+		{"array<integer>", text("[1, null, 3]"), `[[1,null,3]]`},
+		{"array<array<integer>>", text("[[1, 2], [3]]"), `[[["1","2"],["3"]]]`},
+		{"array(varchar)", text("[a, b]"), `[["a","b"]]`},
+		{"array(row(x integer, y integer))", text("[{x=1, y=2}, {x=3, y=4}]"), `[["{x=1, y=2}","{x=3, y=4}"]]`},
+	}
+
+	for _, tt := range tests {
+		name := "NULL"
+		if tt.value != nil {
+			name = *tt.value
+		}
+		t.Run(tt.athenaType+" "+name, func(t *testing.T) {
+			dt, precision, scale, arrayType := MapAthenaToDataType(tt.athenaType)
+			col := schema.Column{DataType: dt, Precision: precision, Scale: scale, ArrayType: arrayType}
+			builder := array.NewBuilder(memory.DefaultAllocator, schema.DataTypeToArrowType(col))
+			defer builder.Release()
+
+			require.NoError(t, appendFromString(builder, tt.value, col))
+			arr := builder.NewArray()
+			defer arr.Release()
+			if ext, ok := arr.(array.ExtensionArray); ok {
+				arr = ext.Storage()
+			}
+			got, err := arr.MarshalJSON()
+			require.NoError(t, err)
+			assert.JSONEq(t, tt.want, string(got))
+		})
+	}
 }
