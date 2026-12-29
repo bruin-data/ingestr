@@ -331,24 +331,43 @@ func (s *SQSSource) read(ctx context.Context, tableName, queueURL string, opts s
 		limit := int64(opts.Limit)
 		lastFlush := time.Now()
 
+		// Preserve the final flush when the output has room after cancellation,
+		// but do not wait for a consumer that has stopped reading.
+		send := func(res source.RecordBatchResult) bool {
+			select {
+			case results <- res:
+				return true
+			default:
+			}
+			select {
+			case results <- res:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+
 		flush := func() bool {
 			if len(batch) == 0 {
 				return true
 			}
 			record, err := arrowconv.ItemsToArrowRecordWithSchema(batch, envelopeCols, opts.ExcludeColumns)
 			if err != nil {
-				results <- source.RecordBatchResult{Err: fmt.Errorf("failed to convert SQS messages to Arrow: %w", err)}
+				send(source.RecordBatchResult{Err: fmt.Errorf("failed to convert SQS messages to Arrow: %w", err)})
 				return false
 			}
 			res := source.RecordBatchResult{Batch: record}
 			if streaming {
 				res.CommitToken = sqsCommitToken{MaxSeq: batchReceipts[len(batchReceipts)-1].seq}
 			}
-			results <- res
+			if !send(res) {
+				record.Release()
+				return false
+			}
 
 			if !streaming {
 				if _, err := s.deleteReceipts(ctx, queueURL, batchReceipts); err != nil {
-					results <- source.RecordBatchResult{Err: err}
+					send(source.RecordBatchResult{Err: err})
 					return false
 				}
 			}
@@ -366,7 +385,7 @@ func (s *SQSSource) read(ctx context.Context, tableName, queueURL string, opts s
 			}
 			select {
 			case err := <-visibilityErrs:
-				results <- source.RecordBatchResult{Err: err}
+				send(source.RecordBatchResult{Err: err})
 				return
 			default:
 			}
@@ -389,7 +408,7 @@ func (s *SQSSource) read(ctx context.Context, tableName, queueURL string, opts s
 					flush()
 					return
 				}
-				results <- source.RecordBatchResult{Err: fmt.Errorf("failed to receive SQS messages: %w", err)}
+				send(source.RecordBatchResult{Err: fmt.Errorf("failed to receive SQS messages: %w", err)})
 				return
 			}
 
@@ -409,7 +428,7 @@ func (s *SQSSource) read(ctx context.Context, tableName, queueURL string, opts s
 			}
 			if streaming {
 				if err := s.extendVisibility(ctx, queueURL, receivedReceipts); err != nil {
-					results <- source.RecordBatchResult{Err: err}
+					send(source.RecordBatchResult{Err: err})
 					return
 				}
 			}
