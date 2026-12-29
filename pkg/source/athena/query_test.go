@@ -58,17 +58,13 @@ func TestAppendFromString(t *testing.T) {
 		{"json", nil, `[null]`},
 		{"integer", text(" 7 "), `[7]`},
 		{"integer", text(""), `[null]`},
-		{"array<varchar>", text("[a, null, b]"), `[["a",null,"b"]]`},
-		{"array<varchar>", text("[a, , b]"), `[["a","","b"]]`},
-		{"array<varchar>", text(`[C:\tmp, x]`), `[["C:\\tmp","x"]]`},
-		{"array<varchar>", text(`["a, \"b\"", c]`), `[["a, \"b\"","c"]]`},
-		{"array<varchar>", text("[a[, b]"), `[["a[","b"]]`},
-		{"array<varchar>", text("[a], b[]"), `[["a]","b["]]`},
-		{"array<varchar>", text("[]"), `[[]]`},
-		{"array<integer>", text("[1, null, 3]"), `[[1,null,3]]`},
-		{"array<array<integer>>", text("[[1, 2], [3]]"), `[[["1","2"],["3"]]]`},
-		{"array(varchar)", text("[a, b]"), `[["a","b"]]`},
-		{"array(row(x integer, y integer))", text("[{x=1, y=2}, {x=3, y=4}]"), `[["{x=1, y=2}","{x=3, y=4}"]]`},
+		{"array(varchar)", text(`["a","null",null,""," sp ","x, y","q\"u","C:\\tmp","[b"]`), `[["a","null",null,""," sp ","x, y","q\"u","C:\\tmp","[b"]]`},
+		{"array(varchar)", text(`[]`), `[[]]`},
+		{"array(integer)", text(`[1,null,3]`), `[[1,null,3]]`},
+		{"array(decimal(22,2))", text(`[12345678901234567890.12]`), `[["12345678901234567890.12"]]`},
+		{"array(varbinary)", text(`["0x00FF"]`), `[["AP8="]]`},
+		{"array(array(integer))", text(`[[1,2],[3]]`), `[[["1","2"],["3"]]]`},
+		{"array(row(x integer, y varchar))", text(`[{"x":1,"y":"a"}]`), `[["{\"x\":1,\"y\":\"a\"}"]]`},
 	}
 
 	for _, tt := range tests {
@@ -93,4 +89,17 @@ func TestAppendFromString(t *testing.T) {
 			assert.JSONEq(t, tt.want, string(got))
 		})
 	}
+}
+
+func TestBuildSelectQuery_ReadsArraysAsJSON(t *testing.T) {
+	cols := []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64},
+		{Name: "tags", DataType: schema.TypeArray, ArrayType: schema.TypeString},
+		{Name: "amounts", DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: 22, Scale: 2},
+		{Name: "blobs", DataType: schema.TypeArray, ArrayType: schema.TypeBinary},
+	}
+	q := buildSelectQuery("db", "tbl", cols, schema.TypeString, source.ReadOptions{})
+	assert.Equal(t, `SELECT "id", json_format(CAST("tags" AS JSON)) AS "tags", `+
+		`json_format(CAST("amounts" AS JSON)) AS "amounts", `+
+		`json_format(CAST(transform("blobs", x -> '0x' || to_hex(x)) AS JSON)) AS "blobs" FROM "db"."tbl"`, q)
 }
