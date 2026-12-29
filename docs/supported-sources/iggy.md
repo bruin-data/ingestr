@@ -19,7 +19,7 @@ At the start of a read, ingestr records the last offset in every partition. It r
 | Column | Type | Contents |
 | --- | --- | --- |
 | `iggy_msg_id` | string | Stable identity built from stream, topic, partition, partition incarnation and offset |
-| `data` | JSON | Original JSON value, a JSON string for other UTF-8 text, or a base64 string for invalid UTF-8 |
+| `data` | JSON | Original JSON value, a JSON string for other UTF-8 text, or a base64 string for a payload that is not valid UTF-8 or contains a zero byte |
 | `iggy` | JSON | Stream, topic, partition, offset, original message ID in hex, server and origin timestamps in microseconds, raw user headers in base64 and payload encoding (`json`, `text` or `base64`) |
 
 ## Streaming

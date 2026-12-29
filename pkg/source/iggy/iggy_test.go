@@ -2,6 +2,7 @@ package iggy
 
 import (
 	"testing"
+	"time"
 
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/source"
@@ -13,12 +14,22 @@ func TestPayload(t *testing.T) {
 		{`{"n":12345678901234567890}`, `{"n":12345678901234567890}`, "json"},
 		{"hello\nworld", `"hello\nworld"`, "text"},
 		{"\xff", `"/w=="`, "base64"},
+		{"\x08\x01\x12\x00", `"CAESAA=="`, "base64"},
 		{"null", "null", "json"},
 	} {
 		value, kind := encodePayload([]byte(tc.input))
 		require.Equal(t, tc.expected, value)
 		require.Equal(t, tc.kind, kind)
 	}
+}
+
+func TestConnectTimeout(t *testing.T) {
+	previous := connectTimeout
+	connectTimeout = 100 * time.Millisecond
+	defer func() { connectTimeout = previous }()
+
+	err := (&Source{}).Connect(t.Context(), "iggy://user:password@127.0.0.1:1?stream=x")
+	require.ErrorContains(t, err, "127.0.0.1:1")
 }
 
 func TestSource(t *testing.T) {
