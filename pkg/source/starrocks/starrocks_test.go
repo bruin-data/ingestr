@@ -40,6 +40,13 @@ func TestParseStarRocksURI(t *testing.T) {
 			wantDatabase: "",
 		},
 		{
+			name:         "ipv6 host keeps its brackets",
+			uri:          "starrocks://root@[::1]:9030/db",
+			wantDSN:      "root@tcp([::1]:9030)/?parseTime=true",
+			wantCatalog:  defaultCatalog,
+			wantDatabase: "db",
+		},
+		{
 			name:         "default port",
 			uri:          "starrocks://root@localhost/db",
 			wantDSN:      "root@tcp(localhost:9030)/?parseTime=true",

@@ -53,3 +53,35 @@ func TestDuckDBSourceNestedTypesAsJSON(t *testing.T) {
 	require.Equal(t, "-1 day", iv)
 	require.Equal(t, "00:00:00-08", tz)
 }
+
+func TestDuckDBSourceIntervalAndTimeTZLists(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+	tmpDir := t.TempDir()
+	srcPath, destPath := filepath.Join(tmpDir, "src.duckdb"), filepath.Join(tmpDir, "dest.duckdb")
+
+	src := openDuckDBForTest(t, srcPath)
+	execDuckDB(t, src, "CREATE TABLE src (iv INTERVAL[], fixed INTERVAL[2], nested INTERVAL[2][], tz TIMETZ[])")
+	execDuckDB(t, src, "INSERT INTO src VALUES ([INTERVAL 1 DAY, INTERVAL '1 year 04:05:06.789'], [INTERVAL 1 DAY, INTERVAL 2 DAY], [[INTERVAL 1 DAY, INTERVAL 2 DAY]], ['13:14:15+02'])")
+	require.NoError(t, src.Close())
+
+	require.NoError(t, pipeline.New(&config.IngestConfig{
+		SourceURI:           fmt.Sprintf("duckdb:///%s", srcPath),
+		SourceTable:         "main.src",
+		DestURI:             fmt.Sprintf("duckdb:///%s", destPath),
+		DestTable:           "main.src",
+		IncrementalStrategy: "replace",
+	}).Run(context.Background()))
+
+	dest := openDuckDBForTest(t, destPath)
+	defer func() { _ = dest.Close() }()
+	var ivType, first, second, fixed, nested, tz string
+	require.NoError(t, dest.QueryRow("SELECT typeof(iv), iv[1]::VARCHAR, iv[2]::VARCHAR, fixed, nested[1], tz[1] FROM main.src").Scan(&ivType, &first, &second, &fixed, &nested, &tz))
+	require.Equal(t, "INTERVAL[]", ivType)
+	require.Equal(t, "1 day", first)
+	require.Equal(t, "1 year 04:05:06.789", second)
+	require.Equal(t, "[1 day, 2 days]", fixed)
+	require.Equal(t, "[1 day, 2 days]", nested)
+	require.Equal(t, "13:14:15+02", tz)
+}

@@ -321,6 +321,83 @@ func TestQuickBooksPipeline(t *testing.T) {
 				},
 			},
 		},
+		{
+			SourceTable:         "credit_memos",
+			DestTable:           "main.quickbooks_credit_memos",
+			KeyColumn:           "id",
+			IncrementalStrategy: config.StrategyMerge,
+			PrimaryKeys:         []string{"id"},
+			ExpectedSchema: []schema.Column{
+				{Name: "id", DataType: schema.TypeString},
+				{Name: "lastupdatedtime", DataType: schema.TypeTimestampTZ},
+			},
+		},
+		{
+			SourceTable:         "sales_receipts",
+			DestTable:           "main.quickbooks_sales_receipts",
+			KeyColumn:           "id",
+			IncrementalStrategy: config.StrategyMerge,
+			PrimaryKeys:         []string{"id"},
+			ExpectedSchema: []schema.Column{
+				{Name: "id", DataType: schema.TypeString},
+				{Name: "lastupdatedtime", DataType: schema.TypeTimestampTZ},
+			},
+		},
+		{
+			SourceTable:         "refund_receipts",
+			DestTable:           "main.quickbooks_refund_receipts",
+			KeyColumn:           "id",
+			IncrementalStrategy: config.StrategyMerge,
+			PrimaryKeys:         []string{"id"},
+			ExpectedSchema: []schema.Column{
+				{Name: "id", DataType: schema.TypeString},
+				{Name: "lastupdatedtime", DataType: schema.TypeTimestampTZ},
+			},
+		},
+		{
+			SourceTable:         "journal_entries",
+			DestTable:           "main.quickbooks_journal_entries",
+			KeyColumn:           "id",
+			IncrementalStrategy: config.StrategyMerge,
+			PrimaryKeys:         []string{"id"},
+			ExpectedSchema: []schema.Column{
+				{Name: "id", DataType: schema.TypeString},
+				{Name: "lastupdatedtime", DataType: schema.TypeTimestampTZ},
+			},
+		},
+		{
+			SourceTable:         "deposits",
+			DestTable:           "main.quickbooks_deposits",
+			KeyColumn:           "id",
+			IncrementalStrategy: config.StrategyMerge,
+			PrimaryKeys:         []string{"id"},
+			ExpectedSchema: []schema.Column{
+				{Name: "id", DataType: schema.TypeString},
+				{Name: "lastupdatedtime", DataType: schema.TypeTimestampTZ},
+			},
+		},
+		{
+			SourceTable:         "bill_payments",
+			DestTable:           "main.quickbooks_bill_payments",
+			KeyColumn:           "id",
+			IncrementalStrategy: config.StrategyMerge,
+			PrimaryKeys:         []string{"id"},
+			ExpectedSchema: []schema.Column{
+				{Name: "id", DataType: schema.TypeString},
+				{Name: "lastupdatedtime", DataType: schema.TypeTimestampTZ},
+			},
+		},
+		{
+			SourceTable:         "items",
+			DestTable:           "main.quickbooks_items",
+			KeyColumn:           "id",
+			IncrementalStrategy: config.StrategyMerge,
+			PrimaryKeys:         []string{"id"},
+			ExpectedSchema: []schema.Column{
+				{Name: "id", DataType: schema.TypeString},
+				{Name: "lastupdatedtime", DataType: schema.TypeTimestampTZ},
+			},
+		},
 	}
 
 	for _, exp := range expectations {

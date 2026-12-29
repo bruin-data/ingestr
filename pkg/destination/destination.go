@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -134,6 +135,9 @@ type MergeOptions struct {
 	// may span several statements.
 	CDCRunCertified bool
 	Parallelism     int
+	// TargetEmpty reports that the caller just created the target, so
+	// destinations may insert the deduplicated rows without matching.
+	TargetEmpty bool
 }
 
 // CDCSnapshotRange describes (After, Last] in PrimaryKeys order.
@@ -184,6 +188,10 @@ type DeleteInsertOptions struct {
 	// it; the target is aliased like the merge target (t or target).
 	IncrementalPredicate string
 }
+
+// ErrStagingRetained marks a SwapTable error after which the staging table may hold the only complete
+// copy of the new rows. The error names the table, and the caller must not drop it.
+var ErrStagingRetained = errors.New("staging table retained")
 
 type SwapOptions struct {
 	StagingTable                  string
@@ -297,6 +305,21 @@ type FixedStrategyDestination interface {
 // pipeline rejects the flag for them.
 type IncrementalPredicateSupport interface {
 	SupportsIncrementalPredicate() bool
+}
+
+// DeleteInsertChecker is implemented by destinations that support delete+insert
+// for some tables only. The strategy calls it before it changes anything.
+type DeleteInsertChecker interface {
+	CheckDeleteInsert(ctx context.Context, opts DeleteInsertCheckOptions) error
+}
+
+// DeleteInsertCheckOptions describes a planned delete+insert. TargetTable may
+// not exist yet. StagingTable is free to use, the strategy recreates it.
+type DeleteInsertCheckOptions struct {
+	StagingTable   string
+	TargetTable    string
+	IncrementalKey string
+	Schema         *schema.TableSchema
 }
 
 // DeleteInsertPredicateSupport is implemented by destinations whose

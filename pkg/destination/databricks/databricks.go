@@ -35,7 +35,6 @@ const (
 type DatabricksDestination struct {
 	client     *databricks.WorkspaceClient
 	host       string
-	token      string
 	httpPath   string
 	catalog    string
 	schemaName string
@@ -69,16 +68,9 @@ func (d *DatabricksDestination) Connect(ctx context.Context, uri string) error {
 		return errors.New("databricks URI must include host")
 	}
 
-	if u.User != nil {
-		if u.User.Username() == "token" {
-			d.token, _ = u.User.Password()
-		} else {
-			d.token = u.User.Username()
-		}
-	}
-
-	if d.token == "" {
-		return errors.New("databricks URI must include access token (databricks://token:<token>@host)")
+	cfg, err := workspaceConfig(u)
+	if err != nil {
+		return err
 	}
 
 	query := u.Query()
@@ -97,10 +89,7 @@ func (d *DatabricksDestination) Connect(ctx context.Context, uri string) error {
 		d.schemaName = defaultSchema
 	}
 
-	client, err := databricks.NewWorkspaceClient(&databricks.Config{
-		Host:  "https://" + d.host,
-		Token: d.token,
-	})
+	client, err := databricks.NewWorkspaceClient(cfg)
 	if err != nil {
 		return fmt.Errorf("failed to create Databricks client: %w", err)
 	}
@@ -108,6 +97,29 @@ func (d *DatabricksDestination) Connect(ctx context.Context, uri string) error {
 	d.client = client
 	config.Debug("[DATABRICKS] Connected to %s, catalog=%s, schema=%s", d.host, d.catalog, d.schemaName)
 	return nil
+}
+
+func workspaceConfig(u *url.URL) (*databricks.Config, error) {
+	query := u.Query()
+	cfg := &databricks.Config{Host: "https://" + u.Hostname()}
+	if query.Has("client_id") || query.Has("client_secret") {
+		cfg.AuthType = "oauth-m2m"
+		cfg.ClientID = query.Get("client_id")
+		cfg.ClientSecret = query.Get("client_secret")
+		if cfg.ClientID == "" || cfg.ClientSecret == "" {
+			return nil, errors.New("databricks OAuth M2M requires both client_id and client_secret")
+		}
+	} else {
+		cfg.AuthType = "pat"
+		cfg.Token = u.User.Username()
+		if cfg.Token == "token" {
+			cfg.Token, _ = u.User.Password()
+		}
+		if cfg.Token == "" {
+			return nil, errors.New("databricks URI must include an access token or both client_id and client_secret")
+		}
+	}
+	return cfg, nil
 }
 
 func (d *DatabricksDestination) Close(ctx context.Context) error {

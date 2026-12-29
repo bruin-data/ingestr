@@ -46,6 +46,7 @@ Use this page to browse platforms by category. The sidebar keeps the full alphab
 - [Gorgias](/supported-sources/gorgias.md)
 - [HubSpot](/supported-sources/hubspot.md)
 - [Intercom](/supported-sources/intercom.md)
+- [Kommo](/supported-sources/kommo.md)
 - [Outreach](/supported-sources/outreach.md)
 - [Pipedrive](/supported-sources/pipedrive.md)
 - [Plus Vibe AI](/supported-sources/plusvibeai.md)
@@ -139,4 +140,5 @@ Use this page to browse platforms by category. The sidebar keeps the full alphab
 - [PeeringDB](/supported-sources/peeringdb.md)
 - [Polymarket](/supported-sources/polymarket.md)
 - [RIPEstat](/supported-sources/ripestat.md)
+- [UniRate](/supported-sources/unirate.md)
 - [Yahoo Finance](/supported-sources/yfinance.md)

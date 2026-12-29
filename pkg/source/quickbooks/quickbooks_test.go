@@ -6,11 +6,14 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bruin-data/ingestr/internal/config"
 	httpclient "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/assert"
@@ -145,13 +148,20 @@ func TestReadQueriesMappedObject(t *testing.T) {
 	// Object names are spelled out here rather than read from tableMapping so a
 	// wrong mapping fails instead of being asserted against itself.
 	wantObjects := map[string]string{
-		"customers": "Customer",
-		"invoices":  "Invoice",
-		"accounts":  "Account",
-		"vendors":   "Vendor",
-		"payments":  "Payment",
-		"purchases": "Purchase",
-		"bills":     "Bill",
+		"customers":       "Customer",
+		"invoices":        "Invoice",
+		"accounts":        "Account",
+		"vendors":         "Vendor",
+		"payments":        "Payment",
+		"purchases":       "Purchase",
+		"bills":           "Bill",
+		"credit_memos":    "CreditMemo",
+		"sales_receipts":  "SalesReceipt",
+		"refund_receipts": "RefundReceipt",
+		"journal_entries": "JournalEntry",
+		"deposits":        "Deposit",
+		"bill_payments":   "BillPayment",
+		"items":           "Item",
 	}
 	require.ElementsMatch(t, supportedTables, slices.Collect(maps.Keys(wantObjects)))
 
@@ -187,6 +197,175 @@ func TestReadQueriesMappedObject(t *testing.T) {
 			assert.Contains(t, gotQuery, "SELECT * FROM "+object+" ")
 		})
 	}
+}
+
+// fakeQuickBooks answers the query endpoint the way Intuit documents it: rows
+// are filtered on MetaData.LastUpdatedTime, then cut to STARTPOSITION/MAXRESULTS.
+func fakeQuickBooks(t *testing.T, company map[string][]map[string]any, queries *[]string) *QuickBooksSource {
+	t.Helper()
+	queryRe := regexp.MustCompile(`^SELECT \* FROM (\w+)(?: WHERE (.+))? ORDERBY MetaData\.LastUpdatedTime ASC STARTPOSITION (\d+) MAXRESULTS (\d+)$`)
+	condRe := regexp.MustCompile(`^MetaData\.LastUpdatedTime (>=|<) '([^']+)'$`)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query().Get("query")
+		*queries = append(*queries, query)
+		m := queryRe.FindStringSubmatch(query)
+		if m == nil {
+			http.Error(w, "unparseable query: "+query, http.StatusBadRequest)
+			return
+		}
+
+		var matched []map[string]any
+		for _, row := range company[m[1]] {
+			updated, _ := time.Parse(time.RFC3339, row["MetaData"].(map[string]any)["LastUpdatedTime"].(string))
+			keep := true
+			for _, cond := range strings.Split(m[2], " AND ") {
+				if cond == "" {
+					continue
+				}
+				c := condRe.FindStringSubmatch(cond)
+				if c == nil {
+					http.Error(w, "unparseable condition: "+cond, http.StatusBadRequest)
+					return
+				}
+				bound, err := time.Parse(time.RFC3339, c[2])
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				keep = keep && updated.Before(bound) == (c[1] == "<")
+			}
+			if keep {
+				matched = append(matched, row)
+			}
+		}
+
+		start, _ := strconv.Atoi(m[3])
+		limit, _ := strconv.Atoi(m[4])
+		from := min(start-1, len(matched))
+		page := matched[from:min(from+limit, len(matched))]
+		response := map[string]any{}
+		if len(page) > 0 {
+			response[m[1]] = page
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"QueryResponse": response})
+	}))
+	t.Cleanup(srv.Close)
+
+	return &QuickBooksSource{companyID: "1", client: httpclient.New(httpclient.WithBaseURL(srv.URL))}
+}
+
+func readTable(t *testing.T, s *QuickBooksSource, name string, opts source.ReadOptions) []map[string]any {
+	t.Helper()
+	table, err := s.GetTable(context.Background(), source.TableRequest{Name: name})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"id"}, table.PrimaryKeys())
+	assert.Equal(t, "lastupdatedtime", table.IncrementalKey())
+	assert.Equal(t, config.StrategyMerge, table.Strategy())
+
+	results, err := table.Read(context.Background(), opts)
+	require.NoError(t, err)
+	var rows []map[string]any
+	for res := range results {
+		require.NoError(t, res.Err)
+		raw, err := res.Batch.MarshalJSON()
+		require.NoError(t, err)
+		var batch []map[string]any
+		require.NoError(t, json.Unmarshal(raw, &batch))
+		// Columns without a known type hold each value as JSON text.
+		for _, row := range batch {
+			for col, v := range row {
+				if text, ok := v.(string); ok {
+					var decoded any
+					require.NoError(t, json.Unmarshal([]byte(text), &decoded), "column %s", col)
+					row[col] = decoded
+				}
+			}
+		}
+		rows = append(rows, batch...)
+		res.Batch.Release()
+	}
+	return rows
+}
+
+func quickBooksRow(id, updated string, total float64) map[string]any {
+	return map[string]any{"Id": id, "TotalAmt": total, "MetaData": map[string]any{"LastUpdatedTime": updated}}
+}
+
+func TestReadRevenueTables(t *testing.T) {
+	for table, object := range map[string]string{
+		"credit_memos":    "CreditMemo",
+		"sales_receipts":  "SalesReceipt",
+		"refund_receipts": "RefundReceipt",
+		"journal_entries": "JournalEntry",
+		"deposits":        "Deposit",
+		"bill_payments":   "BillPayment",
+		"items":           "Item",
+	} {
+		t.Run(table+" pagination", func(t *testing.T) {
+			var rows []map[string]any
+			for i := 1; i <= 1001; i++ {
+				rows = append(rows, quickBooksRow(strconv.Itoa(i), "2025-06-15T10:30:00-08:00", 1))
+			}
+			var queries []string
+			s := fakeQuickBooks(t, map[string][]map[string]any{object: rows}, &queries)
+
+			ids := map[any]bool{}
+			for _, row := range readTable(t, s, table, source.ReadOptions{}) {
+				ids[row["id"]] = true
+			}
+
+			assert.Len(t, ids, 1001)
+			assert.True(t, ids["1001"], "the row on the second page is missing")
+			require.Len(t, queries, 2)
+			assert.Contains(t, queries[1], "STARTPOSITION 1001 ")
+		})
+
+		t.Run(table+" incremental", func(t *testing.T) {
+			// The window is June in UTC. Row 2 is 2025-06-01T00:00:00Z and row 4 is
+			// 2025-07-01T00:00:00Z, both written with the offset QuickBooks returns.
+			var queries []string
+			s := fakeQuickBooks(t, map[string][]map[string]any{object: {
+				quickBooksRow("1", "2025-05-31T16:59:59-07:00", 1),
+				quickBooksRow("2", "2025-05-31T17:00:00-07:00", 1),
+				quickBooksRow("3", "2025-06-15T10:30:00-07:00", 1),
+				quickBooksRow("4", "2025-06-30T17:00:00-07:00", 1),
+			}}, &queries)
+			start := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+			end := time.Date(2025, 7, 1, 0, 0, 0, 0, time.UTC)
+
+			var ids []any
+			for _, row := range readTable(t, s, table, source.ReadOptions{IntervalStart: &start, IntervalEnd: &end}) {
+				ids = append(ids, row["id"])
+				assert.NotNil(t, row["lastupdatedtime"])
+			}
+
+			assert.Equal(t, []any{"2", "3"}, ids)
+		})
+	}
+}
+
+func TestNetRevenueFromRevenueTables(t *testing.T) {
+	const updated = "2025-06-15T10:30:00-07:00"
+	var queries []string
+	s := fakeQuickBooks(t, map[string][]map[string]any{
+		"Invoice":       {quickBooksRow("1", updated, 6000), quickBooksRow("2", updated, 4000)},
+		"SalesReceipt":  {quickBooksRow("3", updated, 3000)},
+		"CreditMemo":    {quickBooksRow("4", updated, 1500)},
+		"RefundReceipt": {quickBooksRow("5", updated, 500)},
+	}, &queries)
+
+	sum := func(table string) float64 {
+		var total float64
+		for _, row := range readTable(t, s, table, source.ReadOptions{}) {
+			total += row["TotalAmt"].(float64)
+		}
+		return total
+	}
+
+	// 10,000 + 3,000 - 1,500 - 500
+	assert.InDelta(t, 11000, sum("invoices")+sum("sales_receipts")-sum("credit_memos")-sum("refund_receipts"), 0.001)
 }
 
 func TestBuildQuery(t *testing.T) {

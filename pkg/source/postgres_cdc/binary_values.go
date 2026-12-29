@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bruin-data/ingestr/pkg/schema"
+	"github.com/bruin-data/ingestr/pkg/source/postgres"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -52,6 +53,13 @@ const (
 // error telling the user to drop the opt-in binary option rather than
 // risking silent misdecoding of an unknown binary send format.
 func convertBinaryValue(data []byte, col schema.Column, oid uint32, m *pgtype.Map) (interface{}, error) {
+	if oid == oidNumeric && postgres.IsCheckedNumeric(col) {
+		text, err := binaryNumericText(data, m)
+		if err != nil {
+			return nil, err
+		}
+		return convertTextValueWithDelim(text, col, m, ',')
+	}
 	switch col.DataType {
 	case schema.TypeBoolean:
 		if len(data) != 1 {
@@ -213,7 +221,7 @@ func convertBinaryArray(data []byte, col schema.Column, m *pgtype.Map) (interfac
 	count := int(int32(binary.BigEndian.Uint32(data[0:4])))
 	data = data[8:]
 
-	elemCol := schema.Column{Name: col.Name, DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale}
+	elemCol := arrayElementColumn(col)
 	out := make([]interface{}, 0, count)
 	for i := 0; i < count; i++ {
 		if len(data) < 4 {

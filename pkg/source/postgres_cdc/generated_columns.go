@@ -3,6 +3,7 @@ package postgres_cdc
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/bruin-data/ingestr/pkg/schema"
 )
@@ -11,7 +12,15 @@ func (s *PostgresCDCSource) getTableSchema(ctx context.Context, table string) (*
 	if err := s.validateGeneratedColumns(ctx, table); err != nil {
 		return nil, err
 	}
-	return getTableSchema(ctx, s.queryPool, table)
+	tableSchema, err := getTableSchema(ctx, s.queryPool, table)
+	if err != nil {
+		return nil, err
+	}
+	for i := range tableSchema.Columns {
+		col := &tableSchema.Columns[i]
+		s.overrides.ApplyCDC(col, slices.Contains(tableSchema.PrimaryKeys, col.Name))
+	}
+	return tableSchema, nil
 }
 
 func (s *PostgresCDCSource) validateGeneratedColumns(ctx context.Context, table string) error {

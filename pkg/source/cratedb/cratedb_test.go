@@ -1,11 +1,14 @@
 package cratedb
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/stretchr/testify/assert"
 )
@@ -185,5 +188,66 @@ func TestConvertValueKeepsNumericsAndNullElements(t *testing.T) {
 	got, ok := convertValue([]interface{}{n, nil, int32(3)}).([]interface{})
 	if !ok || len(got) != 3 || got[0] != "1.25" || got[1] != nil || got[2] != int32(3) {
 		t.Fatalf("array = %#v, want [\"1.25\" nil 3]", got)
+	}
+}
+
+type failingRows struct {
+	values [][]any
+	index  int
+	err    error
+	done   bool
+}
+
+func (r *failingRows) Close() {}
+
+func (r *failingRows) Err() error {
+	if r.done {
+		return r.err
+	}
+	return nil
+}
+
+func (r *failingRows) CommandTag() pgconn.CommandTag { return pgconn.CommandTag{} }
+
+func (r *failingRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+
+func (r *failingRows) Next() bool {
+	if r.index >= len(r.values) {
+		r.done = true
+		return false
+	}
+	r.index++
+	return true
+}
+
+func (r *failingRows) Scan(...any) error { return errors.New("not implemented") }
+
+func (r *failingRows) Values() ([]any, error) { return r.values[r.index-1], nil }
+
+func (r *failingRows) RawValues() [][]byte { return nil }
+
+func (r *failingRows) Conn() *pgx.Conn { return nil }
+
+func TestRowsToArrowRecordBatchReturnsErrorAfterFullBatch(t *testing.T) {
+	readErr := errors.New("read failed")
+	columns := []schema.Column{{Name: "id", DataType: schema.TypeInt64, Nullable: true}}
+	rows := &failingRows{values: [][]any{{int64(1)}, {int64(2)}}, err: readErr}
+	arrowSchema := buildArrowSchema(columns)
+
+	record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, 2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Release()
+	if count != 2 {
+		t.Fatalf("first batch row count = %d, want 2", count)
+	}
+
+	record, count, err = rowsToArrowRecordBatch(rows, arrowSchema, columns, 2, 0)
+	if !errors.Is(err, readErr) {
+		t.Fatalf("second batch error = %v, want %v", err, readErr)
+	}
+	if record != nil || count != 0 {
+		t.Fatalf("second batch = %v, %d rows, want nil, 0", record, count)
 	}
 }

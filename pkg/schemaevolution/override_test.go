@@ -596,3 +596,30 @@ func TestColumnOverrides_GetForColumn_DirectKeepsDistinctNames(t *testing.T) {
 		t.Error(`GetForColumn("ad_format", direct) should match "ad_format"`)
 	}
 }
+
+func TestDecimalOverrideOfDecimalArray(t *testing.T) {
+	overrides, err := ParseColumnOverrides("v:decimal(38,18)")
+	require.NoError(t, err)
+	override, ok := overrides.Get("v")
+	require.True(t, ok)
+	array := schema.Column{Name: "v", DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: 38, Scale: 9}
+
+	got := override.ApplyToColumn(array)
+	require.Equal(t, schema.TypeDecimal, got.DataType, "sources that do not read arrays in the overridden type are unchanged")
+
+	array.NumericCheck = schema.NumericChecked
+	got = override.ApplyToColumn(array)
+	require.Equal(t, schema.TypeArray, got.DataType)
+	require.Equal(t, schema.TypeDecimal, got.ArrayType)
+	require.Equal(t, 38, got.Precision)
+	require.Equal(t, 18, got.Scale)
+
+	dest := &schema.TableSchema{Columns: []schema.Column{{Name: "v", DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: 38, Scale: 9, Nullable: true}}}
+	array.Nullable = true
+	comparison, err := Compare(&schema.TableSchema{Columns: []schema.Column{array}}, dest, &CompareOptions{Overrides: overrides})
+	require.NoError(t, err)
+	require.Len(t, comparison.Changes, 1)
+	require.Equal(t, ChangeWidenType, comparison.Changes[0].Type)
+	require.Equal(t, schema.TypeArray, comparison.Changes[0].NewColumn.DataType)
+	require.Equal(t, 18, comparison.Changes[0].NewColumn.Scale)
+}

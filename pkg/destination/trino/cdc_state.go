@@ -44,6 +44,7 @@ var (
 	_ destination.CDCTargetIncarnationInitializer       = (*TrinoDestination)(nil)
 	_ destination.CDCLateTargetClaimPreparer            = (*TrinoDestination)(nil)
 	_ destination.CDCConditionalTruncater               = (*TrinoDestination)(nil)
+	_ destination.CDCConditionalSchemaEvolver           = (*TrinoDestination)(nil)
 	_ destination.CDCConditionalMergeCapable            = (*TrinoDestination)(nil)
 	_ destination.CDCConditionalSwapCapable             = (*TrinoDestination)(nil)
 	_ destination.CDCConditionalSwapPlanner             = (*TrinoDestination)(nil)
@@ -69,7 +70,7 @@ func (d *TrinoDestination) ValidateManagedCDCState() error {
 	if strings.TrimSpace(d.catalog) == "" {
 		return errors.New("trino managed CDC requires a catalog")
 	}
-	return nil
+	return d.rejectHiveCDC()
 }
 
 func (d *TrinoDestination) RequiresSerializedCDCRuns() bool { return true }
@@ -96,10 +97,10 @@ func (d *TrinoDestination) EnsureCDCStatePositionColumn(ctx context.Context, tab
 	}
 	query := fmt.Sprintf(
 		`SELECT data_type FROM %s.information_schema.columns
-		WHERE lower(table_schema) = lower(%s) AND lower(table_name) = lower(%s) AND lower(column_name) = lower(%s)`,
+		WHERE table_schema = %s AND table_name = %s AND lower(column_name) = %s`,
 		quoteIdentifier(catalog),
-		escapeString(schemaName),
-		escapeString(tableName),
+		escapeString(strings.ToLower(schemaName)),
+		escapeString(strings.ToLower(tableName)),
 		escapeString(destination.CDCLSNColumn),
 	)
 	var dataType string
@@ -334,15 +335,18 @@ func (d *TrinoDestination) trinoTargetMetadata(ctx context.Context, table string
 	if err != nil {
 		return trinoTargetMeta{}, false, err
 	}
+	// Trino pushes all three predicates into table_comments. Without the catalog
+	// predicate it asks every connector for the same table's comment.
 	existsSQL := fmt.Sprintf(
 		`SELECT t.table_catalog, t.table_schema, t.table_name, tc.comment
 		FROM %s.information_schema.tables AS t
 		LEFT JOIN system.metadata.table_comments AS tc
 		  ON tc.catalog_name = t.table_catalog AND tc.schema_name = t.table_schema AND tc.table_name = t.table_name
-		WHERE lower(t.table_schema) = lower(%s) AND lower(t.table_name) = lower(%s) AND t.table_type = 'BASE TABLE'`,
+		WHERE t.table_catalog = %s AND t.table_schema = %s AND t.table_name = %s AND t.table_type = 'BASE TABLE'`,
 		quoteIdentifier(catalog),
-		escapeString(schemaName),
-		escapeString(tableName),
+		escapeString(strings.ToLower(catalog)),
+		escapeString(strings.ToLower(schemaName)),
+		escapeString(strings.ToLower(tableName)),
 	)
 	var actualCatalog, actualSchema, actualTable string
 	var tableComment sql.NullString
@@ -739,7 +743,7 @@ func (d *TrinoDestination) ClaimAndPrepareEmptyCDCTarget(ctx context.Context, cl
 		schemaName,
 		tableName,
 		targetSchema.Columns,
-		d.jsonType,
+		&Dialect{jsonType: d.jsonType},
 		false,
 		trinoIncarnationCommentPrefix+marker,
 	)
@@ -941,9 +945,9 @@ func (d *TrinoDestination) ListStagingTables(ctx context.Context, schemaName, pr
 	}
 	query := fmt.Sprintf(
 		`SELECT table_name FROM %s.information_schema.tables
-		WHERE lower(table_schema) = lower(%s) AND table_type = 'BASE TABLE'`,
+		WHERE table_schema = %s AND table_type = 'BASE TABLE'`,
 		quoteIdentifier(catalog),
-		escapeString(parsedSchema),
+		escapeString(strings.ToLower(parsedSchema)),
 	)
 	rows, err := d.db.QueryContext(ctx, query)
 	if err != nil {
@@ -1028,6 +1032,8 @@ func isTrinoCommitConflict(err error) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "ref hash is out of date") ||
 		strings.Contains(msg, "found conflicting files") ||
+		strings.Contains(msg, "found conflicting deleted files") ||
+		strings.Contains(msg, "found new conflicting delete files") ||
 		strings.Contains(msg, "cannot commit") ||
 		strings.Contains(msg, "commitfailedexception") ||
 		strings.Contains(msg, "iceberg_commit_error")

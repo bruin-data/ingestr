@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"time"
@@ -522,7 +523,7 @@ func parseStarRocksURI(uri string) (dsn, catalog, database string, err error) {
 	}
 	// Omit the database from the DSN: pinning it makes the driver run USE <db> on
 	// connect, which fails for databases that live in external catalogs.
-	dsn += fmt.Sprintf("tcp(%s:%s)/", host, port)
+	dsn += fmt.Sprintf("tcp(%s)/", net.JoinHostPort(host, port))
 
 	query.Set("parseTime", "true")
 	dsn += "?" + query.Encode()

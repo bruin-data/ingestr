@@ -12,6 +12,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
+	"github.com/apache/arrow-go/v18/arrow/decimal256"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/araddon/dateparse"
 	"github.com/bruin-data/ingestr/pkg/schema"
@@ -845,4 +846,130 @@ func TestAppendDecimalRoundsExactHalvesAwayFromZero(t *testing.T) {
 	for i := range inputs {
 		require.Equal(t, want[i], arr.Value(i).ToString(9), inputs[i])
 	}
+}
+
+func TestAppendValueKeepsNestedValuesJSONRejects(t *testing.T) {
+	nan, inf := math.NaN(), math.Inf(1)
+	late := time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+	early := time.Date(-43, 3, 15, 0, 0, 0, 0, time.UTC)
+	inRange := time.Date(2024, 2, 29, 1, 2, 3, 0, time.UTC)
+
+	tests := []struct {
+		name string
+		in   interface{}
+		want string
+	}{
+		{"map", map[string]interface{}{"a": nan, "b": 1.5, "c": nil, "d": "<x>"}, `{"a":"NaN","b":1.5,"c":null,"d":"<x>"}`},
+		{"slice", []interface{}{inf, -inf, float32(-inf), float32(0.1)}, `["+Inf","-Inf","-Inf",0.1]`},
+		{"times", []interface{}{late, early, inRange, &late}, `["10000-01-01T00:00:00Z","-0043-03-15T00:00:00Z","2024-02-29T01:02:03Z","10000-01-01T00:00:00Z"]`},
+		{"nested", map[string]interface{}{"a": []interface{}{map[string]interface{}{"b": nan}, nil}}, `{"a":[{"b":"NaN"},null]}`},
+		{
+			"other values are encoded as usual",
+			[]interface{}{nan, []byte{0, 255}, json.Number("1.10"), big.NewInt(7), [2]int{1, 2}, json.RawMessage(`{"k":1}`), []byte(nil), map[string]int(nil), int64(math.MaxInt64)},
+			`["NaN","AP8=",1.10,7,[1,2],{"k":1},null,null,9223372036854775807]`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := array.NewStringBuilder(memory.NewGoAllocator())
+			defer b.Release()
+			AppendValue(b, tt.in)
+			AppendJSONStringValue(b, tt.in)
+			AppendUnknownValue(b, tt.in)
+			arr := b.NewStringArray()
+			defer arr.Release()
+			for i := range arr.Len() {
+				require.False(t, arr.IsNull(i))
+				require.Equal(t, tt.want, arr.Value(i))
+			}
+		})
+	}
+}
+
+func TestAppendTypedCollectionsJSONRejects(t *testing.T) {
+	nan := math.NaN()
+	for want, in := range map[string]interface{}{
+		`["NaN",1.5]`:                          []float64{nan, 1.5},
+		`[["NaN"],null]`:                       [][]float32{{float32(nan)}, nil},
+		`{"1":"NaN"}`:                          map[int]float64{1: nan},
+		`{"10000-01-01 00:00:00 +0000 UTC":1}`: map[time.Time]int{time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC): 1},
+	} {
+		b := array.NewStringBuilder(memory.NewGoAllocator())
+		AppendJSONStringValue(b, in)
+		AppendUnknownValue(b, in)
+		arr := b.NewStringArray()
+		require.Equal(t, want, arr.Value(0))
+		require.Equal(t, want, arr.Value(1))
+		arr.Release()
+		b.Release()
+	}
+}
+
+func TestAppendScalarsJSONRejectsAreUnchanged(t *testing.T) {
+	b := array.NewStringBuilder(memory.NewGoAllocator())
+	defer b.Release()
+	for _, v := range []interface{}{math.NaN(), math.Inf(-1), time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)} {
+		AppendUnknownValue(b, v)
+		AppendJSONStringValue(b, v)
+	}
+	AppendValue(b, map[string]interface{}{"a": make(chan int)})
+	arr := b.NewStringArray()
+	defer arr.Release()
+	for i, want := range []string{"NaN", "-Inf", "10000-01-01 00:00:00 +0000 UTC"} {
+		require.Equal(t, want, arr.Value(2*i))
+		require.Equal(t, want, arr.Value(2*i+1))
+	}
+	require.True(t, arr.IsNull(6))
+}
+
+func TestAppendDecimalWithScale(t *testing.T) {
+	digits := strings.Repeat("9", 28) + "." + strings.Repeat("9", 10)
+	num, err := decimal128.FromString("-"+strings.Repeat("9", 38), 38, 0)
+	require.NoError(t, err)
+	wide, ok := new(big.Int).SetString(strings.Repeat("7", 60), 10)
+	require.True(t, ok)
+	minHugeInt := decimal128.New(math.MinInt64, 0)
+
+	for want, d := range map[string]interface{}{
+		"-" + digits: Decimal[decimal128.Num]{Num: num, Scale: 10},
+		"1.500":      Decimal[decimal128.Num]{Num: decimal128.FromI64(1500), Scale: 3},
+		"-0.001":     Decimal[decimal128.Num]{Num: decimal128.FromI64(-1), Scale: 3},
+		"0.00":       Decimal[decimal128.Num]{Num: decimal128.FromI64(0), Scale: 2},
+		"-170141183460469231731687303715884105728":              Decimal[decimal128.Num]{Num: minHugeInt},
+		strings.Repeat("7", 40) + "." + strings.Repeat("7", 20): Decimal[decimal256.Num]{Num: decimal256.FromBigInt(wide), Scale: 20},
+	} {
+		text := array.NewStringBuilder(memory.NewGoAllocator())
+		AppendValue(text, d)
+		AppendUnknownValue(text, d)
+		AppendValue(text, []interface{}{d, nil})
+		arr := text.NewStringArray()
+		require.Equal(t, want, arr.Value(0))
+		require.Equal(t, want, arr.Value(1))
+		require.Equal(t, "["+want+",null]", arr.Value(2))
+		arr.Release()
+		text.Release()
+	}
+
+	d := Decimal[decimal128.Num]{Num: num, Scale: 10}
+	same := array.NewDecimal128Builder(memory.NewGoAllocator(), &arrow.Decimal128Type{Precision: 38, Scale: 10})
+	defer same.Release()
+	AppendValue(same, d)
+	AppendValue(same, Decimal[decimal128.Num]{Num: decimal128.FromI64(15), Scale: 1})
+	got := same.NewDecimal128Array()
+	defer got.Release()
+	require.Equal(t, num, got.Value(0))
+	require.Equal(t, "1.5000000000", got.Value(1).ToString(10))
+
+	larger := array.NewDecimal256Builder(memory.NewGoAllocator(), &arrow.Decimal256Type{Precision: 60, Scale: 20})
+	defer larger.Release()
+	AppendValue(larger, d)
+	AppendValue(larger, Decimal[decimal256.Num]{Num: decimal256.FromBigInt(wide), Scale: 20})
+	minNum := decimal256.New(1<<63, 0, 0, 0)
+	AppendValue(larger, Decimal[decimal256.Num]{Num: minNum, Scale: 20})
+	got256 := larger.NewDecimal256Array()
+	defer got256.Release()
+	require.Equal(t, "-"+digits+strings.Repeat("0", 10), got256.Value(0).ToString(20))
+	require.Equal(t, wide, got256.Value(1).BigInt())
+	require.False(t, got256.IsNull(2))
+	require.Equal(t, minNum, got256.Value(2))
 }

@@ -751,10 +751,6 @@ func (s *FacebookAdsSource) listCreativeIDs(ctx context.Context, accountID strin
 			return nil, fmt.Errorf("failed to parse creative IDs response: %w", err)
 		}
 
-		if len(page.Data) == 0 {
-			break
-		}
-
 		for _, ad := range page.Data {
 			creative, ok := ad["creative"].(map[string]interface{})
 			if !ok {
@@ -873,10 +869,6 @@ func (s *FacebookAdsSource) listLeadGenCampaignIDs(ctx context.Context, accountI
 			return nil, fmt.Errorf("failed to parse campaigns response: %w", err)
 		}
 
-		if len(page.Data) == 0 {
-			break
-		}
-
 		for _, item := range page.Data {
 			objective, _ := item["objective"].(string)
 			if objective == "OUTCOME_LEADS" || objective == "LEAD_GENERATION" {
@@ -948,10 +940,6 @@ func (s *FacebookAdsSource) listAdIDsForCampaigns(ctx context.Context, accountID
 		var page facebookPageResponse
 		if err := json.Unmarshal(resp.Body(), &page); err != nil {
 			return nil, fmt.Errorf("failed to parse ads response: %w", err)
-		}
-
-		if len(page.Data) == 0 {
-			break
 		}
 
 		for _, item := range page.Data {
@@ -1281,10 +1269,6 @@ func (s *FacebookAdsSource) fetchAsyncResults(ctx context.Context, reportRunID, 
 			return fmt.Errorf("failed to parse insights results: %w", err)
 		}
 
-		if len(page.Data) == 0 {
-			break
-		}
-
 		items := page.Data
 		if opts.Limit > 0 && *totalSent+len(items) > opts.Limit {
 			items = items[:opts.Limit-*totalSent]
@@ -1468,10 +1452,6 @@ func (s *FacebookAdsSource) paginateAndSend(ctx context.Context, accountID strin
 		var page facebookPageResponse
 		if err := json.Unmarshal(resp.Body(), &page); err != nil {
 			return fmt.Errorf("failed to parse %s response: %w", ec.edge, err)
-		}
-
-		if len(page.Data) == 0 {
-			break
 		}
 
 		items := page.Data

@@ -29,9 +29,29 @@ func TestGetTableSchema(t *testing.T) {
 
 		mock.ExpectQuery(`FROM "iceberg".information_schema.columns`).
 			WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}))
+		mock.ExpectQuery(`SELECT 1 FROM .*__ingestr_backup" WHERE false`).
+			WillReturnError(errors.New("Table does not exist"))
 
 		got, err := d.GetTableSchema(t.Context(), "missing_table")
 		require.NoError(t, err)
+		require.Nil(t, got)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a backup the user may not read is an error", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+
+		mock.ExpectQuery(`FROM "iceberg".information_schema.columns`).
+			WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "is_nullable"}))
+		mock.ExpectQuery(`SELECT 1 FROM .*__ingestr_backup" WHERE false`).
+			WillReturnError(errors.New("Access Denied: Cannot select from table iceberg.analytics.missing_table__ingestr_backup"))
+
+		got, err := d.GetTableSchema(t.Context(), "missing_table")
+		require.ErrorContains(t, err, "Access Denied")
 		require.Nil(t, got)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
@@ -1066,10 +1086,9 @@ func TestConditionalSwapAndTruncate(t *testing.T) {
 
 		lockName := targetLockTableName("iceberg", "analytics", "orders")
 		mock.ExpectExec(`CREATE SCHEMA IF NOT EXISTS "iceberg"."_bruin_staging"`).WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectExec(`CREATE TABLE "iceberg"."_bruin_staging"."` + lockName + `"`).
-			WillReturnError(errors.New("Table already exists"))
+		mock.ExpectExec(`MERGE INTO "iceberg"."_bruin_staging"."` + lockName + `"`).WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectQuery(`FROM "iceberg"."_bruin_staging"."` + lockName + `"`).
-			WillReturnRows(sqlmock.NewRows([]string{"owner", "age"}).AddRow("other-holder", int64(1)))
+			WillReturnRows(sqlmock.NewRows([]string{"owner", "heartbeat", "age"}).AddRow("other", "2026-01-01 00:00:00", -90_000))
 
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
@@ -1099,6 +1118,13 @@ func TestListStagingTables(t *testing.T) {
 	tables, err := d.ListStagingTables(t.Context(), "iceberg._bruin_staging", "")
 	require.NoError(t, err)
 	require.Equal(t, []string{"orders_stream_1", "orders_stream_2", "other_table"}, tables)
+
+	mock.ExpectQuery(`WHERE table_schema = '_bruin_staging'`).
+		WillReturnRows(sqlmock.NewRows([]string{"table_name"}).
+			AddRow("orders_stream_1").AddRow("other_orders_stream_1").AddRow("orders_stream_2"))
+	tables, err = d.ListStagingTables(t.Context(), "_Bruin_Staging", "orders_stream_")
+	require.NoError(t, err)
+	require.Equal(t, []string{"orders_stream_1", "orders_stream_2"}, tables)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

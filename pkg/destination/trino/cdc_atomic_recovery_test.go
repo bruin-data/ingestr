@@ -12,6 +12,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/bruin-data/ingestr/pkg/destination"
+	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/require"
 )
 
@@ -200,6 +201,34 @@ func TestAcquireCDCTargetLocks_SettlesPendingAtomicBatches(t *testing.T) {
 	})
 }
 
+func TestTrimAtomicBatchJournal(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	d := &TrinoDestination{db: db, catalog: "iceberg", schema: "analytics"}
+	journal := `"iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`
+
+	d.trimAtomicBatchJournal(t.Context(), "iceberg", journal, "2f00000000000000")
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	// Each step is optional: without the first one, the others still run.
+	mock.ExpectExec("ALTER TABLE " + journal + " SET PROPERTIES delete_after_commit_enabled").WillReturnError(errors.New("not supported"))
+	mock.ExpectExec("ALTER TABLE " + journal + " EXECUTE optimize").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("ALTER TABLE " + journal + " EXECUTE expire_snapshots.retention_threshold => '900s'").
+		WithArgs(sql.Named("X-Trino-Session", "iceberg.expire_snapshots_min_retention=0s")).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	d.trimAtomicBatchJournal(t.Context(), "iceberg", journal, "1f00000000000000")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+type revocableLease struct{ done chan struct{} }
+
+func (l *revocableLease) Done() <-chan struct{} { return l.done }
+func (l *revocableLease) Err() error            { return source.ErrConnectorLeaseLost }
+func (l *revocableLease) Release() error        { return nil }
+
 func TestMergeCDCTablesAtomically_CommitPointAmbiguity(t *testing.T) {
 	t.Parallel()
 
@@ -212,7 +241,7 @@ func TestMergeCDCTablesAtomically_CommitPointAmbiguity(t *testing.T) {
 		firstTable, secondTable = "t2", "t1"
 	}
 
-	expectPublishedBatch := func(mock sqlmock.Sqlmock, tokA, tokB string) {
+	expectPreparedBatch := func(mock sqlmock.Sqlmock, tokA, tokB string) {
 		expectTargetLockAcquire(mock, "iceberg", "analytics", firstTable, tokA)
 		expectTargetLockAcquire(mock, "iceberg", "analytics", secondTable, tokB)
 		mock.ExpectExec(`CREATE SCHEMA IF NOT EXISTS "iceberg"."_bruin_staging"`).WillReturnResult(sqlmock.NewResult(0, 0))
@@ -243,6 +272,9 @@ func TestMergeCDCTablesAtomically_CommitPointAmbiguity(t *testing.T) {
 			mock.ExpectQuery(`SELECT snapshot_id FROM "iceberg"."analytics"."` + tbl.name + `\$refs"`).
 				WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(tbl.snapID))
 		}
+	}
+	expectPublishedBatch := func(mock sqlmock.Sqlmock, tokA, tokB string) {
+		expectPreparedBatch(mock, tokA, tokB)
 		for _, tbl := range []struct{ name, marker string }{{"t1", m1}, {"t2", m2}} {
 			mock.ExpectExec(`INSERT INTO "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).WillReturnResult(sqlmock.NewResult(0, 1))
 			mock.ExpectExec(`(?s)MERGE INTO "iceberg"."analytics"."` + tbl.name + `" AS t.*EXISTS \(SELECT 1 FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal" WHERE "batch_id" = '[0-9a-f]+' AND "step_ord" = BIGINT '-1' AND "owner_token" = '[0-9a-f]+'\)`).
@@ -256,6 +288,35 @@ func TestMergeCDCTablesAtomically_CommitPointAmbiguity(t *testing.T) {
 		{Options: destination.MergeOptions{TargetTable: "analytics.t1", StagingTable: "_bruin_staging.t1_stg", PrimaryKeys: []string{"id"}, Columns: []string{"id", destination.CDCLSNColumn}, CDCExpectedIncarnation: inc1}},
 		{Options: destination.MergeOptions{TargetTable: "analytics.t2", StagingTable: "_bruin_staging.t2_stg", PrimaryKeys: []string{"id"}, Columns: []string{"id", destination.CDCLSNColumn}, CDCExpectedIncarnation: inc2}},
 	}
+
+	t.Run("a lock lost while the journal is written stops the batch before it publishes", func(t *testing.T) {
+		t.Parallel()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		lease := &revocableLease{done: make(chan struct{})}
+		d := &TrinoDestination{
+			db: db, catalog: "iceberg", schema: "analytics", newLeaseToken: deterministicTokenGen("late-a", "late-b"),
+			beforeAtomicPublishStep: func(int, string) error {
+				close(lease.done)
+				return nil
+			},
+		}
+
+		expectPreparedBatch(mock, "late-a", "late-b")
+		mock.ExpectExec(`INSERT INTO "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(`DELETE FROM "iceberg"."_bruin_staging"."__ingestr_cdc_batch_journal"`).WillReturnResult(sqlmock.NewResult(0, 2))
+		for range 2 {
+			mock.ExpectExec(`DROP TABLE IF EXISTS "iceberg"."_bruin_staging"."__ingestr_cdc_shd_`).WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectExec(`DROP TABLE IF EXISTS "iceberg"."_bruin_staging"."__ingestr_cdc_bak_`).WillReturnResult(sqlmock.NewResult(0, 0))
+		}
+		expectTargetLockRelease(mock, "iceberg", "analytics", secondTable, "late-b")
+		expectTargetLockRelease(mock, "iceberg", "analytics", firstTable, "late-a")
+
+		ctx := source.WithConnectorLeaseGuard(t.Context(), source.NewConnectorLeaseGuard(lease))
+		require.ErrorIs(t, d.MergeCDCTablesAtomically(ctx, merges), source.ErrConnectorLeaseLost)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 
 	t.Run("journal DELETE that committed despite a lost response is treated as committed", func(t *testing.T) {
 		t.Parallel()
@@ -459,7 +520,7 @@ func TestRecoverExpiredAtomicBatch_RefusesPartialClaim(t *testing.T) {
 
 	heldKeys := map[string]struct{}{destination.CDCTargetKey("iceberg", "analytics", "t1"): {}}
 	journalFQN := qualifyTrinoTable("iceberg", trinoCDCLeaseSchema, trinoCDCBatchJournalTable)
-	err = d.recoverSingleExpiredAtomicBatchHolding(t.Context(), "iceberg", journalFQN, "partial", heldKeys)
+	err = d.recoverSingleExpiredAtomicBatchHolding(t.Context(), "iceberg", journalFQN, "partial", heldKeys, heldKeys)
 	require.ErrorContains(t, err, "only partially claimed")
 	require.NoError(t, mock.ExpectationsWereMet())
 }

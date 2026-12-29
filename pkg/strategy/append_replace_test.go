@@ -3,6 +3,7 @@ package strategy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -396,6 +397,9 @@ func TestReplaceStrategy_Execute_HappyPath(t *testing.T) {
 	}
 	if dest.mergeCalls[0].IncrementalKey != job.Config.IncrementalKey {
 		t.Fatalf("MergeTable.IncrementalKey = %q, want %q", dest.mergeCalls[0].IncrementalKey, job.Config.IncrementalKey)
+	}
+	if !dest.mergeCalls[0].TargetEmpty {
+		t.Fatal("MergeTable.TargetEmpty = false, want true for the just created table")
 	}
 
 	if len(dest.swapCalls) != 1 {
@@ -926,6 +930,20 @@ func TestReplaceStrategy_Execute_SwapFails_DropsStaging(t *testing.T) {
 	want := []string{stagingTable, normalisedTable}
 	if len(dest.dropCalls) != 2 || dest.dropCalls[0] != want[0] || dest.dropCalls[1] != want[1] {
 		t.Fatalf("expected DropTable %v, got %v", want, dest.dropCalls)
+	}
+}
+
+func TestReplaceStrategy_Execute_SwapFails_KeepsRetainedStaging(t *testing.T) {
+	job, src, dest := minimalJob()
+	src.readCh = mustClosedRecords()
+	dest.swapErr = fmt.Errorf("commit failed: %w", destination.ErrStagingRetained)
+
+	err := (&ReplaceStrategy{}).Execute(context.Background(), job)
+	if !errors.Is(err, destination.ErrStagingRetained) {
+		t.Fatalf("Execute() error = %v, want ErrStagingRetained", err)
+	}
+	if want := dest.prepareCalls[0].Table; len(dest.dropCalls) != 1 || dest.dropCalls[0] != want {
+		t.Fatalf("expected only the raw staging table %s to be dropped, got %v", want, dest.dropCalls)
 	}
 }
 

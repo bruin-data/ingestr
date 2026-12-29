@@ -687,6 +687,29 @@ func TestConnectorLeaseContextCancelsWithLossCause(t *testing.T) {
 	}
 }
 
+func TestLeaseLossIsNotReportedAsCancellation(t *testing.T) {
+	loss := errors.Join(source.ErrConnectorLeaseLost, errors.New("no heartbeat; run the command again"))
+	lease := &mockConnectorLease{done: make(chan struct{}), err: loss}
+	close(lease.done)
+	cancelled := fmt.Errorf("ingestion failed: %w", context.Canceled)
+
+	err := withLeaseLoss(cancelled, loss)
+	require.NotErrorIs(t, err, context.Canceled, "the CLI reports cancellations without a reason")
+	require.ErrorIs(t, err, source.ErrConnectorLeaseLost)
+	require.ErrorContains(t, err, "no heartbeat; run the command again")
+	require.ErrorContains(t, err, "ingestion failed")
+
+	reported := fmt.Errorf("ingestion failed: %w", source.NewConnectorLeaseGuard(lease).Err())
+	require.Equal(t, 1, strings.Count(withLeaseLoss(reported, loss).Error(), "no heartbeat"))
+	require.Equal(t, 1, strings.Count(reported.Error(), source.ErrConnectorLeaseLost.Error()))
+
+	other := errors.New("source failed")
+	require.ErrorIs(t, withLeaseLoss(other, loss), other)
+	require.ErrorIs(t, withLeaseLoss(other, loss), loss)
+	require.Equal(t, loss.Error(), withLeaseLoss(nil, loss).Error())
+	require.Equal(t, cancelled, withLeaseLoss(cancelled, nil), "a run that the user cancels still reports it")
+}
+
 func TestConnectorLeaseContextNormalStopLeavesRunContextActive(t *testing.T) {
 	lease := &mockConnectorLease{done: make(chan struct{})}
 	ctx, stop := connectorLeaseContext(context.Background(), lease)
@@ -2384,6 +2407,51 @@ func TestEvolveSchemaIfNeededFreezeAddsIngestrColumns(t *testing.T) {
 	require.True(t, plan.HasChanges())
 	require.Len(t, plan.Comparison.Changes, 2)
 	assertColumns(t, "columns", plan.FinalSchema.ColumnNames(), []string{"id", naming.IngestrLoadedAtColumn, naming.IngestrRunIDColumn})
+}
+
+type checkingSchemaEvolutionDestination struct {
+	*mockSchemaEvolutionDestination
+	load schemaevolution.SchemaEvolutionLoad
+}
+
+func (d *checkingSchemaEvolutionDestination) CheckSchemaEvolution(_ context.Context, load schemaevolution.SchemaEvolutionLoad) error {
+	d.load = load
+	return errors.New("refused")
+}
+
+func TestEvolveSchemaIfNeededChecksWithTheDestination(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		sourceURI     string
+		deletedColumn bool
+		cdc           bool
+	}{
+		{name: "table", sourceURI: "postgres://localhost/db"},
+		{name: "copy of a CDC table", sourceURI: "postgres://localhost/db", deletedColumn: true},
+		{name: "CDC", sourceURI: "postgres+cdc://localhost/db", deletedColumn: true, cdc: true},
+		{name: "CDC without the deleted column", sourceURI: "postgres+cdc://localhost/db", cdc: true},
+		{name: "change tracking without the deleted column", sourceURI: "mssql+ct://localhost/db", cdc: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sourceSchema := tschema("events", tcol("id", schema.TypeInt64), tcol("age", schema.TypeInt64))
+			destSchema := tschema("events", tcol("id", schema.TypeInt64), tcol("age", schema.TypeInt32))
+			if tt.deletedColumn {
+				sourceSchema.Columns = append(sourceSchema.Columns, tcol(destination.CDCDeletedColumn, schema.TypeBoolean))
+			}
+			dest := &checkingSchemaEvolutionDestination{mockSchemaEvolutionDestination: &mockSchemaEvolutionDestination{
+				mockDestination: mockDestination{tableSchema: destSchema, scheme: "checking"},
+			}}
+			p := &Pipeline{config: &config.IngestConfig{SourceURI: tt.sourceURI, DestTable: "events", SchemaContract: "discard_row"}, dest: dest}
+
+			_, err := p.evolveSchemaIfNeeded(t.Context(), "events", sourceSchema, config.StrategyMerge)
+			require.EqualError(t, err, "refused")
+			require.Equal(t, "events", dest.load.Table)
+			require.Equal(t, schemaevolution.ContractDiscardRow, dest.load.Contract)
+			require.Equal(t, config.StrategyMerge, dest.load.Strategy)
+			require.Equal(t, tt.cdc, dest.load.CDC)
+			require.True(t, dest.load.Comparison.HasChanges)
+		})
+	}
 }
 
 func TestEvolveSchemaIfNeededDoesNotRelaxPrimaryKeyNullability(t *testing.T) {
@@ -4517,6 +4585,12 @@ func TestApplyReverseETLNamingRejectsUnknownConvention(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "unknown naming convention: bogus") {
 		t.Fatalf("error = %v, want the unknown convention rejected", err)
 	}
+}
+
+func TestCanonicalCDCStateURIIgnoresDatabricksCredentials(t *testing.T) {
+	base := canonicalCDCStateURI("databricks://token:pat@host?http_path=warehouse&catalog=main")
+	require.Equal(t, base, canonicalCDCStateURI("databricks://host?http_path=warehouse&catalog=main&client_id=app&client_secret=secret"))
+	require.NotEqual(t, base, canonicalCDCStateURI("databricks://host?http_path=warehouse&catalog=other&client_id=app&client_secret=secret"))
 }
 
 func TestCanonicalCDCStateURIIgnoresStarRocksConnectionSettings(t *testing.T) {

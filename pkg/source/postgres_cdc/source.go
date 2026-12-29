@@ -12,7 +12,9 @@ import (
 
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/internal/output"
+	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/source"
+	"github.com/bruin-data/ingestr/pkg/source/postgres"
 	"github.com/bruin-data/ingestr/pkg/tablename"
 	"github.com/jackc/pglogrepl"
 	"github.com/jackc/pgx/v5"
@@ -86,6 +88,8 @@ type PostgresCDCSource struct {
 	standbyGapWarned string
 	standbySlotHint  sync.Once
 	generatedColumns sync.Map
+	overrides        postgres.ColumnOverrides
+	loss             *numericguard.Loss
 	// pos holds the LSN the pipeline has confirmed durable in streaming mode.
 	// It is shared between the pipeline goroutine (CommitStream) and the
 	// replication goroutine (standby status updates).
@@ -136,6 +140,7 @@ func NewPostgresCDCSource() *PostgresCDCSource {
 		pos:                  newStreamPosition(),
 		caughtUp:             newStreamPosition(),
 		lag:                  newLagState(),
+		loss:                 numericguard.NewStreamLoss(),
 		snapshotPositions:    make(map[string]string),
 		snapshotIncarnations: make(map[string]string),
 		snapshotSchemas:      make(map[string]string),
@@ -143,6 +148,7 @@ func NewPostgresCDCSource() *PostgresCDCSource {
 }
 
 var (
+	_ source.ColumnOverrider                = (*PostgresCDCSource)(nil)
 	_ source.LagReporter                    = (*PostgresCDCSource)(nil)
 	_ source.WALRetentionReporter           = (*PostgresCDCSource)(nil)
 	_ source.CDCStateProvider               = (*PostgresCDCSource)(nil)

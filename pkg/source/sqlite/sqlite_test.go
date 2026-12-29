@@ -2,11 +2,14 @@ package sqlite
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/assert"
@@ -94,9 +97,9 @@ func TestMapSQLiteToDataType(t *testing.T) {
 		{"DOUBLE", "DOUBLE", schema.TypeFloat64, 0, 0},
 		{"DOUBLE PRECISION", "DOUBLE PRECISION", schema.TypeFloat64, 0, 0},
 		{"FLOAT", "FLOAT", schema.TypeFloat64, 0, 0},
-		{"DECIMAL bare", "DECIMAL", schema.TypeDecimal, 0, 0},
+		{"DECIMAL bare", "DECIMAL", schema.TypeDecimal, 38, 9},
 		{"DECIMAL(10,2)", "DECIMAL(10,2)", schema.TypeDecimal, 10, 2},
-		{"NUMERIC bare", "NUMERIC", schema.TypeDecimal, 0, 0},
+		{"NUMERIC bare", "NUMERIC", schema.TypeDecimal, 38, 9},
 		{"NUMERIC(20,5)", "NUMERIC(20,5)", schema.TypeDecimal, 20, 5},
 		{"TEXT", "TEXT", schema.TypeString, 0, 0},
 		{"VARCHAR(50)", "VARCHAR(50)", schema.TypeString, 0, 0},
@@ -152,6 +155,58 @@ func TestBuildSelectQueryAddsExtractPartitionPredicate(t *testing.T) {
 	}
 }
 
+func TestReadIntervalOnDateColumn(t *testing.T) {
+	ctx := context.Background()
+	src := NewSQLiteSource()
+	uri := "sqlite:///" + filepath.Join(t.TempDir(), "source.db")
+	require.NoError(t, src.Connect(ctx, uri))
+	t.Cleanup(func() { require.NoError(t, src.Close(ctx)) })
+
+	_, err := src.db.ExecContext(ctx, `
+		CREATE TABLE orders (id INTEGER, day DATE);
+		INSERT INTO orders VALUES
+			(1, '2024-01-01'),
+			(2, '2024-01-02'),
+			(3, '2024-01-03'),
+			(4, '2024-01-03 00:00:00'),
+			(5, '2024-01-03 12:00:00'),
+			(6, '2024-01-04');
+	`)
+	require.NoError(t, err)
+
+	table, err := src.GetTable(ctx, source.TableRequest{Name: "orders", IncrementalKey: "day"})
+	require.NoError(t, err)
+
+	start := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2024, 1, 3, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name string
+		opts source.ReadOptions
+	}{
+		{name: "incremental key only"},
+		{name: "partitioned by the incremental key", opts: source.ReadOptions{ExtractPartitionBy: "day", ExtractPartitionInterval: 24 * time.Hour}},
+		{name: "partitioned by another column", opts: source.ReadOptions{ExtractPartitionBy: "id", ExtractPartitionNumericInterval: 2}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := tt.opts
+			opts.IncrementalKey = "day"
+			opts.IntervalStart = &start
+			opts.IntervalEnd = &end
+			records, err := table.Read(ctx, opts)
+			require.NoError(t, err)
+
+			var ids []int64
+			for result := range records {
+				require.NoError(t, result.Err)
+				ids = append(ids, result.Batch.Column(0).(*array.Int64).Int64Values()...)
+				result.Batch.Release()
+			}
+			assert.ElementsMatch(t, []int64{2, 3, 4, 5}, ids)
+		})
+	}
+}
+
 func TestCustomQueryExtractPartitioning(t *testing.T) {
 	ctx := context.Background()
 	src := NewSQLiteSource()
@@ -203,6 +258,54 @@ func TestCustomQueryExtractPartitioning(t *testing.T) {
 	assert.Equal(t, int64(4), rowCount)
 }
 
+func TestCustomQueryExtractPartitioningOnDateColumn(t *testing.T) {
+	ctx := context.Background()
+	src := NewSQLiteSource()
+	uri := "sqlite:///" + filepath.Join(t.TempDir(), "source.db")
+	require.NoError(t, src.Connect(ctx, uri))
+	t.Cleanup(func() { require.NoError(t, src.Close(ctx)) })
+
+	_, err := src.db.ExecContext(ctx, `
+		CREATE TABLE orders (id INTEGER, day DATE);
+		INSERT INTO orders VALUES
+			(1, '2024-01-01'),
+			(2, '2024-01-02'),
+			(3, '2024-01-03'),
+			(4, '2024-01-03 00:00:00'),
+			(5, '2024-01-03 12:00:00'),
+			(6, '2024-01-04');
+	`)
+	require.NoError(t, err)
+
+	table, err := src.GetTable(ctx, source.TableRequest{
+		Name:           "query:SELECT id, day FROM orders",
+		IncrementalKey: "day",
+	})
+	require.NoError(t, err)
+
+	start := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2024, 1, 3, 0, 0, 0, 0, time.UTC)
+	opts := source.ReadOptions{
+		IncrementalKey:           "day",
+		IntervalStart:            &start,
+		IntervalEnd:              &end,
+		ExtractPartitionBy:       "day",
+		ExtractPartitionInterval: 24 * time.Hour,
+	}
+	opts.Schema, err = table.(source.ReadSchemaProvider).GetReadSchema(ctx, opts)
+	require.NoError(t, err)
+
+	records, err := table.Read(ctx, opts)
+	require.NoError(t, err)
+	var ids []int64
+	for result := range records {
+		require.NoError(t, result.Err)
+		ids = append(ids, result.Batch.Column(0).(*array.Int64).Int64Values()...)
+		result.Batch.Release()
+	}
+	assert.ElementsMatch(t, []int64{2, 3, 4, 5}, ids)
+}
+
 func TestReadRespectsMaxBatchBytes(t *testing.T) {
 	ctx := context.Background()
 	src := NewSQLiteSource()
@@ -246,6 +349,39 @@ func TestReadRespectsMaxBatchBytes(t *testing.T) {
 	assert.Greater(t, cappedBatches, 1, "byte cap should split the read into multiple batches")
 }
 
+func TestReadKeepsDecimalsWithoutDeclaredPrecision(t *testing.T) {
+	ctx := context.Background()
+	src := NewSQLiteSource()
+	uri := "sqlite:///" + filepath.Join(t.TempDir(), "source.db")
+	require.NoError(t, src.Connect(ctx, uri))
+	t.Cleanup(func() { require.NoError(t, src.Close(ctx)) })
+
+	_, err := src.db.ExecContext(ctx, `
+		CREATE TABLE prices (amount DECIMAL, rate NUMERIC);
+		INSERT INTO prices VALUES (1.25, -3.75), (10, 0.5);
+	`)
+	require.NoError(t, err)
+
+	for _, name := range []string{"prices", "query:SELECT amount, rate FROM prices"} {
+		t.Run(name, func(t *testing.T) {
+			table, err := src.GetTable(ctx, source.TableRequest{Name: name})
+			require.NoError(t, err)
+			records, err := table.Read(ctx, source.ReadOptions{})
+			require.NoError(t, err)
+
+			var got [][]string
+			for result := range records {
+				require.NoError(t, result.Err)
+				for row := range int(result.Batch.NumRows()) {
+					got = append(got, []string{result.Batch.Column(0).ValueStr(row), result.Batch.Column(1).ValueStr(row)})
+				}
+				result.Batch.Release()
+			}
+			assert.Equal(t, [][]string{{"1.25", "-3.75"}, {"10", "0.5"}}, got)
+		})
+	}
+}
+
 func TestExtractTableName(t *testing.T) {
 	tests := []struct {
 		input string
@@ -279,5 +415,42 @@ func TestQuoteIdentifier(t *testing.T) {
 		t.Run(tt.input, func(t *testing.T) {
 			assert.Equal(t, tt.want, quoteIdentifier(tt.input))
 		})
+	}
+}
+
+func TestRowsToArrowRecordBatchReturnsErrorAfterFullBatch(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	readErr := errors.New("read failed")
+	mock.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRows([]string{"id"}).
+		AddRow(int64(1)).AddRow(int64(2)).AddRow(int64(3)).RowError(2, readErr))
+
+	rows, err := db.QueryContext(t.Context(), "SELECT id FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	columns := []schema.Column{{Name: "id", DataType: schema.TypeInt64, Nullable: true}}
+	arrowSchema := buildArrowSchema(columns)
+	record, count, err := rowsToArrowRecordBatch(rows, arrowSchema, columns, 2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Release()
+	if count != 2 {
+		t.Fatalf("first batch row count = %d, want 2", count)
+	}
+
+	record, count, err = rowsToArrowRecordBatch(rows, arrowSchema, columns, 2, 0)
+	if !errors.Is(err, readErr) {
+		t.Fatalf("second batch error = %v, want %v", err, readErr)
+	}
+	if record != nil || count != 0 {
+		t.Fatalf("second batch = %v, %d rows, want nil, 0", record, count)
 	}
 }

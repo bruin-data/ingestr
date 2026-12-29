@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -572,8 +573,8 @@ func (s *StripeSource) readTableFromEvents(ctx context.Context, tableName, event
 	tc := tables[tableName]
 	config.Debug("[STRIPE] Reading %s from events (type filter: %s)", tableName, eventTypeFilter)
 
-	fetchCtx, cancelFetch := context.WithCancel(ctx)
-	defer cancelFetch()
+	fetchCtx, cancelFetch := context.WithCancelCause(ctx)
+	defer cancelFetch(nil)
 
 	params := &stripe.EventListParams{}
 	params.Context = fetchCtx
@@ -600,8 +601,19 @@ func (s *StripeSource) readTableFromEvents(ctx context.Context, tableName, event
 			for id := range objectIDs {
 				obj, err := s.fetchObjectByID(fetchCtx, tableName, id)
 				if err != nil {
+					if !isUnreadableObjectErr(err) {
+						cancelFetch(fmt.Errorf("failed to fetch %s %s: %w", tableName, id, err))
+						return
+					}
 					config.Debug("[STRIPE] Failed to fetch %s %s: %v (skipping)", tableName, id, err)
 					continue
+				}
+				if tableName == "invoice" {
+					// The invoice was readable, so no error here may skip it.
+					if err := completeInvoiceLines(fetchCtx, obj); err != nil {
+						cancelFetch(err)
+						return
+					}
 				}
 				select {
 				case objects <- obj:
@@ -681,7 +693,7 @@ func (s *StripeSource) readTableFromEvents(ctx context.Context, tableName, event
 			return nil
 		case <-fetchCtx.Done():
 			record.Release()
-			return fetchCtx.Err()
+			return context.Cause(fetchCtx)
 		}
 	}
 
@@ -690,7 +702,7 @@ func (s *StripeSource) readTableFromEvents(ctx context.Context, tableName, event
 			rowBytes := arrowconv.RowBytes(obj)
 			if len(items) > 0 && accBytes+rowBytes > opts.MaxBatchBytes {
 				if err := flush(); err != nil {
-					cancelFetch()
+					cancelFetch(nil)
 					return err
 				}
 			}
@@ -702,12 +714,12 @@ func (s *StripeSource) readTableFromEvents(ctx context.Context, tableName, event
 		reachedLimit := opts.Limit > 0 && totalSent >= opts.Limit
 		if len(items) >= batchSize || reachedLimit {
 			if err := flush(); err != nil {
-				cancelFetch()
+				cancelFetch(nil)
 				return err
 			}
 		}
 		if reachedLimit {
-			cancelFetch()
+			cancelFetch(nil)
 			for range objects {
 			}
 			changedCount := <-changedCountCh
@@ -716,8 +728,8 @@ func (s *StripeSource) readTableFromEvents(ctx context.Context, tableName, event
 		}
 	}
 
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if fetchCtx.Err() != nil {
+		return context.Cause(fetchCtx)
 	}
 
 	if err := flush(); err != nil {
@@ -736,6 +748,22 @@ func (s *StripeSource) readTableFromEvents(ctx context.Context, tableName, event
 	}
 	config.Debug("[STRIPE] Total %d %s records re-fetched from %d changed IDs", totalSent, tableName, changedCount)
 	return nil
+}
+
+// isUnreadableObjectErr reports whether Stripe answered that this one object cannot
+// be read, for example because it was deleted after the event. Other errors (network,
+// rate limit, server, invalid key) say nothing about the object and must fail the load.
+func isUnreadableObjectErr(err error) bool {
+	var se *stripe.Error
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.HTTPStatusCode {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *StripeSource) fetchObjectByID(ctx context.Context, tableName, id string) (map[string]interface{}, error) {
@@ -1417,8 +1445,65 @@ func (s *StripeSource) readInvoices(ctx context.Context, opts source.ReadOptions
 		if !iter.Next() {
 			return nil, false, "", iter.Err()
 		}
-		return extractRawListItems(iter.InvoiceList().LastResponse.RawJSON)
+		invoices, hasMore, lastID, err := extractRawListItems(iter.InvoiceList().LastResponse.RawJSON)
+		if err != nil {
+			return nil, false, "", err
+		}
+		for _, inv := range invoices {
+			if err := completeInvoiceLines(ctx, inv); err != nil {
+				return nil, false, "", err
+			}
+		}
+		return invoices, hasMore, lastID, nil
 	})
+}
+
+// completeInvoiceLines fetches the lines that Stripe left out of the invoice.
+// Invoices embed only the first lines and set lines.has_more when there are others.
+func completeInvoiceLines(ctx context.Context, inv map[string]interface{}) error {
+	lines, _ := inv["lines"].(map[string]interface{})
+	hasMore, _ := lines["has_more"].(bool)
+	if !hasMore {
+		return nil
+	}
+
+	invoiceID, _ := inv["id"].(string)
+	data, _ := lines["data"].([]interface{})
+	var cursor string
+	if len(data) > 0 {
+		last, _ := data[len(data)-1].(map[string]interface{})
+		cursor, _ = last["id"].(string)
+	}
+
+	for hasMore {
+		if cursor == "" {
+			return fmt.Errorf("failed to paginate lines for invoice %s: missing cursor", invoiceID)
+		}
+
+		params := &stripe.InvoiceListLinesParams{Invoice: stripe.String(invoiceID)}
+		params.Context = ctx
+		params.Limit = stripe.Int64(int64(defaultBatchSize))
+		params.StartingAfter = stripe.String(cursor)
+
+		iter := invoice.ListLines(params)
+		if err := iter.Err(); err != nil {
+			return fmt.Errorf("failed to fetch lines for invoice %s: %w", invoiceID, err)
+		}
+
+		var items []map[string]interface{}
+		var err error
+		items, hasMore, cursor, err = extractRawListItems(iter.InvoiceLineItemList().LastResponse.RawJSON)
+		if err != nil {
+			return fmt.Errorf("failed to parse lines for invoice %s: %w", invoiceID, err)
+		}
+		for _, item := range items {
+			data = append(data, item)
+		}
+	}
+
+	lines["data"] = data
+	lines["has_more"] = false
+	return nil
 }
 
 func (s *StripeSource) readInvoiceItems(ctx context.Context, opts source.ReadOptions, batchSize int, intervalStart, intervalEnd *time.Time, results chan<- source.RecordBatchResult) error {
@@ -1533,9 +1618,18 @@ func (s *StripeSource) readPaymentRecords(ctx context.Context, opts source.ReadO
 
 				pr, err := fetchPaymentRecord(fetchCtx, id)
 				if err != nil {
-					if fetchCtx.Err() == nil {
-						config.Debug("[STRIPE] Skipping payment_record for payment_intent %s: %v", id, err)
+					if fetchCtx.Err() != nil {
+						return
 					}
+					if !isUnreadableObjectErr(err) {
+						select {
+						case errChan <- fmt.Errorf("failed to fetch payment_record %s: %w", id, err):
+						default:
+						}
+						cancelFetch()
+						return
+					}
+					config.Debug("[STRIPE] Skipping payment_record for payment_intent %s: %v", id, err)
 					return
 				}
 
@@ -1625,12 +1719,12 @@ func (s *StripeSource) readPaymentRecords(ctx context.Context, opts source.ReadO
 
 func fetchPaymentRecord(ctx context.Context, id string) (map[string]interface{}, error) {
 	path := fmt.Sprintf("/v1/payment_records/%s", id)
-	params := &stripe.RawParams{Params: stripe.Params{Context: ctx}}
-	resp, err := stripe.RawRequest(http.MethodGet, path, "", params)
-	if err != nil {
+	// stripe.RawRequest panics when the connection fails or the context is cancelled.
+	var obj stripe.APIResource
+	if err := stripe.GetBackend(stripe.APIBackend).Call(http.MethodGet, path, stripe.Key, &stripe.Params{Context: ctx}, &obj); err != nil {
 		return nil, err
 	}
-	return parseRawResponse(resp.RawJSON)
+	return parseRawResponse(obj.LastResponse.RawJSON)
 }
 
 func (s *StripeSource) readPaymentLinks(ctx context.Context, opts source.ReadOptions, batchSize int, intervalStart, intervalEnd *time.Time, results chan<- source.RecordBatchResult) error {

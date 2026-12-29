@@ -38,17 +38,31 @@ var supportedTables = []string{
 	"payments",
 	"purchases",
 	"bills",
+	"credit_memos",
+	"sales_receipts",
+	"refund_receipts",
+	"journal_entries",
+	"deposits",
+	"bill_payments",
+	"items",
 }
 
 // tableMapping maps plural table names to singular API object names used in QuickBooks queries.
 var tableMapping = map[string]string{
-	"customers": "Customer",
-	"invoices":  "Invoice",
-	"accounts":  "Account",
-	"vendors":   "Vendor",
-	"payments":  "Payment",
-	"purchases": "Purchase",
-	"bills":     "Bill",
+	"customers":       "Customer",
+	"invoices":        "Invoice",
+	"accounts":        "Account",
+	"vendors":         "Vendor",
+	"payments":        "Payment",
+	"purchases":       "Purchase",
+	"bills":           "Bill",
+	"credit_memos":    "CreditMemo",
+	"sales_receipts":  "SalesReceipt",
+	"refund_receipts": "RefundReceipt",
+	"journal_entries": "JournalEntry",
+	"deposits":        "Deposit",
+	"bill_payments":   "BillPayment",
+	"items":           "Item",
 }
 
 type QuickBooksSource struct {
@@ -160,6 +174,20 @@ func (s *QuickBooksSource) read(ctx context.Context, table string, opts source.R
 			err = s.readPurchases(ctx, opts, results)
 		case "bills":
 			err = s.readBills(ctx, opts, results)
+		case "credit_memos":
+			err = s.readCreditMemos(ctx, opts, results)
+		case "sales_receipts":
+			err = s.readSalesReceipts(ctx, opts, results)
+		case "refund_receipts":
+			err = s.readRefundReceipts(ctx, opts, results)
+		case "journal_entries":
+			err = s.readJournalEntries(ctx, opts, results)
+		case "deposits":
+			err = s.readDeposits(ctx, opts, results)
+		case "bill_payments":
+			err = s.readBillPayments(ctx, opts, results)
+		case "items":
+			err = s.readItems(ctx, opts, results)
 		default:
 			err = fmt.Errorf("unsupported table: %s", table)
 		}
@@ -458,4 +486,39 @@ func (s *QuickBooksSource) readPurchases(ctx context.Context, opts source.ReadOp
 func (s *QuickBooksSource) readBills(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
 	config.Debug("[QUICKBOOKS] reading bills")
 	return s.paginateAndSend(ctx, "bills", tableMapping["bills"], opts, results)
+}
+
+func (s *QuickBooksSource) readCreditMemos(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
+	config.Debug("[QUICKBOOKS] reading credit memos")
+	return s.paginateAndSend(ctx, "credit_memos", tableMapping["credit_memos"], opts, results)
+}
+
+func (s *QuickBooksSource) readSalesReceipts(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
+	config.Debug("[QUICKBOOKS] reading sales receipts")
+	return s.paginateAndSend(ctx, "sales_receipts", tableMapping["sales_receipts"], opts, results)
+}
+
+func (s *QuickBooksSource) readRefundReceipts(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
+	config.Debug("[QUICKBOOKS] reading refund receipts")
+	return s.paginateAndSend(ctx, "refund_receipts", tableMapping["refund_receipts"], opts, results)
+}
+
+func (s *QuickBooksSource) readJournalEntries(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
+	config.Debug("[QUICKBOOKS] reading journal entries")
+	return s.paginateAndSend(ctx, "journal_entries", tableMapping["journal_entries"], opts, results)
+}
+
+func (s *QuickBooksSource) readDeposits(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
+	config.Debug("[QUICKBOOKS] reading deposits")
+	return s.paginateAndSend(ctx, "deposits", tableMapping["deposits"], opts, results)
+}
+
+func (s *QuickBooksSource) readBillPayments(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
+	config.Debug("[QUICKBOOKS] reading bill payments")
+	return s.paginateAndSend(ctx, "bill_payments", tableMapping["bill_payments"], opts, results)
+}
+
+func (s *QuickBooksSource) readItems(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
+	config.Debug("[QUICKBOOKS] reading items")
+	return s.paginateAndSend(ctx, "items", tableMapping["items"], opts, results)
 }

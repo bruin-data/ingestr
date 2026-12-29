@@ -2,6 +2,7 @@ package arrowconv
 
 import (
 	"bytes"
+	"encoding"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -171,6 +172,21 @@ func appendInt32(b *array.Int32Builder, i int64) {
 	} else {
 		b.AppendNull()
 	}
+}
+
+// Decimal is an exact decimal that keeps its scale, which decimal128.Num and
+// decimal256.Num leave out, so that it can be written as JSON or text.
+type Decimal[N interface{ ToString(scale int32) string }] struct {
+	Num   N
+	Scale int32
+}
+
+func (d Decimal[N]) String() string {
+	return d.Num.ToString(d.Scale)
+}
+
+func (d Decimal[N]) MarshalJSON() ([]byte, error) {
+	return []byte(d.String()), nil
 }
 
 func AppendValue(builder array.Builder, val interface{}) {
@@ -595,6 +611,12 @@ func AppendValue(builder array.Builder, val interface{}) {
 		switch v := val.(type) {
 		case decimal128.Num:
 			b.Append(v)
+		case Decimal[decimal128.Num]:
+			if v.Scale == dt.Scale {
+				b.Append(v.Num)
+			} else {
+				AppendValue(b, v.String())
+			}
 		case decimal.Decimal:
 			num, err := decimal128.FromString(v.String(), dt.Precision, dt.Scale)
 			if err != nil {
@@ -725,6 +747,14 @@ func AppendValue(builder array.Builder, val interface{}) {
 			b.Append(v)
 		case decimal128.Num:
 			b.Append(decimal256.FromBigInt(v.BigInt()))
+		case Decimal[decimal128.Num]:
+			appendDecimal256(v.String())
+		case Decimal[decimal256.Num]:
+			if v.Scale == dt.Scale {
+				b.Append(v.Num)
+			} else {
+				appendDecimal256(v.String())
+			}
 		case decimal.Decimal:
 			appendDecimal256(v.String())
 		case string:
@@ -1016,6 +1046,19 @@ func epochStringToMicroseconds(s string) (int64, bool) {
 }
 
 func marshalJSON(v interface{}) ([]byte, error) {
+	b, err := encodeJSON(v)
+	if err == nil {
+		return b, nil
+	}
+	switch rv := reflect.ValueOf(v); rv.Kind() {
+	case reflect.Map, reflect.Slice, reflect.Array:
+		return encodeJSON(jsonEncodable(rv))
+	default:
+		return nil, err
+	}
+}
+
+func encodeJSON(v interface{}) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -1027,6 +1070,70 @@ func marshalJSON(v interface{}) ([]byte, error) {
 		b = b[:len(b)-1]
 	}
 	return b, nil
+}
+
+// jsonEncodable copies v with the values that encoding/json rejects replaced by
+// their text: NaN and infinity, and times outside the years 0 to 9999.
+func jsonEncodable(v reflect.Value) interface{} {
+	if !v.IsValid() {
+		return nil
+	}
+	switch val := v.Interface().(type) {
+	case time.Time:
+		if _, err := val.MarshalJSON(); err != nil {
+			return val.Format(time.RFC3339Nano)
+		}
+		return val
+	case *time.Time:
+	case json.Marshaler, encoding.TextMarshaler:
+		return val
+	}
+	switch v.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if v.IsNil() {
+			return nil
+		}
+		return jsonEncodable(v.Elem())
+	case reflect.Float32, reflect.Float64:
+		if f := v.Float(); math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Sprint(f)
+		}
+		return v.Interface()
+	case reflect.Map:
+		if v.IsNil() {
+			return nil
+		}
+		out := make(map[string]interface{}, v.Len())
+		for iter := v.MapRange(); iter.Next(); {
+			out[jsonKey(iter.Key())] = jsonEncodable(iter.Value())
+		}
+		return out
+	case reflect.Slice, reflect.Array:
+		if v.Kind() == reflect.Slice && (v.IsNil() || v.Type().Elem().Kind() == reflect.Uint8) {
+			return v.Interface()
+		}
+		out := make([]interface{}, v.Len())
+		for i := range out {
+			out[i] = jsonEncodable(v.Index(i))
+		}
+		return out
+	default:
+		return v.Interface()
+	}
+}
+
+// jsonKey names a map key as encoding/json does, or by its text where
+// encoding/json rejects the key.
+func jsonKey(key reflect.Value) string {
+	if key.Kind() == reflect.String {
+		return key.String()
+	}
+	if m, ok := key.Interface().(encoding.TextMarshaler); ok {
+		if text, err := m.MarshalText(); err == nil {
+			return string(text)
+		}
+	}
+	return fmt.Sprint(key.Interface())
 }
 
 // RowBytes returns an approximate byte size of a decoded row: the sum of key

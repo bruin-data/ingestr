@@ -393,10 +393,10 @@ func buildSelectQuery(database, table string, columns []schema.Column, opts sour
 	var conditions []string
 	if opts.IncrementalKey != "" {
 		if opts.IntervalStart != nil {
-			conditions = append(conditions, fmt.Sprintf("%s >= '%s'", quoteIdentifier(opts.IncrementalKey), formatIntervalValue(opts.IntervalStart)))
+			conditions = append(conditions, fmt.Sprintf("%s >= %s", quoteIdentifier(opts.IncrementalKey), intervalLiteral(columns, opts.IncrementalKey, opts.IntervalStart)))
 		}
 		if opts.IntervalEnd != nil {
-			conditions = append(conditions, fmt.Sprintf("%s <= '%s'", quoteIdentifier(opts.IncrementalKey), formatIntervalValue(opts.IntervalEnd)))
+			conditions = append(conditions, fmt.Sprintf("%s <= %s", quoteIdentifier(opts.IncrementalKey), intervalLiteral(columns, opts.IncrementalKey, opts.IntervalEnd)))
 		}
 	}
 
@@ -409,6 +409,21 @@ func buildSelectQuery(database, table string, columns []schema.Column, opts sour
 	}
 
 	return query
+}
+
+// intervalLiteral renders an interval bound. A fraction of a second is only kept
+// for DateTime and DateTime64 columns: DateTime rejects a string literal with a
+// fraction, so the bound is typed, in the column's time zone. The array wrapper
+// lets timezoneOf accept LowCardinality columns.
+func intervalLiteral(columns []schema.Column, key string, t *time.Time) string {
+	if t.Truncate(time.Microsecond).Nanosecond() != 0 {
+		for _, col := range columns {
+			if col.Name == key && col.DataType == schema.TypeTimestamp {
+				return fmt.Sprintf("toDateTime64('%s', 6, timezoneOf(arrayElement([%s], 1)))", source.NativeSQLTimeFormat(*t), quoteIdentifier(key))
+			}
+		}
+	}
+	return "'" + formatIntervalValue(t) + "'"
 }
 
 func formatIntervalValue(v interface{}) string {
@@ -840,18 +855,18 @@ func rowsToArrowRecordBatch(rows driver.Rows, arrowSchema *arrow.Schema, columns
 		}
 	}
 
-	if rowCount == 0 {
-		for _, b := range builders {
-			b.Release()
-		}
-		return nil, 0, nil
-	}
-
 	if err := rows.Err(); err != nil {
 		for _, b := range builders {
 			b.Release()
 		}
 		return nil, 0, fmt.Errorf("error iterating rows: %w", err)
+	}
+
+	if rowCount == 0 {
+		for _, b := range builders {
+			b.Release()
+		}
+		return nil, 0, nil
 	}
 
 	arrays := make([]arrow.Array, len(builders))

@@ -895,6 +895,7 @@ func tableSchemaFingerprints(tables []source.SourceTableInfo) map[string]string 
 func (r *MultiTableCDCReader) snapshotTable(ctx context.Context, table source.SourceTableInfo, snapshotName string, lsn pglogrepl.LSN, resume *source.CDCSnapshotProgress, results chan<- source.RecordBatchResult, opts source.MultiTableReadOptions, budget *snapshotReadBudget) error {
 	snapshot := &Snapshot{
 		source:      r.source,
+		loss:        r.source.loss,
 		tableName:   table.Name,
 		tableSchema: table.Schema,
 		cdcConfig:   r.cdcConfig,

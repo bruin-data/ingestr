@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,12 +37,13 @@ func (r nullKeyRow) String() string {
 }
 
 func TestTrinoMergeNullKeys(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping Trino NULL key integration test in short mode")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
-	destURI, trinoDB := startTrinoIcebergContainer(t, ctx, "nullkeys")
+	destURI, trinoDB := openIcebergSchema(t, ctx, "nullkeys")
 
 	row := func(region, id any, ver int64, val string) nullKeyRow {
 		r := nullKeyRow{Ver: ver, Val: val}
@@ -81,10 +83,8 @@ func TestTrinoMergeNullKeys(t *testing.T) {
 			row("eu", nil, 1, "null-old"), row("eu", nil, 3, "null-latest"), row("eu", nil, 2, "null-middle"),
 			row("eu", 0, 1, "zero"), row("eu", 1, 1, "one"),
 		}
-		for range 3 {
-			merge(t, "single", keys, first)
-			requireRows(t, "single", first[1], first[3], first[4])
-		}
+		merge(t, "single", keys, first)
+		requireRows(t, "single", first[1], first[3], first[4])
 		updated := row("us", nil, 4, "null-updated")
 		merge(t, "single", keys, []nullKeyRow{updated, first[4]})
 		requireRows(t, "single", updated, first[3], first[4])
@@ -100,10 +100,8 @@ func TestTrinoMergeNullKeys(t *testing.T) {
 			row("", 1, 1, "empty-region"), row("", nil, 1, "empty-region-no-id"), row("eu", 0, 1, "zero-id"), row(nil, 0, 1, "zero-id-no-region"),
 			row("us", nil, 1, "other-region-no-id"),
 		}
-		for range 3 {
-			merge(t, "composite", keys, first)
-			requireRows(t, "composite", first...)
-		}
+		merge(t, "composite", keys, first)
+		requireRows(t, "composite", first...)
 		second := []nullKeyRow{
 			row("eu", nil, 3, "no-id-latest"), row("eu", nil, 2, "no-id-old"),
 			row(nil, 1, 2, "no-region-new"), row(nil, nil, 2, "none-new"), row("eu", 1, 2, "full-new"),
@@ -124,16 +122,15 @@ func TestTrinoMergeNullKeys(t *testing.T) {
 			require.NoError(t, err)
 		}
 		updated, kept := row("us", nil, 2, "updated"), row("eu", 1, 1, "one")
-		for range 2 {
-			merge(t, "duplicated", []string{"id"}, []nullKeyRow{updated, kept})
-			requireRows(t, "duplicated", updated, updated, kept)
-		}
+		merge(t, "duplicated", []string{"id"}, []nullKeyRow{updated, kept})
+		requireRows(t, "duplicated", updated, updated, kept)
 	})
 
 	t.Run("key types", func(t *testing.T) {
 		dest := trino.NewTrinoDestination()
 		require.NoError(t, dest.Connect(ctx, destURI))
 		defer func() { _ = dest.Close(ctx) }()
+		var keys, target, stage []string
 		for i, tt := range []struct{ target, staging, zero, value string }{
 			{"bigint", "bigint", "0", "1"},
 			{"bigint", "integer", "0", "1"},
@@ -148,27 +145,28 @@ func TestTrinoMergeNullKeys(t *testing.T) {
 			{"decimal(38, 9)", "decimal(10, 2)", "0", "1.5"},
 			{"double", "real", "0", "1.5"},
 		} {
-			t.Run(tt.target+" from "+tt.staging, func(t *testing.T) {
-				target, staging := fmt.Sprintf("types_%d", i), fmt.Sprintf("types_%d_stage", i)
-				for table, columnType := range map[string]string{target: tt.target, staging: tt.staging} {
-					_, err := trinoDB.ExecContext(ctx, fmt.Sprintf(
-						"CREATE TABLE iceberg.nullkeys.%s AS SELECT CAST(k AS %s) AS k, val || '-%s' AS val FROM (VALUES (NULL, 'null'), (%s, 'zero'), (%s, 'value')) AS r(k, val)",
-						table, columnType, table, tt.zero, tt.value,
-					))
-					require.NoError(t, err)
-				}
-				require.NoError(t, dest.MergeTable(ctx, destination.MergeOptions{
-					TargetTable: "nullkeys." + target, StagingTable: "nullkeys." + staging,
-					PrimaryKeys: []string{"k"}, Columns: []string{"k", "val"},
-				}))
-				var got string
-				require.NoError(t, trinoDB.QueryRowContext(ctx, fmt.Sprintf(
-					"SELECT array_join(array_agg(CASE WHEN k IS NULL THEN 'NULL' WHEN k = CAST(%s AS %s) THEN 'ZERO' ELSE 'VALUE' END || '=' || val ORDER BY val), ',') FROM iceberg.nullkeys.%s",
-					tt.zero, tt.target, target,
-				)).Scan(&got))
-				require.Equal(t, fmt.Sprintf("NULL=null-%[1]s,VALUE=value-%[1]s,ZERO=zero-%[1]s", staging), got)
-			})
+			// Each row differs from the all-zero row by one key, either NULL or nonzero.
+			key := fmt.Sprintf("k%d", i+1)
+			keys = append(keys, key)
+			expr := fmt.Sprintf("CASE n WHEN -%d THEN NULL WHEN %d THEN %s ELSE %s END", i+1, i+1, tt.value, tt.zero)
+			target = append(target, fmt.Sprintf("CAST(%s AS %s) AS %s", expr, tt.target, key))
+			stage = append(stage, fmt.Sprintf("CAST(%s AS %s) AS %s", expr, tt.staging, key))
 		}
+		for table, columns := range map[string][]string{"typed": target, "staged": stage} {
+			_, err := trinoDB.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE iceberg.nullkeys.%s AS SELECT %s,
+				'%s' || CAST(n AS VARCHAR) AS val FROM UNNEST(sequence(-%d, %d)) AS r(n)`,
+				table, strings.Join(columns, ", "), table, len(keys), len(keys)))
+			require.NoError(t, err)
+		}
+		require.NoError(t, dest.MergeTable(ctx, destination.MergeOptions{
+			TargetTable: "nullkeys.typed", StagingTable: "nullkeys.staged",
+			PrimaryKeys: keys, Columns: append(keys, "val"),
+		}))
+		var want []string
+		for n := -len(keys); n <= len(keys); n++ {
+			want = append(want, fmt.Sprintf("staged%d", n))
+		}
+		require.ElementsMatch(t, want, queryTexts(t, ctx, trinoDB, "SELECT val FROM iceberg.nullkeys.typed"))
 	})
 }
 

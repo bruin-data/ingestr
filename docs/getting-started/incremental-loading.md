@@ -265,10 +265,10 @@ A few important notes about the `delete+insert` strategy:
 - `primary_key` deduplication is destination-specific. Some destinations collapse duplicate staged rows during the insert or overwrite step and keep the latest row per primary key by `incremental_key`; others insert every staged row.
 - explicit `--interval-start` and `--interval-end` values are parsed as datetimes. For numeric `incremental_key` values, let ingestr infer the bounds from staged rows instead of passing explicit CLI bounds.
 - use `--debug` to print more strategy details and generated SQL where the destination supports it. Parameterized queries may still show placeholders such as `$1`, `?`, `@p1`, or `@p2` instead of the bound values.
-- atomicity is destination-specific. Many SQL destinations wrap the delete and insert in a transaction or atomic script; ClickHouse uses an `ALTER TABLE ... DELETE` mutation followed by an insert.
+- atomicity is destination-specific. Many SQL destinations wrap the delete and insert in a transaction or atomic script, and Trino uses a single `MERGE` on Iceberg; ClickHouse uses an `ALTER TABLE ... DELETE` mutation followed by an insert.
 
 > [!WARNING]
-> **Breaking change:** `delete+insert` is no longer supported for **CrateDB**. ingestr previously ran the delete and insert as two non-atomic statements that could leave the table partially updated on failure or under concurrent runs. See the [CrateDB](/supported-sources/cratedb) destination notes for details. Trino supports `delete+insert` through catalog transactions; see the [Trino](/supported-sources/trino) destination notes for connector and table restrictions.
+> **Breaking change:** `delete+insert` is no longer supported for **CrateDB**. ingestr previously ran the delete and insert as two non-atomic statements that could leave the table partially updated on failure or under concurrent runs. See the [CrateDB](/supported-sources/cratedb) destination notes for details. Trino supports `delete+insert` for some connectors and tables, including Iceberg; see the [Trino](/supported-sources/trino#delete-insert) destination notes.
 
 ### Limiting the delete scan
 

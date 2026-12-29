@@ -3,8 +3,10 @@ package postgres_cdc
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source/postgres"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -85,6 +87,7 @@ type RelationInfo struct {
 	StaleErr error
 	// MissingFromRelation marks schema columns with no value in this relation.
 	MissingFromRelation []bool
+	loss                *numericguard.Loss
 }
 
 type RelationColumn struct {
@@ -355,8 +358,14 @@ func reconcileAllowedRelationColumns(rel *RelationInfo, tableSchema *schema.Tabl
 
 func typmodMatchesColumn(rel RelationColumn, col schema.Column) (bool, bool) {
 	switch rel.DataType {
-	case 1700: // numeric
+	case oidNumeric:
+		if col.NumericCheck == schema.NumericOverridden {
+			return true, true
+		}
 		if rel.TypeMod == -1 {
+			if col.NumericCheck == schema.NumericOverriddenDeclared {
+				return false, true
+			}
 			return col.DataType == schema.TypeDecimal && col.Precision == 38 && col.Scale == 9, true
 		}
 		mod := rel.TypeMod - 4
@@ -365,7 +374,11 @@ func typmodMatchesColumn(rel RelationColumn, col schema.Column) (bool, bool) {
 		if scale&0x400 != 0 {
 			scale |= ^0x7ff
 		}
-		return col.DataType == schema.TypeDecimal && col.Precision == precision && col.Scale == scale, true
+		if scale < 0 {
+			precision, scale = precision-scale, 0
+		}
+		isNumeric := col.DataType == schema.TypeDecimal || col.NumericCheck == schema.NumericOverriddenDeclared
+		return isNumeric && col.Precision == precision && col.Scale == scale, true
 	case 1042, 1043: // bpchar, varchar
 		length := 0
 		if rel.TypeMod >= 4 {
@@ -389,6 +402,15 @@ func oidMatchesColumn(oid uint32, col schema.Column) (bool, bool) {
 	if !ok {
 		return false, false
 	}
+	if col.NumericCheck >= schema.NumericOverridden {
+		switch oid {
+		case pgtype.NumericOID:
+			return col.DataType != schema.TypeArray, true
+		case pgtype.NumericArrayOID:
+			return col.DataType == schema.TypeArray, true
+		}
+		return false, true
+	}
 	dt, _, _, arrayType := postgres.MapPostgresToDataType(t.Name)
 	return dt == col.DataType && arrayType == col.ArrayType, true
 }
@@ -399,6 +421,12 @@ func oidMatchesColumn(oid uint32, col schema.Column) (bool, bool) {
 // for relation columns with no schema counterpart are discarded; schema columns
 // absent from the relation stay nil (NULL).
 func parseTupleData(data []byte, rel *RelationInfo, tableSchema *schema.TableSchema, typeMap *pgtype.Map) ([]interface{}, error) {
+	return parseTuple(data, rel, tableSchema, typeMap, nil)
+}
+
+// parseTuple is parseTupleData that hands values a numeric column cannot store
+// to reject, when set, and leaves them nil.
+func parseTuple(data []byte, rel *RelationInfo, tableSchema *schema.TableSchema, typeMap *pgtype.Map, reject func(schemaIdx int, err error)) ([]interface{}, error) {
 	if len(data) < 2 {
 		return nil, fmt.Errorf("tuple data too short")
 	}
@@ -455,9 +483,14 @@ func parseTupleData(data []byte, rel *RelationInfo, tableSchema *schema.TableSch
 				}
 				value, err := convertTextValueWithDelim(textVal, col, typeMap, delim)
 				if err != nil {
+					if reject != nil && numericguard.IsValueError(err) {
+						reject(schemaIdx, err)
+						continue
+					}
 					return nil, fmt.Errorf("failed to decode text value for column %q: %w", col.Name, err)
 				}
 				values[schemaIdx] = value
+				recordNumericLoss(rel.loss, rel.Namespace+"."+rel.Name, col, value)
 			}
 		case tupleDataBinary:
 			if len(data) < 4 {
@@ -473,9 +506,13 @@ func parseTupleData(data []byte, rel *RelationInfo, tableSchema *schema.TableSch
 				if int(i) < len(rel.Columns) {
 					v, err := convertBinaryValue(data[:length], tableSchema.Columns[schemaIdx], rel.Columns[i].DataType, typeMap)
 					if err != nil {
-						return nil, err
+						if reject == nil || !numericguard.IsValueError(err) {
+							return nil, err
+						}
+						reject(schemaIdx, err)
 					}
 					values[schemaIdx] = v
+					recordNumericLoss(rel.loss, rel.Namespace+"."+rel.Name, tableSchema.Columns[schemaIdx], v)
 				} else {
 					values[schemaIdx] = append([]byte(nil), data[:length]...)
 				}
@@ -487,6 +524,43 @@ func parseTupleData(data []byte, rel *RelationInfo, tableSchema *schema.TableSch
 	}
 
 	return values, nil
+}
+
+// oldTuple is the old row image of an UPDATE. Most updates of keyed tables
+// never load it, so a value that cannot be stored only matters if it is used.
+type oldTuple struct {
+	values   []interface{}
+	rejected map[int]error
+}
+
+func parseOldTuple(data []byte, rel *RelationInfo, tableSchema *schema.TableSchema, typeMap *pgtype.Map) (oldTuple, error) {
+	old := oldTuple{}
+	var err error
+	old.values, err = parseTuple(data, rel, tableSchema, typeMap, func(schemaIdx int, err error) {
+		if old.rejected == nil {
+			old.rejected = make(map[int]error)
+		}
+		old.rejected[schemaIdx] = err
+	})
+	return old, err
+}
+
+// check fails when the update to newValues emits a value that was rejected:
+// as a key, in the delete of a changed key or of a keyless row, or in place of
+// a column the new image leaves out.
+func (t oldTuple) check(newValues []interface{}, tableSchema *schema.TableSchema) error {
+	if len(t.rejected) == 0 {
+		return nil
+	}
+	pkIndices := pkColumnIndices(tableSchema.Columns, tableSchema.PrimaryKeys)
+	change := Change{Operation: "UPDATE", Values: newValues, OldValues: t.values}
+	emitted := updateNeedsExpansion(change, pkIndices, len(pkIndices) == 0)
+	for idx, err := range t.rejected {
+		if emitted || slices.Contains(pkIndices, idx) || isTupleUnchanged(newValues[idx]) {
+			return fmt.Errorf("failed to parse old tuple: %w", err)
+		}
+	}
+	return nil
 }
 
 func markMissingRelationColumnsUnchanged(values []interface{}, rel *RelationInfo) {

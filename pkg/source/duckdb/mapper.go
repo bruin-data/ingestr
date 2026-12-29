@@ -9,11 +9,12 @@ import (
 )
 
 var (
-	numericPrecisionRegex = regexp.MustCompile(`numeric\((\d+),\s*(\d+)\)`)
-	decimalPrecisionRegex = regexp.MustCompile(`(?i)decimal\((\d+),\s*(\d+)\)`)
+	numericPrecisionRegex = regexp.MustCompile(`^numeric\((\d+),\s*(\d+)\)$`)
+	decimalPrecisionRegex = regexp.MustCompile(`(?i)^decimal\((\d+),\s*(\d+)\)$`)
 	arrayTypeRegex        = regexp.MustCompile(`^(.+)\[\]$`)
+	fixedArrayTypeRegex   = regexp.MustCompile(`\[\d+\]$`)
 	listTypeRegex         = regexp.MustCompile(`(?i)^(.+)\s+list$`)
-	decimal128Regex       = regexp.MustCompile(`decimal128\((\d+),\s*(\d+)\)`)
+	decimal128Regex       = regexp.MustCompile(`^decimal128\((\d+),\s*(\d+)\)$`)
 )
 
 // MapDuckDBToDataType maps DuckDB type names to internal DataType.
@@ -30,6 +31,11 @@ func MapDuckDBToDataType(duckdbType string) (schema.DataType, int, int, schema.D
 	if matches := listTypeRegex.FindStringSubmatch(duckdbType); len(matches) == 2 {
 		elemType, precision, scale, _ := MapDuckDBToDataType(matches[1])
 		return schema.TypeArray, precision, scale, elemType
+	}
+
+	// Fixed-size arrays (TYPE[3]) have no matching type and load as JSON text.
+	if fixedArrayTypeRegex.MatchString(lowerType) {
+		return schema.TypeString, 0, 0, schema.TypeUnknown
 	}
 
 	// Handle DECIMAL(p,s) or NUMERIC(p,s)

@@ -1,9 +1,11 @@
 package json
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -106,7 +108,16 @@ func (s *JSONSource) read(ctx context.Context, opts source.ReadOptions) (<-chan 
 		}
 
 		var items []map[string]interface{}
-		if err := json.Unmarshal(data, &items); err != nil {
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.UseNumber()
+		if err := decoder.Decode(&items); err != nil {
+			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to parse JSON array: %w", err)}
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			if err == nil {
+				err = fmt.Errorf("multiple JSON values")
+			}
 			results <- source.RecordBatchResult{Err: fmt.Errorf("failed to parse JSON array: %w", err)}
 			return
 		}

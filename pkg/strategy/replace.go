@@ -280,6 +280,7 @@ func deduplicateStaging(ctx context.Context, dest destination.Destination, rawTa
 		StagingTable:   rawTable,
 		TargetTable:    normalised,
 		PrimaryKeys:    primaryKeys,
+		TargetEmpty:    true,
 		Columns:        tableSchema.ColumnNames(),
 		IncrementalKey: incrementalKey,
 		Schema:         tableSchema,
@@ -575,8 +576,10 @@ func (s *ReplaceStrategy) Execute(ctx context.Context, job *IngestionJob) error 
 			swapOpts.Schema = destination.DestinationTableSchema(job.Schema)
 		}
 		if err := job.Destination.SwapTable(ctx, swapOpts); err != nil {
-			if dropErr := job.Destination.DropTable(ctx, swapTable); dropErr != nil {
-				config.Debug("[REPLACE] Warning: failed to drop staging table: %v", dropErr)
+			if !errors.Is(err, destination.ErrStagingRetained) {
+				if dropErr := job.Destination.DropTable(ctx, swapTable); dropErr != nil {
+					config.Debug("[REPLACE] Warning: failed to drop staging table: %v", dropErr)
+				}
 			}
 			return fmt.Errorf("failed to swap tables: %w", err)
 		}

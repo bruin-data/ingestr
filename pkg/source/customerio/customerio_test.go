@@ -447,3 +447,249 @@ func TestCustomerIOByteCap(t *testing.T) {
 		t.Fatalf("row mismatch off=%d on=%d want %d", offRows, onRows, rowCount)
 	}
 }
+
+func TestChildRequestErrors(t *testing.T) {
+	t.Run("broadcast_actions fails on 401 and skips 404", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			status   int
+			wantErr  bool
+			wantRows int64
+		}{
+			{name: "401 fails load", status: http.StatusUnauthorized, wantErr: true},
+			{name: "500 fails load", status: http.StatusInternalServerError, wantErr: true},
+			{name: "404 skipped", status: http.StatusNotFound, wantErr: false, wantRows: 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch r.URL.Path {
+					case "/v1/broadcasts":
+						_ = json.NewEncoder(w).Encode(map[string]interface{}{
+							"broadcasts": []map[string]interface{}{
+								{"id": 1},
+								{"id": 2},
+								{"id": 3},
+							},
+						})
+					case "/v1/broadcasts/2/actions":
+						w.WriteHeader(tc.status)
+						_, _ = w.Write([]byte(`{"meta":{"error":"failed"}}`))
+					default:
+						_ = json.NewEncoder(w).Encode(map[string]interface{}{
+							"actions": []map[string]interface{}{{"id": 10}},
+						})
+					}
+				}))
+				defer srv.Close()
+
+				s := &CustomerIOSource{
+					client: httpclient.New(httpclient.WithBaseURL(srv.URL)),
+				}
+				results, err := s.read(context.Background(), "broadcast_actions", "", source.ReadOptions{})
+				require.NoError(t, err)
+
+				var gotErr error
+				var rows int64
+				for res := range results {
+					if res.Err != nil {
+						gotErr = res.Err
+						continue
+					}
+					rows += res.Batch.NumRows()
+					res.Batch.Release()
+				}
+
+				if tc.wantErr {
+					require.Error(t, gotErr)
+					assert.Contains(t, gotErr.Error(), fmt.Sprintf("status %d", tc.status))
+				} else {
+					require.NoError(t, gotErr)
+					assert.Equal(t, tc.wantRows, rows)
+				}
+			})
+		}
+	})
+
+	t.Run("customer_attributes fails on 401 and skips 404", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			status   int
+			wantErr  bool
+			wantRows int64
+		}{
+			{name: "401 fails load", status: http.StatusUnauthorized, wantErr: true},
+			{name: "404 skipped", status: http.StatusNotFound, wantErr: false, wantRows: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch r.URL.Path {
+					case "/v1/segments":
+						_ = json.NewEncoder(w).Encode(map[string]interface{}{
+							"segments": []map[string]interface{}{{"id": 1}},
+						})
+					case "/v1/segments/1/membership":
+						_ = json.NewEncoder(w).Encode(map[string]interface{}{
+							"identifiers": []map[string]interface{}{
+								{"cio_id": "c1"},
+								{"cio_id": "c2"},
+							},
+						})
+					case "/v1/customers/c2/attributes":
+						w.WriteHeader(tc.status)
+						_, _ = w.Write([]byte(`{"meta":{"error":"failed"}}`))
+					default:
+						_ = json.NewEncoder(w).Encode(map[string]interface{}{
+							"customer": map[string]interface{}{"id": "c1", "email": "a@example.com"},
+						})
+					}
+				}))
+				defer srv.Close()
+
+				s := &CustomerIOSource{
+					client: httpclient.New(httpclient.WithBaseURL(srv.URL)),
+				}
+				results, err := s.read(context.Background(), "customer_attributes", "", source.ReadOptions{})
+				require.NoError(t, err)
+
+				var gotErr error
+				var rows int64
+				for res := range results {
+					if res.Err != nil {
+						gotErr = res.Err
+						continue
+					}
+					rows += res.Batch.NumRows()
+					res.Batch.Release()
+				}
+
+				if tc.wantErr {
+					require.Error(t, gotErr)
+					assert.Contains(t, gotErr.Error(), fmt.Sprintf("status %d", tc.status))
+				} else {
+					require.NoError(t, gotErr)
+					assert.Equal(t, tc.wantRows, rows)
+				}
+			})
+		}
+	})
+
+	t.Run("customers segment membership fails on 401 and skips 404", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			status   int
+			wantErr  bool
+			wantRows int64
+		}{
+			{name: "401 fails load", status: http.StatusUnauthorized, wantErr: true},
+			{name: "404 skipped", status: http.StatusNotFound, wantErr: false, wantRows: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch r.URL.Path {
+					case "/v1/segments":
+						_ = json.NewEncoder(w).Encode(map[string]interface{}{
+							"segments": []map[string]interface{}{{"id": 1}, {"id": 2}},
+						})
+					case "/v1/segments/2/membership":
+						w.WriteHeader(tc.status)
+						_, _ = w.Write([]byte(`{"meta":{"error":"failed"}}`))
+					default:
+						_ = json.NewEncoder(w).Encode(map[string]interface{}{
+							"identifiers": []map[string]interface{}{{"cio_id": "c1"}},
+						})
+					}
+				}))
+				defer srv.Close()
+
+				s := &CustomerIOSource{
+					client: httpclient.New(httpclient.WithBaseURL(srv.URL)),
+				}
+				results, err := s.read(context.Background(), "customers", "", source.ReadOptions{})
+				require.NoError(t, err)
+
+				var gotErr error
+				var rows int64
+				for res := range results {
+					if res.Err != nil {
+						gotErr = res.Err
+						continue
+					}
+					rows += res.Batch.NumRows()
+					res.Batch.Release()
+				}
+
+				if tc.wantErr {
+					require.Error(t, gotErr)
+					assert.Contains(t, gotErr.Error(), fmt.Sprintf("status %d", tc.status))
+				} else {
+					require.NoError(t, gotErr)
+					assert.Equal(t, tc.wantRows, rows)
+				}
+			})
+		}
+	})
+
+	t.Run("broadcast_metrics fails on 401 and skips 404", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			status   int
+			wantErr  bool
+			wantRows int64
+		}{
+			{name: "401 fails load", status: http.StatusUnauthorized, wantErr: true},
+			{name: "404 skipped", status: http.StatusNotFound, wantErr: false, wantRows: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch r.URL.Path {
+					case "/v1/broadcasts":
+						_ = json.NewEncoder(w).Encode(map[string]interface{}{
+							"broadcasts": []map[string]interface{}{{"id": 1}, {"id": 2}},
+						})
+					case "/v1/broadcasts/2/metrics":
+						w.WriteHeader(tc.status)
+						_, _ = w.Write([]byte(`{"meta":{"error":"failed"}}`))
+					default:
+						_ = json.NewEncoder(w).Encode(map[string]interface{}{
+							"series": map[string]interface{}{
+								"series": []interface{}{
+									map[string]interface{}{"sent": 5},
+								},
+							},
+						})
+					}
+				}))
+				defer srv.Close()
+
+				s := &CustomerIOSource{
+					client: httpclient.New(httpclient.WithBaseURL(srv.URL)),
+				}
+				results, err := s.read(context.Background(), "broadcast_metrics", "days", source.ReadOptions{})
+				require.NoError(t, err)
+
+				var gotErr error
+				var rows int64
+				for res := range results {
+					if res.Err != nil {
+						gotErr = res.Err
+						continue
+					}
+					rows += res.Batch.NumRows()
+					res.Batch.Release()
+				}
+
+				if tc.wantErr {
+					require.Error(t, gotErr)
+					assert.Contains(t, gotErr.Error(), fmt.Sprintf("status %d", tc.status))
+				} else {
+					require.NoError(t, gotErr)
+					assert.Equal(t, tc.wantRows, rows)
+				}
+			})
+		}
+	})
+}

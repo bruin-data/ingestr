@@ -5,15 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
@@ -37,6 +36,15 @@ type TrinoDestination struct {
 	atomicJournalTTL        time.Duration
 	atomicJournalRenewIv    time.Duration
 	atomicOrphanMaxAge      time.Duration
+	maxQueryLength          atomic.Int64
+	insertSlotsOnce         sync.Once
+	insertSlots             chan struct{}
+	connectorNames          sync.Map
+	hiveMu                  sync.Mutex
+	hiveCatalogs            map[string]*hiveTypes // nil for catalogs of another connector
+	hiveTimestampPartitions sync.Map              // table to the timestamp columns that partition it
+	hiveMicrosecondColumns  sync.Map              // stagedColumn to true
+	targetIsHive            atomic.Bool
 	beforeAtomicPublishStep func(step int, targetTable string) error
 }
 
@@ -90,6 +98,10 @@ func (d *TrinoDestination) PrepareTable(ctx context.Context, opts destination.Pr
 		return err
 	}
 
+	if ctx, err = d.withHiveTypes(ctx, opts.Table); err != nil {
+		return err
+	}
+
 	catalog, schemaName, tableName := d.parseTableName(opts.Table)
 	if err := d.ensureSchemaExists(ctx, catalog, schemaName); err != nil {
 		return fmt.Errorf("failed to ensure schema exists: %w", err)
@@ -111,9 +123,14 @@ func (d *TrinoDestination) PrepareTable(ctx context.Context, opts destination.Pr
 	}
 
 	startCreate := time.Now()
-	createSQL := buildCreateTableSQL(catalog, schemaName, tableName, opts.Schema.Columns, d.jsonType)
+	createSQL := buildCreateTableSQL(catalog, schemaName, tableName, opts.Schema.Columns, &Dialect{jsonType: d.jsonType, hive: hiveTypesFrom(ctx)})
 	config.Debug("[TRINO] CREATE SQL: %s", createSQL)
-	if _, err := d.db.ExecContext(ctx, createSQL); err != nil {
+	_, err = d.db.ExecContext(ctx, createSQL)
+	if !opts.DropFirst && isTrinoAlreadyExists(err) {
+		// IF NOT EXISTS does not cover a table that another run creates at the same moment.
+		_, err = d.db.ExecContext(ctx, createSQL)
+	}
+	if err != nil {
 		config.LogFailedQuery(createSQL, err)
 		return fmt.Errorf("failed to create table: %w", err)
 	}
@@ -223,16 +240,17 @@ func (d *TrinoDestination) WriteParallel(ctx context.Context, records <-chan sou
 	return d.writeBatch(ctx, records, opts)
 }
 
-const (
-	maxRowsPerInsert         = 100
-	trinoMaxDecimalPrecision = 38
-)
+const trinoMaxDecimalPrecision = 38
 
 func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source.RecordBatchResult, opts destination.WriteOptions) error {
 	config.Debug("[TRINO] Starting write to %s", opts.Table)
 	startTotal := time.Now()
 
 	catalog, schemaName, tableName := d.parseTableName(opts.Table)
+	ctx, err := d.withHiveTypes(ctx, opts.Table)
+	if err != nil {
+		return err
+	}
 
 	guardPred := ""
 	verifyLocks := func() error { return nil }
@@ -263,88 +281,40 @@ func (d *TrinoDestination) writeBatch(ctx context.Context, records <-chan source
 		return err
 	}
 
-	var totalRows int64
-	batchNum := 0
-
-	for result := range records {
-		batchNum++
-		if result.Err != nil {
-			return result.Err
-		}
-
-		record := result.Batch
-		if record == nil {
-			continue
-		}
-
-		numRows := record.NumRows()
-		numCols := record.NumCols()
-
-		if numRows == 0 {
-			record.Release()
-			continue
-		}
-
-		config.Debug("[TRINO] Batch %d: received %d rows, %d cols", batchNum, numRows, numCols)
-
-		startBatch := time.Now()
-
-		columns := make([]string, numCols)
-		for i := int64(0); i < numCols; i++ {
-			columns[i] = record.ColumnName(int(i))
-		}
-
-		for chunkStart := int64(0); chunkStart < numRows; chunkStart += maxRowsPerInsert {
-			chunkEnd := chunkStart + maxRowsPerInsert
-			if chunkEnd > numRows {
-				chunkEnd = numRows
+	writer := d.newInsertWriter(ctx, catalog, qualifyTrinoTable(catalog, schemaName, tableName), uuidColumns, opts)
+	if guardPred != "" {
+		writer.reserve = insertGuardReserve
+		writer.guard = func(ctx context.Context) (string, error) {
+			// The snapshot is read before the lease check so a successor that commits after this
+			// writer's last check aborts the insert instead of having stale rows appended to it.
+			snapGuard, err := d.trinoSnapshotAbortGuard(ctx, guardMeta)
+			if err != nil {
+				return "", err
 			}
-
-			insertSQL := buildInsertSQLWithValues(catalog, schemaName, tableName, columns, uuidColumns, record, int(chunkStart), int(chunkEnd), d.jsonType)
-			if guardPred != "" {
-				// The snapshot is read before the lease check so a successor that commits after this
-				// writer's last check aborts the insert instead of having stale rows appended to it.
-				chunkPred := guardPred
-				snapGuard, err := d.trinoSnapshotAbortGuard(ctx, guardMeta)
-				if err != nil {
-					record.Release()
-					return err
-				}
-				if snapGuard != "" {
-					chunkPred += " AND " + snapGuard
-				}
-				if err := source.ConnectorLeaseLoss(ctx); err != nil {
-					record.Release()
-					return err
-				}
-				if err := verifyLocks(); err != nil {
-					record.Release()
-					return err
-				}
-				insertSQL = buildGuardedInsertSQLWithValues(catalog, schemaName, tableName, columns, uuidColumns, record, int(chunkStart), int(chunkEnd), d.jsonType, chunkPred)
-				if d.beforeGuardedAppend != nil {
-					d.beforeGuardedAppend()
-				}
+			if err := source.ConnectorLeaseLoss(ctx); err != nil {
+				return "", err
 			}
-
-			if _, err := d.db.ExecContext(ctx, insertSQL); err != nil {
-				config.LogFailedQuery(insertSQL, err)
-				record.Release()
-				if guardPred != "" && strings.Contains(err.Error(), trinoCDCIncarnationGuardSentinel) {
-					if incErr := d.checkCDCIncarnation(ctx, opts.Table, opts.CDCExpectedIncarnation); incErr != nil {
-						return incErr
-					}
-					return fmt.Errorf("trino CDC target %q snapshot changed concurrently before append: %w", opts.Table, err)
-				}
-				return fmt.Errorf("failed to insert batch %d chunk %d-%d: %w", batchNum, chunkStart, chunkEnd, err)
+			if err := verifyLocks(); err != nil {
+				return "", err
 			}
+			if d.beforeGuardedAppend != nil {
+				d.beforeGuardedAppend()
+			}
+			if snapGuard == "" {
+				return guardPred, nil
+			}
+			return guardPred + " AND " + snapGuard, nil
 		}
-
-		record.Release()
-		totalRows += numRows
-
-		rate := float64(numRows) / time.Since(startBatch).Seconds()
-		config.Debug("[TRINO] Batch %d: %d rows in %v (%.0f rows/sec)", batchNum, numRows, time.Since(startBatch), rate)
+	}
+	totalRows, err := writer.write(records)
+	if err != nil {
+		if guardPred != "" && strings.Contains(err.Error(), trinoCDCIncarnationGuardSentinel) {
+			if incErr := d.checkCDCIncarnation(ctx, opts.Table, opts.CDCExpectedIncarnation); incErr != nil {
+				return incErr
+			}
+			return fmt.Errorf("trino CDC target %q snapshot changed concurrently before append: %w", opts.Table, err)
+		}
+		return err
 	}
 
 	if guardPred != "" && totalRows > 0 {
@@ -367,6 +337,12 @@ func (d *TrinoDestination) SwapTable(ctx context.Context, opts destination.SwapO
 	}
 	var err error
 	if ctx, err = d.maybeRecoverInterruptedAtomicBatches(ctx, opts.TargetTable, opts.StagingTable); err != nil {
+		return err
+	}
+	if ctx, err = d.withHiveTypes(ctx, opts.TargetTable, opts.StagingTable); err != nil {
+		return err
+	}
+	if err := d.rejectRoundedKeys(ctx, qualifyTrinoTable(d.parseTableName(opts.StagingTable)), qualifyTrinoTable(d.parseTableName(opts.TargetTable)), opts.PrimaryKeys...); err != nil {
 		return err
 	}
 	startSwap := time.Now()
@@ -769,16 +745,22 @@ func (d *TrinoDestination) alignTargetColumnsForConditionalSwap(
 	return mergeCols, allColNames, nil
 }
 
-func (d *TrinoDestination) readTrinoSwapColumnSpecs(ctx context.Context, catalog, schemaName, tableName string) ([]trinoSwapColumnSpec, error) {
-	query := fmt.Sprintf(
+// Trino exposes lowercase table names. Keeping the metadata columns bare lets
+// the connector fetch one table instead of listing columns across the catalog.
+func tableColumnsSQL(catalog, schemaName, tableName string) string {
+	return fmt.Sprintf(
 		`SELECT column_name, data_type, is_nullable
 		FROM %s.information_schema.columns
-		WHERE lower(table_schema) = lower(%s) AND lower(table_name) = lower(%s)
+		WHERE table_schema = %s AND table_name = %s
 		ORDER BY ordinal_position`,
 		quoteIdentifier(catalog),
-		escapeString(schemaName),
-		escapeString(tableName),
+		escapeString(strings.ToLower(schemaName)),
+		escapeString(strings.ToLower(tableName)),
 	)
+}
+
+func (d *TrinoDestination) readTrinoSwapColumnSpecs(ctx context.Context, catalog, schemaName, tableName string) ([]trinoSwapColumnSpec, error) {
+	query := tableColumnsSQL(catalog, schemaName, tableName)
 	rows, err := d.db.QueryContext(ctx, query)
 	if err != nil {
 		if isTrinoMissingObject(err) {
@@ -1068,34 +1050,22 @@ func (d *TrinoDestination) swapTableWithoutReplaceSupport(
 	targetCatalog, targetSchema, targetName, stagingCatalog, stagingSchema, stagingName string,
 	tableSchema *schema.TableSchema,
 ) error {
-	targetFQN := qualifyTrinoTable(targetCatalog, targetSchema, targetName)
-	stagingFQN := qualifyTrinoTable(stagingCatalog, stagingSchema, stagingName)
-	existsSQL := fmt.Sprintf(
-		`SELECT 1 FROM %s.information_schema.tables
-		WHERE lower(table_schema) = lower(%s) AND lower(table_name) = lower(%s) AND table_type = 'BASE TABLE'`,
-		quoteIdentifier(targetCatalog),
-		escapeString(targetSchema),
-		escapeString(targetName),
-	)
-	var one int
-	err := d.db.QueryRowContext(ctx, existsSQL).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) || isTrinoMissingObject(err) {
-		renameSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", stagingFQN, targetFQN)
-		if _, renameErr := d.db.ExecContext(ctx, renameSQL); renameErr != nil {
-			config.LogFailedQuery(renameSQL, renameErr)
-			return fmt.Errorf("failed to move staging table to absent target %s: %w", targetFQN, renameErr)
-		}
-		return nil
-	}
+	target := trinoTable{targetCatalog, targetSchema, targetName}
+	staging := trinoTable{stagingCatalog, stagingSchema, stagingName}
+	previous := target.swapBackup()
+	targetFQN, stagingFQN := target.fqn(), staging.fqn()
+	found, err := d.existingTables(ctx, target, previous)
 	if err != nil {
-		config.LogFailedQuery(existsSQL, err)
 		return fmt.Errorf("failed to inspect target table %s before swap: %w", targetFQN, err)
+	}
+	if !found[target] {
+		return d.replaceTableByRename(ctx, target, staging)
 	}
 
 	insertCols, err := d.replacementInsertColumns(ctx, targetCatalog, targetSchema, targetName, stagingCatalog, stagingSchema, stagingName, tableSchema)
 	if errors.Is(err, errTrinoReplacementSchemaMismatch) {
-		config.Debug("[TRINO] %v; replacing %s by drop and rename", err, targetFQN)
-		return d.replaceTableByDropAndRename(ctx, targetFQN, stagingFQN)
+		config.Debug("[TRINO] %v; replacing %s by rename", err, targetFQN)
+		return d.replaceTableByRename(ctx, target, staging)
 	}
 	if err != nil {
 		return err
@@ -1105,7 +1075,7 @@ func (d *TrinoDestination) swapTableWithoutReplaceSupport(
 	tx, err := d.BeginTransaction(ctx)
 	if err != nil {
 		if isTrinoOperationUnsupported(err) {
-			return d.replaceTableByDropAndRename(ctx, targetFQN, stagingFQN)
+			return d.replaceTableByRename(ctx, target, staging)
 		}
 		return fmt.Errorf("failed to start transactional swap for %s: %w", targetFQN, err)
 	}
@@ -1125,50 +1095,41 @@ func (d *TrinoDestination) swapTableWithoutReplaceSupport(
 		if isTrinoOperationUnsupported(err) {
 			rollback()
 			committed = true
-			return d.replaceTableByDropAndRename(ctx, targetFQN, stagingFQN)
+			return d.replaceTableByRename(ctx, target, staging)
 		}
 		return fmt.Errorf("failed to clear target table %s during transactional swap: %w", targetFQN, err)
 	}
 	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) SELECT %s FROM %s", targetFQN, colList, colList, stagingFQN)
 	if err := tx.Exec(ctx, insertSQL); err != nil {
+		if isTrinoOperationUnsupported(err) {
+			rollback()
+			committed = true
+			return d.replaceTableByRename(ctx, target, staging)
+		}
 		return fmt.Errorf("failed to populate target table %s during transactional swap: %w", targetFQN, err)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("failed to commit transactional swap for %s: %w", targetFQN, err)
-	}
+	swapCtx, release := source.WithoutCancelWithConnectorLease(ctx)
+	defer release()
 	committed = true
-	_, _ = d.db.ExecContext(context.WithoutCancel(ctx), "DROP TABLE IF EXISTS "+stagingFQN)
+	if err := tx.Commit(swapCtx); err != nil {
+		// The commit may have been applied, in part or in full, so keep the new rows where the
+		// caller's staging cleanup can't reach them.
+		err = fmt.Errorf("failed to commit transactional swap for %s: %w", targetFQN, err)
+		next := target.swapNew(time.Now())
+		if _, keepErr := d.placeTable(swapCtx, staging, next); keepErr != nil {
+			return fmt.Errorf("%w; %w: the new rows are kept in %s or %s", err, destination.ErrStagingRetained, stagingFQN, next.fqn())
+		}
+		return fmt.Errorf("%w; the new rows are kept in %s", err, next.fqn())
+	}
+	_ = d.dropSwapTable(swapCtx, staging)
+	if found[previous] {
+		_ = d.dropSwapTable(swapCtx, previous)
+	}
+	d.dropOldSwapTables(swapCtx, target)
 	return nil
 }
 
 var errTrinoReplacementSchemaMismatch = errors.New("existing table's columns differ from the replacement's")
-
-// replaceTableByDropAndRename is the replace path for catalogs that support neither CREATE OR REPLACE
-// nor a transactional DELETE+INSERT, or whose existing table has a different schema. It is not atomic:
-// readers can briefly see no table, as with the plain drop-and-create replace.
-func (d *TrinoDestination) replaceTableByDropAndRename(ctx context.Context, targetFQN, stagingFQN string) error {
-	dropSQL := "DROP TABLE IF EXISTS " + targetFQN
-	if _, err := d.db.ExecContext(ctx, dropSQL); err != nil {
-		config.LogFailedQuery(dropSQL, err)
-		return fmt.Errorf("failed to drop target table %s before replacing it: %w", targetFQN, err)
-	}
-	renameSQL := fmt.Sprintf("ALTER TABLE %s RENAME TO %s", stagingFQN, targetFQN)
-	if _, err := d.db.ExecContext(context.WithoutCancel(ctx), renameSQL); err != nil {
-		config.LogFailedQuery(renameSQL, err)
-		return fmt.Errorf("failed to move staging table %s to %s (the replacement rows remain in the staging table): %w", stagingFQN, targetFQN, err)
-	}
-	return nil
-}
-
-func isTrinoOperationUnsupported(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "not support") ||
-		strings.Contains(msg, "not_supported") ||
-		strings.Contains(msg, "did not return a transaction id")
-}
 
 // replacementInsertColumns returns the replacement's columns, matched to the existing target by name,
 // for catalogs that cannot replace a table. DELETE+INSERT keeps the target's schema, so any column or
@@ -1235,7 +1196,18 @@ func (d *TrinoDestination) MergeTable(ctx context.Context, opts destination.Merg
 	if destination.HasCDCDeletedColumn(opts.Columns) {
 		return d.mergeCDC(ctx, opts)
 	}
+	if ctx, err = d.withHiveTypes(ctx, opts.TargetTable, opts.StagingTable); err != nil {
+		return err
+	}
+	stagingFQN, targetFQN := qualifyTrinoTable(d.parseTableName(opts.StagingTable)), qualifyTrinoTable(d.parseTableName(opts.TargetTable))
+	if err := d.rejectRoundedKeys(ctx, stagingFQN, targetFQN, opts.PrimaryKeys...); err != nil {
+		return err
+	}
+	d.copyRoundedKeys(stagingFQN, targetFQN)
 	if opts.CDCExpectedIncarnation == "" {
+		if opts.TargetEmpty {
+			return d.insertDeduplicated(ctx, opts)
+		}
 		return d.mergeTableLocked(ctx, opts, "", nil)
 	}
 
@@ -1275,17 +1247,6 @@ func (d *TrinoDestination) mergeTableLocked(
 	incarnationPred string,
 	verifyLocks func() error,
 ) error {
-	if opts.CDCExpectedIncarnation != "" {
-		if err := source.ConnectorLeaseLoss(ctx); err != nil {
-			return err
-		}
-	}
-	if verifyLocks != nil {
-		if err := verifyLocks(); err != nil {
-			return err
-		}
-	}
-
 	startMerge := time.Now()
 	stagingCatalog, stagingSchema, stagingName := d.parseTableName(opts.StagingTable)
 	targetCatalog, targetSchema, targetName := d.parseTableName(opts.TargetTable)
@@ -1297,10 +1258,6 @@ func (d *TrinoDestination) mergeTableLocked(
 	if err != nil {
 		return err
 	}
-	onConditions := make([]string, len(opts.PrimaryKeys))
-	for i, pk := range opts.PrimaryKeys {
-		onConditions[i] = mergeKeyCondition(quoteIdentifier(pk), stagedNullKeys[i])
-	}
 
 	var updateSets []string
 	var insertCols []string
@@ -1311,24 +1268,6 @@ func (d *TrinoDestination) mergeTableLocked(
 		insertVals = append(insertVals, fmt.Sprintf("s.%s", quoteIdentifier(col)))
 	}
 
-	quotedPKsForPartition := make([]string, len(opts.PrimaryKeys))
-	for i, pk := range opts.PrimaryKeys {
-		quotedPKsForPartition[i] = quoteIdentifier(pk)
-	}
-	dedupWhere := "__bruin_dedup_rn = 1"
-	if incarnationPred != "" {
-		dedupWhere += " AND " + incarnationPred
-	}
-	dedupSource := fmt.Sprintf(
-		`(SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s%s) AS __bruin_dedup_rn FROM %s) AS _numbered WHERE %s)`,
-		strings.Join(insertCols, ", "),
-		strings.Join(insertCols, ", "),
-		strings.Join(quotedPKsForPartition, ", "),
-		mergeDedupOrderBy(opts, d.jsonType),
-		stagingFQN,
-		dedupWhere,
-	)
-
 	mergeSQL := fmt.Sprintf(
 		`MERGE INTO %s AS t
 USING %s AS s
@@ -1336,17 +1275,28 @@ ON %s
 WHEN MATCHED THEN UPDATE SET %s
 WHEN NOT MATCHED THEN INSERT (%s) VALUES (%s)`,
 		targetFQN,
-		dedupSource,
-		destination.MergeJoinCondition(strings.Join(onConditions, " AND "), opts.IncrementalPredicate),
+		"("+buildDedupSelect(opts, d.jsonType, stagingFQN, incarnationPred)+")",
+		mergeKeyCondition(opts.PrimaryKeys, stagedNullKeys, opts.IncrementalPredicate),
 		strings.Join(updateSets, ", "),
 		strings.Join(insertCols, ", "),
 		strings.Join(insertVals, ", "),
 	)
 
+	if err := source.ConnectorLeaseLoss(ctx); err != nil {
+		return err
+	}
+	if verifyLocks != nil {
+		if err := verifyLocks(); err != nil {
+			return err
+		}
+	}
 	config.Debug("[TRINO MERGE] Executing: %s", mergeSQL)
 
 	if _, err := d.db.ExecContext(ctx, mergeSQL); err != nil {
 		config.LogFailedQuery(mergeSQL, err)
+		if strings.Contains(err.Error(), "without primary keys") {
+			return fmt.Errorf("failed to merge tables: %w; add a primary key on (%s) to %s in its database and rerun, since tables created by ingestr through Trino, including by replace, have none", err, strings.Join(quoteColumns(opts.PrimaryKeys), ", "), targetFQN)
+		}
 		return fmt.Errorf("failed to merge tables: %w", err)
 	}
 	if verifyLocks != nil {
@@ -1381,16 +1331,62 @@ func (d *TrinoDestination) stagedNullKeys(ctx context.Context, stagingFQN string
 	return hasNull, nil
 }
 
-// mergeKeyCondition matches a key between target t and source s. "=" never matches
-// NULL, and IS NOT DISTINCT FROM alone makes Trino compare every pair of rows. The
-// array equality restores the hash join; IS NOT DISTINCT FROM still prunes the scan.
-func mergeKeyCondition(quotedKey string, nullable bool) string {
-	if !nullable {
-		return fmt.Sprintf("t.%[1]s = s.%[1]s", quotedKey)
+// mergeKeyCondition matches the key columns of target t and source s, where nullable
+// tells which of them are NULL in some staged row. "=" never matches NULL, and IS NOT
+// DISTINCT FROM alone makes Trino compare every pair of rows, so these columns are
+// compared as arrays, which can be hashed.
+//
+// IS NOT DISTINCT FROM is only added to prune the target scan, and only when no other
+// condition does: up to version 484, Trino finds no match for some rows if a join has
+// several dynamic filters and one of their columns is NULL in all rows that a thread
+// collects (https://github.com/trinodb/trino/issues/26257).
+func mergeKeyCondition(primaryKeys []string, nullable []bool, incrementalPredicate string) string {
+	conditions := make([]string, len(primaryKeys))
+	for i, pk := range primaryKeys {
+		format := "t.%[1]s = s.%[1]s"
+		if nullable[i] {
+			format = "IF(t.%[1]s IS NULL, ARRAY[], ARRAY[t.%[1]s]) = IF(s.%[1]s IS NULL, ARRAY[], ARRAY[s.%[1]s])"
+		}
+		conditions[i] = fmt.Sprintf(format, quoteIdentifier(pk))
 	}
+	if !slices.Contains(nullable, false) && strings.TrimSpace(incrementalPredicate) == "" {
+		conditions[0] += fmt.Sprintf(" AND t.%[1]s IS NOT DISTINCT FROM s.%[1]s", quoteIdentifier(primaryKeys[0]))
+	}
+	return destination.MergeJoinCondition(strings.Join(conditions, " AND "), incrementalPredicate)
+}
+
+// insertDeduplicated fills an empty target. Many connectors can't MERGE, or only into some tables.
+func (d *TrinoDestination) insertDeduplicated(ctx context.Context, opts destination.MergeOptions) error {
+	start := time.Now()
+	insertSQL := fmt.Sprintf(
+		"INSERT INTO %s (%s)\n%s",
+		qualifyTrinoTable(d.parseTableName(opts.TargetTable)),
+		strings.Join(quoteColumns(opts.Columns), ", "),
+		buildDedupSelect(opts, d.jsonType, qualifyTrinoTable(d.parseTableName(opts.StagingTable)), ""),
+	)
+	config.Debug("[TRINO DEDUP] Executing: %s", insertSQL)
+	if _, err := d.db.ExecContext(ctx, insertSQL); err != nil {
+		config.LogFailedQuery(insertSQL, err)
+		return fmt.Errorf("failed to insert deduplicated rows: %w", err)
+	}
+	config.Debug("[TRINO DEDUP] Insert completed in %v", time.Since(start))
+	return nil
+}
+
+// buildDedupSelect keeps one staged row per primary key.
+func buildDedupSelect(opts destination.MergeOptions, jsonType jsonTypeMode, stagingFQN, extraPred string) string {
+	rank := "__bruin_dedup_rn"
+	for i := 1; slices.ContainsFunc(opts.Columns, func(col string) bool { return strings.EqualFold(col, rank) }); i++ {
+		rank = fmt.Sprintf("__bruin_dedup_rn_%d", i)
+	}
+	where := rank + " = 1"
+	if extraPred != "" {
+		where += " AND " + extraPred
+	}
+	cols := strings.Join(quoteColumns(opts.Columns), ", ")
 	return fmt.Sprintf(
-		"IF(t.%[1]s IS NULL, ARRAY[], ARRAY[t.%[1]s]) = IF(s.%[1]s IS NULL, ARRAY[], ARRAY[s.%[1]s]) AND t.%[1]s IS NOT DISTINCT FROM s.%[1]s",
-		quotedKey,
+		"SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s%s) AS %s FROM %s) AS _numbered WHERE %s",
+		cols, cols, strings.Join(quoteColumns(opts.PrimaryKeys), ", "), mergeDedupOrderBy(opts, jsonType), rank, stagingFQN, where,
 	)
 }
 
@@ -1411,152 +1407,6 @@ func mergeDedupOrderBy(opts destination.MergeOptions, jsonType jsonTypeMode) str
 		}
 	}
 	return fmt.Sprintf(" ORDER BY %s DESC NULLS LAST", key)
-}
-
-func (d *TrinoDestination) DeleteInsertTable(ctx context.Context, opts destination.DeleteInsertOptions) error {
-	stagingCatalog, stagingSchema, stagingName := d.parseTableName(opts.StagingTable)
-	targetCatalog, targetSchema, targetName := d.parseTableName(opts.TargetTable)
-	stagingFQN := fmt.Sprintf("%s.%s.%s", quoteIdentifier(stagingCatalog), quoteIdentifier(stagingSchema), quoteIdentifier(stagingName))
-	targetFQN := fmt.Sprintf("%s.%s.%s", quoteIdentifier(targetCatalog), quoteIdentifier(targetSchema), quoteIdentifier(targetName))
-	quotedIncrementalKey := quoteIdentifier(opts.IncrementalKey)
-
-	tx, err := d.BeginTransaction(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-		defer cancel()
-		_ = tx.Rollback(rollbackCtx)
-	}()
-
-	// DATE bounds arrive as date-only strings, which trino-go-client serializes as
-	// varchar; cast them so Trino can compare against a DATE column.
-	boundPlaceholder := "?"
-	if opts.IncrementalKeyType == schema.TypeDate {
-		boundPlaceholder = "CAST(? AS DATE)"
-	}
-	deleteSQL := fmt.Sprintf(
-		"DELETE FROM %s WHERE %s >= %s AND %s <= %s",
-		targetFQN, quotedIncrementalKey, boundPlaceholder, quotedIncrementalKey, boundPlaceholder,
-	)
-	config.Debug("[TRINO DELETE+INSERT] Executing DELETE: %s", deleteSQL)
-	if err := tx.Exec(ctx, deleteSQL, opts.IntervalStart, opts.IntervalEnd); err != nil {
-		return fmt.Errorf("failed to delete records: %w", err)
-	}
-
-	columnList := strings.Join(quoteColumns(opts.Columns), ", ")
-	selectClause := destination.DedupStagingSelect(
-		columnList,
-		strings.Join(quoteColumns(opts.PrimaryKeys), ", "),
-		stagingFQN,
-		quotedIncrementalKey,
-	)
-	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) %s", targetFQN, columnList, selectClause)
-	config.Debug("[TRINO DELETE+INSERT] Executing INSERT: %s", insertSQL)
-	if err := tx.Exec(ctx, insertSQL); err != nil {
-		return fmt.Errorf("failed to insert records: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("failed to commit transaction: %w", err)
-	}
-	return nil
-}
-
-func (d *TrinoDestination) SCD2Table(ctx context.Context, opts destination.SCD2Options) error {
-	startOp := time.Now()
-
-	stagingCatalog, stagingSchema, stagingName := d.parseTableName(opts.StagingTable)
-	targetCatalog, targetSchema, targetName := d.parseTableName(opts.TargetTable)
-
-	stagingFQN := fmt.Sprintf("%s.%s.%s", quoteIdentifier(stagingCatalog), quoteIdentifier(stagingSchema), quoteIdentifier(stagingName))
-	targetFQN := fmt.Sprintf("%s.%s.%s", quoteIdentifier(targetCatalog), quoteIdentifier(targetSchema), quoteIdentifier(targetName))
-
-	// Build column comparison for change detection (excluding metadata columns and PKs)
-	nonPKColumns := filterSCD2Columns(opts.Columns, destination.SCD2NonDataColumns(opts.PrimaryKeys))
-
-	// UPDATE has no target alias; qualify outer references so they cannot bind to source.
-	pkMatchCondition := buildSCD2PKMatchCondition(targetFQN, opts.PrimaryKeys)
-
-	// Build change detection using subquery
-	changeDetectionSubquery := buildSCD2ChangeDetectionSubquery(targetFQN, stagingFQN, opts.PrimaryKeys, nonPKColumns)
-
-	// Step 1: Close changed records (update _scd_valid_to and _scd_is_current)
-	// Trino doesn't support UPDATE...FROM, so we use a correlated subquery to get the new _scd_valid_from
-	updateSQL := fmt.Sprintf(
-		`
-		UPDATE %s SET
-			"_scd_valid_to" = (
-				SELECT source."_scd_valid_from" FROM %s AS source
-				WHERE %s
-			),
-			"_scd_is_current" = false
-		WHERE "_scd_is_current" = true
-		  AND (%s)`,
-		targetFQN,
-		stagingFQN,
-		pkMatchCondition,
-		changeDetectionSubquery,
-	)
-	config.Debug("[TRINO SCD2] Step 1 - Close changed records: %s", updateSQL)
-
-	if _, err := d.db.ExecContext(ctx, updateSQL); err != nil {
-		config.LogFailedQuery(updateSQL, err)
-		return fmt.Errorf("failed to close changed records: %w", err)
-	}
-
-	// Step 2: Soft-delete missing records (only if no incremental_key)
-	if opts.IncrementalKey == "" {
-		timestamp := opts.Timestamp.Format("2006-01-02 15:04:05.000000")
-		notExistsCondition := buildSCD2NotExistsCondition(targetFQN, stagingFQN, opts.PrimaryKeys)
-
-		softDeleteSQL := fmt.Sprintf(
-			`
-			UPDATE %s SET
-				"_scd_valid_to" = TIMESTAMP '%s',
-				"_scd_is_current" = false
-			WHERE "_scd_is_current" = true
-			  AND %s`,
-			targetFQN,
-			timestamp,
-			notExistsCondition,
-		)
-		config.Debug("[TRINO SCD2] Step 2 - Soft-delete missing: %s", softDeleteSQL)
-
-		if _, err := d.db.ExecContext(ctx, softDeleteSQL); err != nil {
-			config.LogFailedQuery(softDeleteSQL, err)
-			return fmt.Errorf("failed to soft-delete missing records: %w", err)
-		}
-	}
-
-	// Step 3: Insert new versions + net-new records
-	allColumns := destination.AppendSCD2Columns(opts.Columns)
-	quotedCols := quoteColumns(allColumns)
-
-	// Build NOT EXISTS condition for insert
-	insertNotExistsCondition := buildSCD2InsertNotExistsCondition(targetFQN, opts.PrimaryKeys)
-
-	insertSQL := fmt.Sprintf(
-		`
-		INSERT INTO %s (%s)
-		SELECT %s FROM %s AS __ingestr_source
-		WHERE %s`,
-		targetFQN,
-		strings.Join(quotedCols, ", "),
-		strings.Join(quotedCols, ", "),
-		stagingFQN,
-		insertNotExistsCondition,
-	)
-	config.Debug("[TRINO SCD2] Step 3 - Insert new versions: %s", insertSQL)
-
-	if _, err := d.db.ExecContext(ctx, insertSQL); err != nil {
-		config.LogFailedQuery(insertSQL, err)
-		return fmt.Errorf("failed to insert new versions: %w", err)
-	}
-
-	config.Debug("[TRINO SCD2] SCD2 merge completed in %v", time.Since(startOp))
-	return nil
 }
 
 func (d *TrinoDestination) DropTable(ctx context.Context, table string) error {
@@ -1600,16 +1450,24 @@ func (d *TrinoDestination) GetTableSchema(ctx context.Context, table string) (*s
 	if err != nil {
 		return nil, err
 	}
+	if ctx, err = d.withHiveTypes(ctx, table); err != nil {
+		return nil, err
+	}
+	d.targetIsHive.Store(hiveTypesFrom(ctx) != nil)
 
-	query := fmt.Sprintf(
-		`SELECT column_name, data_type, is_nullable
-		FROM %s.information_schema.columns
-		WHERE lower(table_schema) = lower(%s) AND lower(table_name) = lower(%s)
-		ORDER BY ordinal_position`,
-		quoteIdentifier(catalog),
-		escapeString(schemaName),
-		escapeString(tableName),
-	)
+	found, err := d.readTableSchema(ctx, table, catalog, schemaName, tableName)
+	if err != nil || found != nil {
+		return found, err
+	}
+	restored, err := d.restoreInterruptedReplace(ctx, trinoTable{catalog, schemaName, tableName})
+	if err != nil || !restored {
+		return nil, err
+	}
+	return d.readTableSchema(ctx, table, catalog, schemaName, tableName)
+}
+
+func (d *TrinoDestination) readTableSchema(ctx context.Context, table, catalog, schemaName, tableName string) (*schema.TableSchema, error) {
+	query := tableColumnsSQL(catalog, schemaName, tableName)
 	rows, err := d.db.QueryContext(ctx, query)
 	if err != nil {
 		if isTrinoMissingObject(err) {
@@ -1802,14 +1660,14 @@ func qualifyTrinoTable(catalog, schemaName, table string) string {
 	return fmt.Sprintf("%s.%s.%s", quoteIdentifier(catalog), quoteIdentifier(schemaName), quoteIdentifier(table))
 }
 
-func buildCreateTableSQL(catalog, schemaName, table string, columns []schema.Column, jsonType jsonTypeMode) string {
-	return buildCreateTableSQLWithOptions(catalog, schemaName, table, columns, jsonType, true, "")
+func buildCreateTableSQL(catalog, schemaName, table string, columns []schema.Column, dialect *Dialect) string {
+	return buildCreateTableSQLWithOptions(catalog, schemaName, table, columns, dialect, true, "")
 }
 
-func buildCreateTableSQLWithOptions(catalog, schemaName, table string, columns []schema.Column, jsonType jsonTypeMode, ifNotExists bool, lsnComment string) string {
+func buildCreateTableSQLWithOptions(catalog, schemaName, table string, columns []schema.Column, dialect *Dialect, ifNotExists bool, lsnComment string) string {
 	var colDefs []string
 	for _, col := range columns {
-		colType := mapDataTypeToTrino(col, jsonType)
+		colType := dialect.TypeName(col)
 		def := fmt.Sprintf("%s %s", quoteIdentifier(col.Name), colType)
 		if lsnComment != "" && strings.EqualFold(col.Name, destination.CDCLSNColumn) {
 			def += " COMMENT " + escapeString(lsnComment)
@@ -1830,57 +1688,11 @@ func buildCreateTableSQLWithOptions(catalog, schemaName, table string, columns [
 	if lsnComment != "" {
 		sqlStr += "\nCOMMENT " + escapeString(lsnComment)
 	}
-	if jsonType.normalized() == jsonTypeVariant {
+	if dialect.jsonType.normalized() == jsonTypeVariant {
 		sqlStr += "\nWITH (format_version = 3)"
 	}
 
 	return sqlStr
-}
-
-func buildInsertSQLWithValues(catalog, schemaName, table string, columns []string, uuidColumns map[string]bool, record arrow.RecordBatch, startRow, endRow int, jsonType jsonTypeMode) string {
-	quotedCols := make([]string, len(columns))
-	for i, col := range columns {
-		quotedCols[i] = quoteIdentifier(col)
-	}
-
-	var rows []string
-	for rowIdx := startRow; rowIdx < endRow; rowIdx++ {
-		var values []string
-		for colIdx := 0; colIdx < len(columns); colIdx++ {
-			values = append(values, formatValueForSQL(record.Column(colIdx), rowIdx, jsonType, uuidColumns[strings.ToLower(columns[colIdx])]))
-		}
-		rows = append(rows, "("+strings.Join(values, ", ")+")")
-	}
-
-	return fmt.Sprintf("INSERT INTO %s.%s.%s (%s) VALUES %s",
-		quoteIdentifier(catalog), quoteIdentifier(schemaName), quoteIdentifier(table),
-		strings.Join(quotedCols, ", "),
-		strings.Join(rows, ", "))
-}
-
-// buildGuardedInsertSQLWithValues appends rows only while guardPred holds; otherwise the statement
-// aborts with the incarnation guard sentinel instead of writing into a replaced table.
-func buildGuardedInsertSQLWithValues(catalog, schemaName, table string, columns []string, uuidColumns map[string]bool, record arrow.RecordBatch, startRow, endRow int, jsonType jsonTypeMode, guardPred string) string {
-	quotedCols := quoteColumns(columns)
-	rows := make([]string, 0, endRow-startRow)
-	for rowIdx := startRow; rowIdx < endRow; rowIdx++ {
-		values := make([]string, len(columns))
-		for colIdx := range columns {
-			values[colIdx] = formatValueForSQL(record.Column(colIdx), rowIdx, jsonType, uuidColumns[strings.ToLower(columns[colIdx])])
-		}
-		rows = append(rows, "("+strings.Join(values, ", ")+")")
-	}
-	colList := strings.Join(quotedCols, ", ")
-	return fmt.Sprintf(
-		"INSERT INTO %s (%s)\nSELECT %s FROM (VALUES %s) AS __ingestr_rows (%s)\nWHERE CASE WHEN %s THEN TRUE ELSE %s END",
-		qualifyTrinoTable(catalog, schemaName, table),
-		colList,
-		colList,
-		strings.Join(rows, ", "),
-		colList,
-		guardPred,
-		trinoInlineGuardAbortExpr(),
-	)
 }
 
 // uuidTargetColumns returns the lowercased names of the UUID source columns whose target column is
@@ -1916,165 +1728,6 @@ func isUUIDColumn(col schema.Column) bool {
 	return col.DataType == schema.TypeUUID || (col.DataType == schema.TypeArray && col.ArrayType == schema.TypeUUID)
 }
 
-func formatValueForSQL(arr arrow.Array, idx int, jsonType jsonTypeMode, isUUID bool) string {
-	if arr.IsNull(idx) {
-		return castNull(arr.DataType(), jsonType, isUUID)
-	}
-
-	switch a := arr.(type) {
-	case *array.Boolean:
-		if a.Value(idx) {
-			return "TRUE"
-		}
-		return "FALSE"
-	case *array.Int8:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Int16:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Int32:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Int64:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Uint8:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Uint16:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Uint32:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Uint64:
-		return fmt.Sprintf("CAST(%d AS BIGINT)", a.Value(idx))
-	case *array.Float32:
-		return formatFloat(float64(a.Value(idx)), 32)
-	case *array.Float64:
-		return formatFloat(a.Value(idx), 64)
-	case *array.String:
-		return formatString(a.Value(idx), isUUID)
-	case *array.LargeString:
-		return formatString(a.Value(idx), isUUID)
-	case *array.Binary:
-		return fmt.Sprintf("X'%x'", a.Value(idx))
-	case *array.Date32:
-		return fmt.Sprintf("DATE '%s'", a.Value(idx).ToTime().Format("2006-01-02"))
-	case *array.Date64:
-		return fmt.Sprintf("DATE '%s'", a.Value(idx).ToTime().Format("2006-01-02"))
-	case *array.Time64:
-		micros := int64(a.Value(idx))
-		t := time.Duration(micros) * time.Microsecond
-		hours := int(t.Hours())
-		minutes := int(t.Minutes()) % 60
-		seconds := int(t.Seconds()) % 60
-		microseconds := micros % 1000000
-		return fmt.Sprintf("TIME '%02d:%02d:%02d.%06d'", hours, minutes, seconds, microseconds)
-	case *array.Timestamp:
-		ts := a.Value(idx)
-		t := ts.ToTime(arrow.Microsecond)
-		if a.DataType().(*arrow.TimestampType).TimeZone != "" {
-			return fmt.Sprintf("TIMESTAMP '%s'", t.UTC().Format("2006-01-02 15:04:05.000000 UTC"))
-		}
-		return fmt.Sprintf("TIMESTAMP '%s'", t.Format("2006-01-02 15:04:05.000000"))
-	case *array.Decimal128:
-		v := a.Value(idx)
-		dt := a.DataType().(*arrow.Decimal128Type)
-		return fmt.Sprintf("DECIMAL '%s'", v.ToString(dt.Scale))
-	case *array.Decimal256:
-		v := a.Value(idx)
-		dt := a.DataType().(*arrow.Decimal256Type)
-		return fmt.Sprintf("DECIMAL '%s'", v.ToString(dt.Scale))
-	case array.ExtensionArray:
-		extType := a.ExtensionType()
-		if extType.ExtensionName() == "json" {
-			storage := a.Storage()
-			if strArr, ok := storage.(*array.String); ok {
-				value := escapeString(strArr.Value(idx))
-				if jsonType.normalized() == jsonTypeVariant {
-					return fmt.Sprintf("CAST(JSON %s AS VARIANT)", value)
-				}
-				return value
-			}
-		}
-		storage := a.Storage()
-		return formatValueForSQL(storage, idx, jsonType, isUUID)
-	case *array.List:
-		start, end := a.ValueOffsets(idx)
-		listValues := a.ListValues()
-		var elements []string
-		for i := int(start); i < int(end); i++ {
-			elements = append(elements, formatValueForSQL(listValues, i, jsonType, isUUID))
-		}
-		return "ARRAY[" + strings.Join(elements, ", ") + "]"
-	default:
-		return escapeString(fmt.Sprintf("%v", arr))
-	}
-}
-
-func formatFloat(v float64, bitSize int) string {
-	switch {
-	case math.IsNaN(v):
-		return "nan()"
-	case math.IsInf(v, 1):
-		return "infinity()"
-	case math.IsInf(v, -1):
-		return "-infinity()"
-	default:
-		return strconv.FormatFloat(v, 'g', -1, bitSize)
-	}
-}
-
-func formatString(v string, isUUID bool) string {
-	if isUUID {
-		return "UUID " + escapeString(v)
-	}
-	return escapeString(v)
-}
-
-func castNull(dt arrow.DataType, jsonType jsonTypeMode, isUUID bool) string {
-	return fmt.Sprintf("CAST(NULL AS %s)", literalType(dt, jsonType, isUUID))
-}
-
-// literalType returns the Trino type of the literals formatValueForSQL emits for dt, so that NULLs
-// share a type with the other rows in a VALUES list.
-func literalType(dt arrow.DataType, jsonType jsonTypeMode, isUUID bool) string {
-	switch t := dt.(type) {
-	case *arrow.ListType:
-		return fmt.Sprintf("ARRAY(%s)", literalType(t.Elem(), jsonType, isUUID))
-	case arrow.DecimalType:
-		return fmt.Sprintf("DECIMAL(%d,%d)", min(t.GetPrecision(), trinoMaxDecimalPrecision), t.GetScale())
-	case *arrow.TimestampType:
-		if t.TimeZone != "" {
-			return "TIMESTAMP(6) WITH TIME ZONE"
-		}
-		return "TIMESTAMP"
-	case arrow.ExtensionType:
-		if t.ExtensionName() != schema.JSONExtensionName {
-			return literalType(t.StorageType(), jsonType, isUUID)
-		}
-		if jsonType.normalized() == jsonTypeVariant {
-			return "VARIANT"
-		}
-		return "VARCHAR"
-	}
-
-	switch dt.ID() {
-	case arrow.INT8, arrow.INT16, arrow.INT32, arrow.INT64, arrow.UINT8, arrow.UINT16, arrow.UINT32, arrow.UINT64:
-		return "BIGINT"
-	case arrow.FLOAT32, arrow.FLOAT64:
-		return "DOUBLE"
-	case arrow.BOOL:
-		return "BOOLEAN"
-	case arrow.DATE32, arrow.DATE64:
-		return "DATE"
-	case arrow.TIME64:
-		return "TIME"
-	case arrow.BINARY:
-		return "VARBINARY"
-	default:
-		if isUUID {
-			return "UUID"
-		}
-		return "VARCHAR"
-	}
-}
-
 func escapeString(s string) string {
 	escaped := strings.ReplaceAll(s, "'", "''")
 	return "'" + escaped + "'"
@@ -2105,55 +1758,4 @@ func filterSCD2Columns(columns []string, exclude []string) []string {
 		}
 	}
 	return result
-}
-
-// buildSCD2PKMatchCondition builds PK match condition for correlated subquery
-// using the outer table's qualified name and the source alias.
-func buildSCD2PKMatchCondition(targetFQN string, keys []string) string {
-	conditions := make([]string, len(keys))
-	for i, key := range keys {
-		conditions[i] = fmt.Sprintf(`source.%s = %s.%s`, quoteIdentifier(key), targetFQN, quoteIdentifier(key))
-	}
-	return strings.Join(conditions, " AND ")
-}
-
-// buildSCD2ChangeDetectionSubquery builds EXISTS subquery to detect changed records
-func buildSCD2ChangeDetectionSubquery(targetFQN, stagingFQN string, primaryKeys, nonPKColumns []string) string {
-	if len(nonPKColumns) == 0 {
-		return "false"
-	}
-
-	changeConditions := make([]string, len(nonPKColumns))
-	for i, col := range nonPKColumns {
-		changeConditions[i] = fmt.Sprintf(`%s.%s IS DISTINCT FROM source.%s`, targetFQN, quoteIdentifier(col), quoteIdentifier(col))
-	}
-
-	return fmt.Sprintf(`EXISTS (
-		SELECT 1 FROM %s AS source
-		WHERE %s
-		  AND (%s)
-	)`, stagingFQN, buildSCD2PKMatchCondition(targetFQN, primaryKeys), strings.Join(changeConditions, " OR "))
-}
-
-// buildSCD2NotExistsCondition builds NOT EXISTS condition for soft-delete
-func buildSCD2NotExistsCondition(targetFQN, stagingFQN string, primaryKeys []string) string {
-	return fmt.Sprintf(`NOT EXISTS (
-		SELECT 1 FROM %s AS source
-		WHERE %s
-	)`, stagingFQN, buildSCD2PKMatchCondition(targetFQN, primaryKeys))
-}
-
-// buildSCD2InsertNotExistsCondition builds NOT EXISTS condition for insert step.
-// The outer alias must not match a column, which Trino would resolve first.
-func buildSCD2InsertNotExistsCondition(targetFQN string, primaryKeys []string) string {
-	pkConditions := make([]string, len(primaryKeys))
-	for i, key := range primaryKeys {
-		pkConditions[i] = fmt.Sprintf(`target.%s = __ingestr_source.%s`, quoteIdentifier(key), quoteIdentifier(key))
-	}
-
-	return fmt.Sprintf(`NOT EXISTS (
-		SELECT 1 FROM %s AS target
-		WHERE %s
-		  AND target."_scd_is_current" = true
-	)`, targetFQN, strings.Join(pkConditions, " AND "))
 }

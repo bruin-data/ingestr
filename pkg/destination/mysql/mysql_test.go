@@ -546,6 +546,13 @@ func TestUriToDSN(t *testing.T) {
 			wantErr:      false,
 		},
 		{
+			name:         "ipv6 host keeps its brackets",
+			uri:          "mysql://user:pass@[::1]:3306/testdb",
+			wantDSN:      "user:pass@tcp([::1]:3306)/testdb?parseTime=true",
+			wantDatabase: "testdb",
+			wantErr:      false,
+		},
+		{
 			name:         "mysql uri with default port",
 			uri:          "mysql://user:pass@localhost/testdb",
 			wantDSN:      "user:pass@tcp(localhost:3306)/testdb?parseTime=true",

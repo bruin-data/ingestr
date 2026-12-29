@@ -20,6 +20,10 @@ URI parameters:
 
 The same URI structure can be used both for sources and destinations. You can read more about SQLAlchemy's Redshift dialect [here](https://aws.amazon.com/blogs/big-data/use-the-amazon-redshift-sqlalchemy-dialect-to-interact-with-amazon-redshift/).
 
+## Numeric columns
+
+`query:` reads keep the declared precision and scale of `numeric(p,s)` columns, and a `--columns` type for a numeric column is applied while reading. The [PostgreSQL rules](/supported-sources/postgres#numeric-columns) for values that need rounding or cannot be stored apply to `query:` reads as well.
+
 ## Destination notes
 
 - **Sessions run in UTC.** ingestr sets `timezone` to `UTC` on every destination session, so `CURRENT_DATE` and `GETDATE()` in an `--incremental-predicate` are evaluated in UTC.

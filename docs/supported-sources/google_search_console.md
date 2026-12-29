@@ -19,6 +19,7 @@ URI parameters:
 - `credentials_path`: **Optional**. The path to the service account JSON file. If omitted, the source uses [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials) (the `GOOGLE_APPLICATION_CREDENTIALS` env var, the `gcloud auth application-default login` token on your machine).
 - `credentials_base64`: **Optional**. The base64-encoded service account JSON (alternative to `credentials_path`).
 - `site_url`: The property to read from. Use the full URL of a URL-prefix property (e.g. `https://example.com/`) or `sc-domain:example.com` for a domain property. Multiple properties can be supplied as a comma-separated list.
+- `scope`: **Optional**. Search Analytics scope: `overall` (the API default, all results including generative AI features) or `generativeAi` (performance in Google's generative AI features only, such as AI Overviews and AI Mode). Applies to the `<granularity>:<dimensions>` tables. With `generativeAi` the API returns data from 2026-05-18 onwards, returns no `position`, and refuses grouping by `query` or `searchAppearance`, so only `page`, `country` and `device` can be combined with the time granularity.
 
 To authenticate with your own Google account instead of a service account key, run `gcloud auth application-default login` and omit both credential parameters:
 
@@ -99,7 +100,7 @@ A Search Analytics table is named with a **time granularity** followed by an opt
 
 `searchAppearance` is special: the API does not allow it alongside any other dimension, so it is exposed as its own [`searchAppearance`](#search-appearance) table rather than a dimension here.
 
-Every Search Analytics row includes the `clicks`, `impressions`, `ctr`, and `position` metrics, plus the time bucket (`date`), the requested dimensions, and the `site_url`.
+Every Search Analytics row includes the `clicks`, `impressions`, `ctr`, and `position` metrics, plus the time bucket (`date`), the requested dimensions, and the `site_url`. With `scope=generativeAi` the `position` column is not returned.
 
 The data is aggregated by the API automatically (by page for `page` reports, by property otherwise — the default `AUTO` aggregation type). The most recent days can be preliminary and may change; re-running with an overlapping `--interval-start` / `--interval-end` updates those rows via the merge strategy. Without an interval the previous 30 days are loaded.
 
@@ -239,4 +240,14 @@ ingestr ingest \
     --source-table "daily:query" \
     --dest-uri "duckdb:///search_console.duckdb" \
     --dest-table "dest.daily_query"
+```
+
+### Generative AI features only
+
+```bash
+ingestr ingest \
+    --source-uri "gsc://?credentials_path=/path/to/service_account.json&site_url=sc-domain:example.com&scope=generativeAi" \
+    --source-table "daily:page,country" \
+    --dest-uri "duckdb:///search_console.duckdb" \
+    --dest-table "dest.page_daily_ai"
 ```
