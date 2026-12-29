@@ -199,17 +199,33 @@ func (d *StarRocksDestination) NormalizeSchemaEvolutionColumn(col schema.Column)
 	if col.DataType == schema.TypeString && col.MaxLength > maxVarcharBytes {
 		col.MaxLength = maxVarcharBytes
 	}
-	// Compare decimals as the DECIMAL(p,s) they are created with.
-	if col.DataType == schema.TypeDecimal || (col.DataType == schema.TypeArray && col.ArrayType == schema.TypeDecimal) {
+	// Compare decimals as the DECIMAL(p,s) they are created with. Wider ones are
+	// capped in NormalizeSchemaEvolutionSourceColumn, which sees the existing column.
+	if isStarRocksDecimal(col) && col.Precision <= maxDecimal128Precision {
 		col.Precision, col.Scale = starRocksDecimal(col.Precision, col.Scale)
 	}
 	return col
+}
+
+func isStarRocksDecimal(col schema.Column) bool {
+	return col.DataType == schema.TypeDecimal || (col.DataType == schema.TypeArray && col.ArrayType == schema.TypeDecimal)
 }
 
 // Source string lengths are characters; destination lengths are bytes.
 // Primary-key columns cannot be modified, so a key that already fits its
 // existing declaration is not widened.
 func (d *StarRocksDestination) NormalizeSchemaEvolutionSourceColumn(source, dest schema.Column) schema.Column {
+	if isStarRocksDecimal(source) && source.Precision > maxDecimal128Precision {
+		// Tables created before CapDecimal kept the scale, so DECIMAL(39,30) became (38,30).
+		legacy := dest.DataType == source.DataType && dest.ArrayType == source.ArrayType &&
+			dest.Precision == maxDecimal128Precision && dest.Scale == min(max(source.Scale, 0), maxDecimal128Precision)
+		if legacy {
+			source.Precision, source.Scale = dest.Precision, dest.Scale
+		} else {
+			source.Precision, source.Scale = starRocksDecimal(source.Precision, source.Scale)
+		}
+		return source
+	}
 	if source.DataType != schema.TypeString {
 		return source
 	}

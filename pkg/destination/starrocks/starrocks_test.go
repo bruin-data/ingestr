@@ -143,16 +143,38 @@ func TestNormalizeSchemaEvolutionSourceColumnUsesBytes(t *testing.T) {
 	require.Equal(t, 64, d.NormalizeSchemaEvolutionSourceColumn(time, schema.Column{DataType: schema.TypeString, MaxLength: 64}).MaxLength)
 }
 
-func TestNormalizeSchemaEvolutionColumnCapsDecimalPrecision(t *testing.T) {
+func TestSchemaEvolutionComparesWideDecimalsAsCreated(t *testing.T) {
 	d := &StarRocksDestination{}
-	got := d.NormalizeSchemaEvolutionColumn(schema.Column{DataType: schema.TypeDecimal, Precision: 50, Scale: 2})
-	require.Equal(t, 38, got.Precision)
-	require.Equal(t, 2, got.Scale)
-	unconstrained := d.NormalizeSchemaEvolutionColumn(schema.Column{DataType: schema.TypeDecimal})
-	require.Equal(t, [2]int{38, 9}, [2]int{unconstrained.Precision, unconstrained.Scale})
-	arr := d.NormalizeSchemaEvolutionColumn(schema.Column{DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: 80, Scale: 60})
-	require.Equal(t, 38, arr.Precision)
-	require.Equal(t, 38, arr.Scale)
+	opts := &schemaevolution.CompareOptions{
+		NormalizeColumn:       d.NormalizeSchemaEvolutionColumn,
+		NormalizeSourceColumn: d.NormalizeSchemaEvolutionSourceColumn,
+		MaxDecimalPrecision:   d.MaxDecimalPrecision(),
+	}
+	compare := func(source, dest schema.Column) []schemaevolution.SchemaChange {
+		t.Helper()
+		source.Name, dest.Name = "amount", "amount"
+		got, err := schemaevolution.Compare(
+			&schema.TableSchema{Columns: []schema.Column{source}},
+			&schema.TableSchema{Columns: []schema.Column{dest}}, opts)
+		require.NoError(t, err)
+		return got.Changes
+	}
+	decimal := func(p, s int) schema.Column {
+		return schema.Column{DataType: schema.TypeDecimal, Precision: p, Scale: s}
+	}
+	decimalArray := func(p, s int) schema.Column {
+		return schema.Column{DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: p, Scale: s}
+	}
+
+	require.Empty(t, compare(decimal(39, 30), decimal(38, 29)), "table created with the integer-preserving cap")
+	require.Empty(t, compare(decimal(39, 30), decimal(38, 30)), "table created before the cap kept integer digits")
+	require.Empty(t, compare(decimalArray(80, 60), decimalArray(38, 18)))
+	require.Empty(t, compare(decimalArray(80, 60), decimalArray(38, 38)))
+	require.Empty(t, compare(decimal(0, 0), decimal(38, 9)))
+
+	changes := compare(decimal(40, 30), decimal(20, 10))
+	require.Len(t, changes, 1)
+	require.Equal(t, [2]int{38, 28}, [2]int{changes[0].NewColumn.Precision, changes[0].NewColumn.Scale})
 }
 
 func TestOverridesInBytesConvertsNewStringColumns(t *testing.T) {

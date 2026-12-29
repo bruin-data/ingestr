@@ -373,6 +373,9 @@ func mapBigQueryFieldToDataType(field *bigquery.FieldSchema) (schema.DataType, i
 		return schema.TypeDecimal, int(field.Precision), int(field.Scale), schema.TypeUnknown
 
 	case bigquery.BigNumericFieldType:
+		if field.Precision == 0 {
+			return schema.TypeDecimal, 76, 38, schema.TypeUnknown
+		}
 		return schema.TypeDecimal, int(field.Precision), int(field.Scale), schema.TypeUnknown
 
 	case bigquery.StringFieldType:

@@ -105,6 +105,9 @@ func (d *SnowflakeDestination) PrepareTable(ctx context.Context, opts destinatio
 	if opts.Schema == nil {
 		return fmt.Errorf("schema is required")
 	}
+	if err := destination.CheckDecimalPrecision(opts.Schema, d.MaxDecimalPrecision(), "Snowflake"); err != nil {
+		return err
+	}
 
 	tn := sfTable(opts.Table)
 	if err := d.ensureSchemaExists(ctx, tn); err != nil {

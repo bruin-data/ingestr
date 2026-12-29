@@ -37,9 +37,7 @@ func mapDataTypeToOracle(col schema.Column, primaryKey bool) string {
 		if precision <= 0 {
 			precision = 38
 		}
-		if precision > 38 {
-			precision = 38
-		}
+		precision, scale = schema.CapDecimal(precision, scale, 38)
 		if scale < 0 {
 			scale = 0
 		}

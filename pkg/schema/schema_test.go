@@ -54,3 +54,17 @@ func TestTableSchemaSameColumnShapeIncludesMaxLength(t *testing.T) {
 		t.Fatal("schemas with different declared character lengths must not have the same shape")
 	}
 }
+
+func TestCapDecimal(t *testing.T) {
+	for _, tt := range []struct{ in, want [2]int }{
+		{[2]int{76, 38}, [2]int{38, 9}},
+		{[2]int{40, 2}, [2]int{38, 2}},
+		{[2]int{39, 30}, [2]int{38, 29}},
+		{[2]int{50, 20}, [2]int{38, 9}},
+		{[2]int{60, 0}, [2]int{38, 0}},
+		{[2]int{38, 38}, [2]int{38, 38}},
+	} {
+		p, s := CapDecimal(tt.in[0], tt.in[1], 38)
+		require.Equal(t, tt.want, [2]int{p, s}, "DECIMAL%v", tt.in)
+	}
+}

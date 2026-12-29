@@ -105,6 +105,6 @@ func starRocksDecimal(precision, scale int) (int, int) {
 	if precision <= 0 {
 		precision, scale = 38, 9
 	}
-	precision = min(precision, maxDecimal128Precision)
+	precision, scale = schema.CapDecimal(precision, scale, maxDecimal128Precision)
 	return precision, min(max(scale, 0), precision)
 }

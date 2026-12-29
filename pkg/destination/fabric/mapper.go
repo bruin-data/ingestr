@@ -35,9 +35,7 @@ func MapDataTypeToFabric(col schema.Column) string {
 		if scale < 0 {
 			scale = 0
 		}
-		if precision > 38 {
-			precision = 38
-		}
+		precision, scale = schema.CapDecimal(precision, scale, 38)
 		if scale > precision {
 			scale = precision
 		}

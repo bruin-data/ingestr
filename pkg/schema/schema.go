@@ -168,6 +168,15 @@ func (ts *TableSchema) SameColumnShape(other *TableSchema) bool {
 	return true
 }
 
+// CapDecimal fits a decimal into maxPrecision digits. It keeps the integer digits when they fit
+// and otherwise keeps at least 9 decimals, so BIGNUMERIC(76,38) becomes (38,9), not (38,38).
+func CapDecimal(precision, scale, maxPrecision int) (int, int) {
+	if precision <= maxPrecision {
+		return precision, scale
+	}
+	return maxPrecision, min(scale, max(9, maxPrecision-(precision-scale)))
+}
+
 func DataTypeToArrowType(col Column) arrow.DataType {
 	switch col.DataType {
 	case TypeUnknown:

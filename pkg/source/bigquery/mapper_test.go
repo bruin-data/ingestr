@@ -35,6 +35,15 @@ func TestMapBigQueryUnparameterizedNumeric(t *testing.T) {
 	_, p, s, _ := mapBigQueryFieldToDataType(&bigquery.FieldSchema{Type: bigquery.NumericFieldType})
 	assert.Equal(t, 38, p)
 	assert.Equal(t, 9, s)
+
+	_, p, s, _ = mapBigQueryFieldToDataType(&bigquery.FieldSchema{Type: bigquery.BigNumericFieldType})
+	assert.Equal(t, 76, p)
+	assert.Equal(t, 38, s)
+
+	_, p, s, at := mapBigQueryFieldToDataType(&bigquery.FieldSchema{Type: bigquery.BigNumericFieldType, Repeated: true})
+	assert.Equal(t, schema.TypeDecimal, at)
+	assert.Equal(t, 76, p)
+	assert.Equal(t, 38, s)
 }
 
 func TestMapBigQueryArrowTypeNames(t *testing.T) {

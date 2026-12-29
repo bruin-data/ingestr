@@ -97,7 +97,7 @@ func TestMapDataTypeToHana(t *testing.T) {
 		{schema.Column{DataType: schema.TypeFloat32}, "REAL"},
 		{schema.Column{DataType: schema.TypeFloat64}, "DOUBLE"},
 		{schema.Column{DataType: schema.TypeDecimal, Precision: 18, Scale: 4}, "DECIMAL(18,4)"},
-		{schema.Column{DataType: schema.TypeDecimal, Precision: 50, Scale: 45}, "DECIMAL(38,38)"},
+		{schema.Column{DataType: schema.TypeDecimal, Precision: 50, Scale: 45}, "DECIMAL(38,33)"},
 		{schema.Column{DataType: schema.TypeString, MaxLength: 128}, "NVARCHAR(128)"},
 		{schema.Column{DataType: schema.TypeString}, "NCLOB"},
 		{schema.Column{DataType: schema.TypeBinary, MaxLength: 64}, "VARBINARY(64)"},
