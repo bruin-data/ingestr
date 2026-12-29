@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -160,5 +161,46 @@ func TestBuildDeleteInsertSQLWithIncrementalPredicate(t *testing.T) {
 	want := "DELETE FROM `main`.`analytics`.`orders` AS target WHERE target.`updated_at` >= '2026-01-01' AND target.`updated_at` <= '2026-01-31' AND (target.event_date >= '2026-01-01')"
 	if deleteSQL != want {
 		t.Fatalf("deleteSQL = %q, want %q", deleteSQL, want)
+	}
+}
+
+func TestWorkspaceConfigAuthentication(t *testing.T) {
+	for _, tt := range []struct {
+		name, user, params, authType string
+	}{
+		{"Bruin OAuth", "", "&client_id=app&client_secret=a%2Bb%26c%3D", "oauth-m2m"},
+		{"documented OAuth", "@", "&client_id=app&client_secret=a%2Bb%26c%3D", "oauth-m2m"},
+		{"PAT", "token:abc@", "", "pat"},
+		{"legacy token", "abc@", "", "pat"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			u, err := url.Parse("databricks://" + tt.user + "example.databricks.com?http_path=/sql/1.0/warehouses/test" + tt.params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := workspaceConfig(u)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.AuthType != tt.authType {
+				t.Fatalf("got auth type %q, want %q", cfg.AuthType, tt.authType)
+			}
+			if tt.authType == "pat" && cfg.Token != "abc" {
+				t.Fatal("incorrect token")
+			}
+			if tt.authType == "oauth-m2m" && (cfg.ClientID != "app" || cfg.ClientSecret != "a+b&c=") {
+				t.Fatal("incorrect OAuth credentials")
+			}
+		})
+	}
+}
+
+func TestConnectMissingCredentials(t *testing.T) {
+	for _, params := range []string{"", "&client_id=app", "&client_secret=hidden", "&client_id=app&client_secret="} {
+		dest := NewDatabricksDestination()
+		err := dest.Connect(t.Context(), "databricks://example.databricks.com?http_path=/sql/1.0/warehouses/test"+params)
+		if err == nil || !strings.Contains(err.Error(), "client_id and client_secret") || strings.Contains(err.Error(), "hidden") {
+			t.Fatalf("expected credential validation error, got %v", err)
+		}
 	}
 }
