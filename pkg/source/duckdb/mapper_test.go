@@ -17,6 +17,22 @@ func TestMapDuckDBArrayOfDecimal(t *testing.T) {
 	}
 }
 
+func TestDuckDBColumnTypeNestedArrays(t *testing.T) {
+	for _, typ := range []string{"DECIMAL(5,2)[][][]", "DECIMAL(5,2) LIST[][]"} {
+		col := duckDBColumnType(typ)
+		for range 2 {
+			assert.Equal(t, schema.TypeArray, col.DataType, typ)
+			assert.Equal(t, schema.TypeArray, col.ArrayType, typ)
+			if !assert.NotNil(t, col.ArrayElement, typ) {
+				return
+			}
+			col = *col.ArrayElement
+		}
+		assert.Equal(t, schema.Column{DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: 5, Scale: 2}, col, typ)
+	}
+	assert.Nil(t, duckDBColumnType("VARCHAR[]").ArrayElement)
+}
+
 func TestMapDuckDBTypeNamesContainingOtherTypes(t *testing.T) {
 	type mapped struct {
 		dataType         schema.DataType

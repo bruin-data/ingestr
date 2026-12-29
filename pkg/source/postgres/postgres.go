@@ -743,7 +743,7 @@ func convertValue(val interface{}, col schema.Column) interface{} {
 		if !ok {
 			return val
 		}
-		elemCol := schema.Column{DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale}
+		elemCol := col.Element()
 		out := make([]any, len(elems))
 		for i, e := range elems {
 			if !e.IsNull {
@@ -755,7 +755,7 @@ func convertValue(val interface{}, col schema.Column) interface{} {
 		if col.DataType != schema.TypeArray {
 			return val
 		}
-		elemCol := schema.Column{DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale}
+		elemCol := col.Element()
 		out := make([]any, len(v))
 		for i, e := range v {
 			out[i] = convertValue(e, elemCol)

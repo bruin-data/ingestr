@@ -14,6 +14,18 @@ var (
 	timePrecisionRe = regexp.MustCompile(`^(timestamp|time)\s*\(\s*\d+\s*\)`)
 )
 
+// athenaColumnType describes an Athena type as a column, including the elements of nested arrays.
+func athenaColumnType(athenaType string) schema.Column {
+	dt, precision, scale, arrayType := MapAthenaToDataType(athenaType)
+	col := schema.Column{DataType: dt, Precision: precision, Scale: scale, ArrayType: arrayType}
+	if arrayType == schema.TypeArray {
+		m := arrayRe.FindStringSubmatch(strings.ToLower(strings.TrimSpace(athenaType)))
+		elem := athenaColumnType(m[1] + m[2])
+		col.ArrayElement = &elem
+	}
+	return col
+}
+
 func MapAthenaToDataType(athenaType string) (dt schema.DataType, precision, scale int, arrayType schema.DataType) {
 	t := strings.ToLower(strings.TrimSpace(athenaType))
 

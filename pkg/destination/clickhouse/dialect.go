@@ -158,7 +158,7 @@ func (d *Dialect) TypeName(col schema.Column) string {
 	case schema.TypeUUID:
 		return "UUID"
 	case schema.TypeArray:
-		elemCol := schema.Column{DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale}
+		elemCol := col.Element()
 		if col.Nullable {
 			return fmt.Sprintf("Array(Nullable(%s))", d.TypeName(elemCol))
 		}

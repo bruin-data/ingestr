@@ -154,22 +154,17 @@ func (s *AthenaSource) getSchema(ctx context.Context, table string) (*schema.Tab
 		typ := r[1]
 		nullable := strings.EqualFold(r[2], "YES")
 
-		dt, precision, scale, arrayType := MapAthenaToDataType(typ)
-		if dt == schema.TypeArray {
+		col := athenaColumnType(typ)
+		if col.DataType == schema.TypeArray {
 			if expr, ok := arraySelectExpr(name, typ); ok {
 				selectExprs[name] = expr
 			} else {
-				dt, precision, scale, arrayType = schema.TypeString, 0, 0, schema.TypeUnknown
+				col = schema.Column{DataType: schema.TypeString}
 			}
 		}
-		result.Columns = append(result.Columns, schema.Column{
-			Name:      name,
-			DataType:  dt,
-			Nullable:  nullable,
-			Precision: precision,
-			Scale:     scale,
-			ArrayType: arrayType,
-		})
+		col.Name = name
+		col.Nullable = nullable
+		result.Columns = append(result.Columns, col)
 	}
 
 	return result, selectExprs, nil
@@ -329,15 +324,10 @@ func (s *AthenaSource) ExecuteCustomQuery(ctx context.Context, query string, opt
 				if c.Type != nil {
 					athenaType = *c.Type
 				}
-				dt, precision, scale, arrayType := MapAthenaToDataType(athenaType)
-				columns = append(columns, schema.Column{
-					Name:      name,
-					DataType:  dt,
-					Nullable:  true,
-					Precision: precision,
-					Scale:     scale,
-					ArrayType: arrayType,
-				})
+				col := athenaColumnType(athenaType)
+				col.Name = name
+				col.Nullable = true
+				columns = append(columns, col)
 			}
 		}
 		arrowSchema := buildArrowSchema(columns)

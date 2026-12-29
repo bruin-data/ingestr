@@ -26,6 +26,15 @@ func TestDataTypeToArrowType_ArrayDecimalPreservesPrecisionScale(t *testing.T) {
 	require.Equal(t, int32(5), decimalType.Scale)
 }
 
+func TestDataTypeToArrowType_NestedArrayKeepsElementType(t *testing.T) {
+	t.Parallel()
+
+	inner := Column{DataType: TypeArray, ArrayType: TypeDecimal, Precision: 10, Scale: 2}
+	got := DataTypeToArrowType(Column{DataType: TypeArray, ArrayType: TypeArray, ArrayElement: &inner})
+
+	require.True(t, arrow.TypeEqual(arrow.ListOf(arrow.ListOf(&arrow.Decimal128Type{Precision: 10, Scale: 2})), got), got.String())
+}
+
 func TestDataTypeToArrowType_HighPrecisionDecimalUsesDecimal256(t *testing.T) {
 	t.Parallel()
 

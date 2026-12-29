@@ -17,6 +17,31 @@ var (
 	decimal128Regex       = regexp.MustCompile(`^decimal128\((\d+),\s*(\d+)\)$`)
 )
 
+// duckDBArrayInner returns the element type of a DuckDB array type.
+func duckDBArrayInner(duckdbType string) (string, bool) {
+	t := strings.TrimSpace(duckdbType)
+	if m := arrayTypeRegex.FindStringSubmatch(strings.ToLower(t)); len(m) == 2 {
+		return t[:len(m[1])], true
+	}
+	if m := listTypeRegex.FindStringSubmatch(t); len(m) == 2 {
+		return m[1], true
+	}
+	return "", false
+}
+
+// duckDBColumnType describes a DuckDB type as a column, including the elements of nested arrays.
+func duckDBColumnType(duckdbType string) schema.Column {
+	dt, precision, scale, arrayType := MapDuckDBToDataType(duckdbType)
+	col := schema.Column{DataType: dt, Precision: precision, Scale: scale, ArrayType: arrayType}
+	if arrayType == schema.TypeArray {
+		if inner, ok := duckDBArrayInner(duckdbType); ok {
+			elem := duckDBColumnType(inner)
+			col.ArrayElement = &elem
+		}
+	}
+	return col
+}
+
 // MapDuckDBToDataType maps DuckDB type names to internal DataType.
 // DuckDB types can come from ADBC with Arrow type names or native DuckDB names.
 func MapDuckDBToDataType(duckdbType string) (schema.DataType, int, int, schema.DataType) {

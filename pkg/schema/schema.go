@@ -82,6 +82,9 @@ type Column struct {
 	MaxLength    int
 	IsPrimaryKey bool
 	ArrayType    DataType
+	// ArrayElement describes the elements of an array whose elements are arrays themselves.
+	// Other arrays leave it nil and use ArrayType, Precision and Scale.
+	ArrayElement *Column
 	// Unsigned marks integer columns whose source type is unsigned. DataType is
 	// already widened to fit the unsigned range; sources whose wire format
 	// delivers raw signed values (e.g. MySQL binlog rows) use this to
@@ -177,6 +180,14 @@ func CapDecimal(precision, scale, maxPrecision int) (int, int) {
 	return maxPrecision, min(scale, max(9, maxPrecision-(precision-scale)))
 }
 
+// Element returns the column that describes an array's elements.
+func (c Column) Element() Column {
+	if c.ArrayElement != nil {
+		return *c.ArrayElement
+	}
+	return Column{DataType: c.ArrayType, Precision: c.Precision, Scale: c.Scale}
+}
+
 func DataTypeToArrowType(col Column) arrow.DataType {
 	switch col.DataType {
 	case TypeUnknown:
@@ -223,8 +234,7 @@ func DataTypeToArrowType(col Column) arrow.DataType {
 	case TypeTimestampTZ:
 		return &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}
 	case TypeArray:
-		elemType := DataTypeToArrowType(Column{DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale})
-		return arrow.ListOf(elemType)
+		return arrow.ListOf(DataTypeToArrowType(col.Element()))
 	default:
 		return arrow.BinaryTypes.String
 	}

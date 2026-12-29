@@ -528,7 +528,7 @@ func decodeValue(decode func(interface{}) error, col schema.Column) interface{} 
 		if err := decode(&v); err != nil || v.Value.GetListValue() == nil {
 			return nil
 		}
-		elemCol := schema.Column{DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale}
+		elemCol := col.Element()
 		values := v.Value.GetListValue().GetValues()
 		result := make([]interface{}, len(values))
 		for i, elem := range values {

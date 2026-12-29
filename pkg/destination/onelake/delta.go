@@ -81,7 +81,7 @@ func deltaTypeFor(col schema.Column) any {
 		// same way schema.DataTypeToArrowType reads them.
 		return map[string]any{
 			"type":         "array",
-			"elementType":  deltaTypeFor(schema.Column{DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale}),
+			"elementType":  deltaTypeFor(col.Element()),
 			"containsNull": true,
 		}
 	default:

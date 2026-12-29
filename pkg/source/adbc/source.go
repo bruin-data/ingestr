@@ -270,12 +270,13 @@ func (s *ADBCSource) getSchema(ctx context.Context, table string) (*schema.Table
 		dt, precision, scale, arrayType := s.dialect.MapDataType(dataType)
 
 		columns = append(columns, schema.Column{
-			Name:      CopyString(columnName), // ADBC buffer safety
-			DataType:  dt,
-			Nullable:  isNullable == "YES",
-			Precision: precision,
-			Scale:     scale,
-			ArrayType: arrayType,
+			Name:         CopyString(columnName), // ADBC buffer safety
+			DataType:     dt,
+			Nullable:     isNullable == "YES",
+			Precision:    precision,
+			Scale:        scale,
+			ArrayType:    arrayType,
+			ArrayElement: s.arrayElement(arrayType, dataType),
 		})
 	}
 
@@ -477,15 +478,23 @@ func (s *ADBCSource) customQueryColumns(colTypes []*sql.ColumnType) []schema.Col
 		dt, precision, scale, arrayType := s.dialect.MapDataType(ct.DatabaseTypeName())
 		nullable, _ := ct.Nullable()
 		columns[i] = schema.Column{
-			Name:      ct.Name(),
-			DataType:  dt,
-			Nullable:  nullable,
-			Precision: precision,
-			Scale:     scale,
-			ArrayType: arrayType,
+			Name:         ct.Name(),
+			DataType:     dt,
+			Nullable:     nullable,
+			Precision:    precision,
+			Scale:        scale,
+			ArrayType:    arrayType,
+			ArrayElement: s.arrayElement(arrayType, ct.DatabaseTypeName()),
 		}
 	}
 	return columns
+}
+
+func (s *ADBCSource) arrayElement(arrayType schema.DataType, dbType string) *schema.Column {
+	if m, ok := s.dialect.(ArrayElementMapper); ok && arrayType == schema.TypeArray {
+		return m.MapArrayElement(dbType)
+	}
+	return nil
 }
 
 func (s *ADBCSource) read(ctx context.Context, table string, tableSchema *schema.TableSchema, columnExprs map[string]string, jsonColumns map[string]bool, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {

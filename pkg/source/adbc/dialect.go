@@ -63,6 +63,12 @@ type Dialect interface {
 
 // CustomQueryLimitWrapper applies --sql-limit to a custom query in the dialect's
 // SQL. Dialects without it never receive a limit for custom queries.
+// ArrayElementMapper is implemented by dialects that can describe the elements of nested arrays,
+// so that inner arrays keep their element types.
+type ArrayElementMapper interface {
+	MapArrayElement(dbType string) *schema.Column
+}
+
 type CustomQueryLimitWrapper interface {
 	WrapCustomQueryLimit(query string, limit int) string
 }

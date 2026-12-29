@@ -114,7 +114,7 @@ func athenaCastTypeForColumn(col schema.Column) string {
 	case schema.TypeTimestampTZ:
 		return "timestamp with time zone"
 	case schema.TypeArray:
-		elem := schema.Column{DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale}
+		elem := col.Element()
 		return "array(" + athenaCastTypeForColumn(elem) + ")"
 	case schema.TypeJSON, schema.TypeUUID, schema.TypeString, schema.TypeUnknown:
 		fallthrough

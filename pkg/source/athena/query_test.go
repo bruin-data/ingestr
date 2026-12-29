@@ -63,7 +63,8 @@ func TestAppendFromString(t *testing.T) {
 		{"array(integer)", text(`[1,null,3]`), `[[1,null,3]]`},
 		{"array(decimal(22,2))", text(`[12345678901234567890.12]`), `[["12345678901234567890.12"]]`},
 		{"array(varbinary)", text(`["0x00FF"]`), `[["AP8="]]`},
-		{"array(array(integer))", text(`[[1,2],[3]]`), `[[["1","2"],["3"]]]`},
+		{"array(array(integer))", text(`[[1,2],null,[3]]`), `[[[1,2],null,[3]]]`},
+		{"array(array(array(varchar)))", text(`[[["a, b"]]]`), `[[[["a, b"]]]]`},
 		{"array(row(x integer, y varchar))", text(`[{"x":1,"y":"a"}]`), `[["{\"x\":1,\"y\":\"a\"}"]]`},
 	}
 
@@ -73,8 +74,7 @@ func TestAppendFromString(t *testing.T) {
 			name = *tt.value
 		}
 		t.Run(tt.athenaType+" "+name, func(t *testing.T) {
-			dt, precision, scale, arrayType := MapAthenaToDataType(tt.athenaType)
-			col := schema.Column{DataType: dt, Precision: precision, Scale: scale, ArrayType: arrayType}
+			col := athenaColumnType(tt.athenaType)
 			builder := array.NewBuilder(memory.DefaultAllocator, schema.DataTypeToArrowType(col))
 			defer builder.Release()
 

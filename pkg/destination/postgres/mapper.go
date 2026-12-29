@@ -50,7 +50,7 @@ func MapDataTypeToPostgres(col schema.Column) string {
 	case schema.TypeUUID:
 		return "UUID"
 	case schema.TypeArray:
-		elemCol := schema.Column{DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale}
+		elemCol := col.Element()
 		return MapDataTypeToPostgres(elemCol) + "[]"
 	default:
 		return "TEXT"

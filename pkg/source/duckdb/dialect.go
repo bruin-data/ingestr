@@ -254,6 +254,10 @@ func (d *Dialect) MapDataType(dbType string) (schema.DataType, int, int, schema.
 	return MapDuckDBToDataType(dbType)
 }
 
+func (d *Dialect) MapArrayElement(dbType string) *schema.Column {
+	return duckDBColumnType(dbType).ArrayElement
+}
+
 func (d *Dialect) QuoteIdentifier(name string) string {
 	return fmt.Sprintf(`"%s"`, strings.ReplaceAll(name, `"`, `""`))
 }
