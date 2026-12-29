@@ -104,7 +104,11 @@ func TestArraySelectExpr(t *testing.T) {
 		{"array(char(3))", `json_format(CAST(CAST("c" AS array(varchar)) AS JSON)) AS "c"`},
 		{"array(timestamp(6) with time zone)", `json_format(CAST(CAST("c" AS array(varchar)) AS JSON)) AS "c"`},
 		{"array(uuid)", `json_format(CAST(CAST("c" AS array(varchar)) AS JSON)) AS "c"`},
+		{"array(row(time integer, uuid varchar))", `json_format(CAST("c" AS JSON)) AS "c"`},
 		{"array(row(b varbinary))", ""},
+		{"array(row(time integer, mixed case varbinary))", ""},
+		{"array(row(x time(3), y integer))", ""},
+		{"array(time with time zone)", `json_format(CAST(CAST("c" AS array(varchar)) AS JSON)) AS "c"`},
 		{"array(array(varbinary))", ""},
 		{"varchar", ""},
 	}
