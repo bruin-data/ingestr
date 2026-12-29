@@ -464,7 +464,13 @@ func appendFromString(builder array.Builder, val *string, col schema.Column) err
 		vb := b.ValueBuilder()
 		elemCol := schema.Column{DataType: col.ArrayType, Precision: col.Precision, Scale: col.Scale}
 		for _, raw := range elems {
-			if err := appendFromString(vb, jsonElementText(raw), elemCol); err != nil {
+			text := jsonElementText(raw)
+			if elemCol.DataType == schema.TypeJSON && text != nil {
+				// JSON elements keep their JSON form, so "123" stays a string.
+				json := string(raw)
+				text = &json
+			}
+			if err := appendFromString(vb, text, elemCol); err != nil {
 				return err
 			}
 		}

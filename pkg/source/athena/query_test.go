@@ -61,6 +61,7 @@ func TestAppendFromString(t *testing.T) {
 		{"array(varchar)", text(`["a","null",null,""," sp ","x, y","q\"u","C:\\tmp","[b"]`), `[["a","null",null,""," sp ","x, y","q\"u","C:\\tmp","[b"]]`},
 		{"array(varchar)", text(`[]`), `[[]]`},
 		{"array(integer)", text(`[1,null,3]`), `[[1,null,3]]`},
+		{"array(json)", text(`["hello","123",123,{"a":1},null]`), `[["\"hello\"","\"123\"","123","{\"a\":1}",null]]`},
 		{"array(decimal(22,2))", text(`[12345678901234567890.12]`), `[["12345678901234567890.12"]]`},
 		{"array(varbinary)", text(`["0x00FF"]`), `[["AP8="]]`},
 		{"array(array(integer))", text(`[[1,2],[3]]`), `[[["1","2"],["3"]]]`},
