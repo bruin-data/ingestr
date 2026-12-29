@@ -455,7 +455,7 @@ func TestMapDataTypeToOracle(t *testing.T) {
 		{name: "boolean", col: schema.Column{DataType: schema.TypeBoolean}, want: "NUMBER(1,0)"},
 		{name: "int64", col: schema.Column{DataType: schema.TypeInt64}, want: "NUMBER(19,0)"},
 		{name: "decimal bounded", col: schema.Column{DataType: schema.TypeDecimal, Precision: 12, Scale: 2}, want: "NUMBER(12,2)"},
-		{name: "decimal capped", col: schema.Column{DataType: schema.TypeDecimal, Precision: 60, Scale: 50}, want: "NUMBER(38,38)"},
+		{name: "decimal capped", col: schema.Column{DataType: schema.TypeDecimal, Precision: 60, Scale: 50}, want: "NUMBER(38,28)"},
 		{name: "short string", col: schema.Column{DataType: schema.TypeString, MaxLength: 255}, want: "VARCHAR2(255 CHAR)"},
 		{name: "long string", col: schema.Column{DataType: schema.TypeString}, want: "CLOB"},
 		{name: "cdc lsn string", col: schema.Column{Name: "_cdc_lsn", DataType: schema.TypeString}, want: "VARCHAR2(4000 CHAR)"},

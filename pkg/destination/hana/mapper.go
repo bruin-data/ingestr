@@ -32,10 +32,8 @@ func mapDataTypeToHana(col schema.Column, comparable bool) string {
 		if precision <= 0 {
 			precision = 38
 		}
-		if precision > 38 {
-			precision = 38
-		}
 		scale := col.Scale
+		precision, scale = schema.CapDecimal(precision, scale, 38)
 		if scale < 0 {
 			scale = 0
 		}

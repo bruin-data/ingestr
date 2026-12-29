@@ -152,7 +152,7 @@ func TestNormalizeSchemaEvolutionColumnCapsDecimalPrecision(t *testing.T) {
 	require.Equal(t, [2]int{38, 9}, [2]int{unconstrained.Precision, unconstrained.Scale})
 	arr := d.NormalizeSchemaEvolutionColumn(schema.Column{DataType: schema.TypeArray, ArrayType: schema.TypeDecimal, Precision: 80, Scale: 60})
 	require.Equal(t, 38, arr.Precision)
-	require.Equal(t, 38, arr.Scale)
+	require.Equal(t, 18, arr.Scale)
 }
 
 func TestOverridesInBytesConvertsNewStringColumns(t *testing.T) {
