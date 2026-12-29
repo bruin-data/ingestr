@@ -295,8 +295,9 @@ func (s *AthenaSource) ExecuteCustomQuery(ctx context.Context, query string, opt
 	go func() {
 		defer close(out)
 
-		config.Debug("[ATHENA] Executing custom query: %s", query)
 		database := s.cfg.DefaultDatabase
+		query, arrayTypes := s.typedArrayQuery(ctx, query, database)
+		config.Debug("[ATHENA] Executing custom query: %s", query)
 
 		execID, err := s.startQuery(ctx, query, database)
 		if err != nil {
@@ -309,36 +310,31 @@ func (s *AthenaSource) ExecuteCustomQuery(ctx context.Context, query string, opt
 		}
 
 		// Fetch column metadata from the completed query (no extra execution)
-		metaResp, err := s.client.GetQueryResults(ctx, &athena.GetQueryResultsInput{
-			QueryExecutionId: aws.String(execID),
-			MaxResults:       aws.Int32(1),
-		})
+		info, err := s.columnInfo(ctx, execID)
 		if err != nil {
 			out <- source.RecordBatchResult{Err: fmt.Errorf("failed to get column metadata: %w", err)}
 			return
 		}
 
 		var columns []schema.Column
-		if metaResp.ResultSet != nil && metaResp.ResultSet.ResultSetMetadata != nil {
-			for _, c := range metaResp.ResultSet.ResultSetMetadata.ColumnInfo {
-				name := ""
-				if c.Name != nil {
-					name = *c.Name
-				}
-				athenaType := "string"
-				if c.Type != nil {
-					athenaType = *c.Type
-				}
-				dt, precision, scale, arrayType := MapAthenaToDataType(athenaType)
-				columns = append(columns, schema.Column{
-					Name:      name,
-					DataType:  dt,
-					Nullable:  true,
-					Precision: precision,
-					Scale:     scale,
-					ArrayType: arrayType,
-				})
+		for _, c := range info {
+			name := aws.ToString(c.Name)
+			athenaType := "string"
+			if c.Type != nil {
+				athenaType = *c.Type
 			}
+			if t, ok := arrayTypes[name]; ok {
+				athenaType = t
+			}
+			dt, precision, scale, arrayType := MapAthenaToDataType(athenaType)
+			columns = append(columns, schema.Column{
+				Name:      name,
+				DataType:  dt,
+				Nullable:  true,
+				Precision: precision,
+				Scale:     scale,
+				ArrayType: arrayType,
+			})
 		}
 		arrowSchema := buildArrowSchema(columns)
 
@@ -348,6 +344,90 @@ func (s *AthenaSource) ExecuteCustomQuery(ctx context.Context, query string, opt
 	}()
 
 	return out, nil
+}
+
+// typedArrayQuery wraps a custom query so its array columns are read as JSON, like table reads.
+// Athena reports custom query arrays only as "array", so the element types come from typeof on
+// an empty result. On any error the query runs unchanged and arrays load as text.
+func (s *AthenaSource) typedArrayQuery(ctx context.Context, query, database string) (string, map[string]string) {
+	inner := strings.TrimRight(strings.TrimSpace(query), "; \t\r\n")
+	execID, err := s.startQuery(ctx, fmt.Sprintf("SELECT * FROM (%s) LIMIT 0", inner), database)
+	if err == nil {
+		err = s.waitForQuery(ctx, execID)
+	}
+	var info []types.ColumnInfo
+	if err == nil {
+		info, err = s.columnInfo(ctx, execID)
+	}
+	if err != nil {
+		config.Debug("[ATHENA] Reading custom query arrays as text: %v", err)
+		return query, nil
+	}
+
+	names := make([]string, len(info))
+	seen := make(map[string]bool, len(info))
+	var arrays []string
+	for i, c := range info {
+		names[i] = aws.ToString(c.Name)
+		if seen[strings.ToLower(names[i])] {
+			return query, nil
+		}
+		seen[strings.ToLower(names[i])] = true
+		if aws.ToString(c.Type) == "array" {
+			arrays = append(arrays, names[i])
+		}
+	}
+	if len(arrays) == 0 {
+		return query, nil
+	}
+
+	typeofs := make([]string, len(arrays))
+	for i, name := range arrays {
+		typeofs[i] = fmt.Sprintf("typeof(%s)", quoteIdent(name))
+	}
+	q := fmt.Sprintf("SELECT %s FROM (SELECT * FROM (%s) LIMIT 0) RIGHT JOIN (VALUES 1) ON true", strings.Join(typeofs, ", "), inner)
+	_, rows, err := s.queryAll(ctx, q, database)
+	if err != nil || len(rows) != 1 || len(rows[0]) != len(arrays) {
+		config.Debug("[ATHENA] Reading custom query arrays as text: %v", err)
+		return query, nil
+	}
+	fullTypes := make(map[string]string, len(arrays))
+	for i, name := range arrays {
+		fullTypes[name] = rows[0][i]
+	}
+	return wrapArrayColumns(inner, names, fullTypes)
+}
+
+// wrapArrayColumns selects every column of the query, reading arrays Athena can cast as JSON.
+// It returns the full types of those arrays, or the query unchanged when there are none.
+func wrapArrayColumns(query string, names []string, fullTypes map[string]string) (string, map[string]string) {
+	exprs := make([]string, len(names))
+	arrayTypes := map[string]string{}
+	for i, name := range names {
+		exprs[i] = quoteIdent(name)
+		if expr, ok := arraySelectExpr(name, fullTypes[name]); ok {
+			exprs[i] = expr
+			arrayTypes[name] = fullTypes[name]
+		}
+	}
+	if len(arrayTypes) == 0 {
+		return query, nil
+	}
+	return fmt.Sprintf("SELECT %s FROM (%s)", strings.Join(exprs, ", "), query), arrayTypes
+}
+
+func (s *AthenaSource) columnInfo(ctx context.Context, execID string) ([]types.ColumnInfo, error) {
+	resp, err := s.client.GetQueryResults(ctx, &athena.GetQueryResultsInput{
+		QueryExecutionId: aws.String(execID),
+		MaxResults:       aws.Int32(1),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.ResultSet == nil || resp.ResultSet.ResultSetMetadata == nil {
+		return nil, nil
+	}
+	return resp.ResultSet.ResultSetMetadata.ColumnInfo, nil
 }
 
 func escapeSQLString(s string) string {

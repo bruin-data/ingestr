@@ -121,3 +121,20 @@ func TestArraySelectExpr(t *testing.T) {
 		})
 	}
 }
+
+func TestWrapArrayColumns(t *testing.T) {
+	names := []string{"id", "tags", "weird, name", "blobs"}
+	fullTypes := map[string]string{
+		"tags":        "array(integer)",
+		"weird, name": "array(row(x integer, y varchar))",
+		"blobs":       "array(row(b varbinary))",
+	}
+	q, arrayTypes := wrapArrayColumns("SELECT * FROM t", names, fullTypes)
+	assert.Equal(t, `SELECT "id", json_format(CAST("tags" AS JSON)) AS "tags", `+
+		`json_format(CAST("weird, name" AS JSON)) AS "weird, name", "blobs" FROM (SELECT * FROM t)`, q)
+	assert.Equal(t, map[string]string{"tags": "array(integer)", "weird, name": "array(row(x integer, y varchar))"}, arrayTypes)
+
+	q, arrayTypes = wrapArrayColumns("SELECT * FROM t", []string{"blobs"}, map[string]string{"blobs": "array(row(b varbinary))"})
+	assert.Equal(t, "SELECT * FROM t", q)
+	assert.Nil(t, arrayTypes)
+}
