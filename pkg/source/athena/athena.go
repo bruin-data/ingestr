@@ -385,7 +385,7 @@ func (s *AthenaSource) typedArrayQuery(ctx context.Context, query, database stri
 	for i, name := range arrays {
 		typeofs[i] = fmt.Sprintf("typeof(%s)", quoteIdent(name))
 	}
-	q := fmt.Sprintf("SELECT %s FROM (SELECT * FROM (%s) LIMIT 0) RIGHT JOIN (VALUES 1) ON true", strings.Join(typeofs, ", "), inner)
+	q := fmt.Sprintf("SELECT %s FROM (SELECT * FROM %s LIMIT 0) RIGHT JOIN (VALUES 1) ON true", strings.Join(typeofs, ", "), aliasedSubquery(inner, names))
 	_, rows, err := s.queryAll(ctx, q, database)
 	if err != nil || len(rows) != 1 || len(rows[0]) != len(arrays) {
 		config.Debug("[ATHENA] Reading custom query arrays as text: %v", err)
@@ -413,7 +413,17 @@ func wrapArrayColumns(query string, names []string, fullTypes map[string]string)
 	if len(arrayTypes) == 0 {
 		return query, nil
 	}
-	return fmt.Sprintf("SELECT %s FROM (%s)", strings.Join(exprs, ", "), query), arrayTypes
+	return fmt.Sprintf("SELECT %s FROM %s", strings.Join(exprs, ", "), aliasedSubquery(query, names)), arrayTypes
+}
+
+// aliasedSubquery names the query's columns explicitly, because unnamed columns such as 1 + 1 only
+// get their _colN names in the result, not inside a subquery.
+func aliasedSubquery(query string, names []string) string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = quoteIdent(name)
+	}
+	return fmt.Sprintf("(%s) AS t(%s)", query, strings.Join(quoted, ", "))
 }
 
 func (s *AthenaSource) columnInfo(ctx context.Context, execID string) ([]types.ColumnInfo, error) {
