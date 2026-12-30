@@ -2,7 +2,6 @@ package applovin
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -297,7 +296,7 @@ func (s *AppLovinSource) readTable(ctx context.Context, req reportRequest, opts 
 
 		if err := s.fetch(ctx, req, schemaCols, opts, results); err != nil {
 			select {
-			case results <- source.RecordBatchResult{Err: err}:
+			case results <- source.RecordBatchResult{Err: httpclient.RedactError(err, s.apiKey)}:
 			case <-ctx.Done():
 			}
 		}
@@ -447,16 +446,16 @@ func (s *AppLovinSource) fetchAPI(ctx context.Context, endpoint string, params m
 	var result map[string]interface{}
 	resp, err := s.client.R(ctx).SetQueryParams(params).SetResult(&result).Get("/" + endpoint)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch %s: %w", endpoint, errors.New(sanitizeError(err, s.apiKey)))
+		return nil, fmt.Errorf("failed to fetch %s: %w", endpoint, err)
 	}
 
 	config.Debug("[APPLOVIN] Response status: %d, body length: %d", resp.StatusCode(), len(resp.String()))
 	if len(resp.String()) < 2000 {
-		config.Debug("[APPLOVIN] Response body: %s", resp.String())
+		config.Debug("[APPLOVIN] Response body: %s", httpclient.Redact(resp.String(), s.apiKey))
 	}
 
 	if resp.StatusCode() >= 400 {
-		return nil, fmt.Errorf("API returned status %d for %s: %s", resp.StatusCode(), endpoint, sanitizeError(errors.New(resp.String()), s.apiKey))
+		return nil, fmt.Errorf("API returned status %d for %s: %s", resp.StatusCode(), endpoint, resp.String())
 	}
 
 	return result, nil
@@ -558,10 +557,6 @@ func isNilPointer(v interface{}) bool {
 		return val == nil
 	}
 	return false
-}
-
-func sanitizeError(err error, apiKey string) string {
-	return strings.ReplaceAll(err.Error(), apiKey, "***")
 }
 
 func excludeColumns(columns []string, exclude map[string]bool) []string {

@@ -1,18 +1,22 @@
 package applovinmax
 
 import (
+	"bytes"
 	"context"
 	"encoding/csv"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/internal/output"
 	httpclient "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/assert"
@@ -502,5 +506,103 @@ func TestIdleTimeoutReader_BackpressureGapDoesNotFire(t *testing.T) {
 	}
 	if fired.Load() {
 		t.Fatal("onIdle fired despite a healthy read after the gap")
+	}
+}
+
+func TestAPIKeyIsNotExposed(t *testing.T) {
+	const apiKey = "secret-key/with+symbols="
+
+	hangUp := func(w http.ResponseWriter) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}
+	reportURL := func(w http.ResponseWriter, r *http.Request, path string) {
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"ad_revenue_report_url": "http://" + r.Host + path + "?" + url.Values{"api_key": {apiKey}}.Encode(),
+		})
+	}
+
+	tests := []struct {
+		name    string
+		handler http.HandlerFunc
+		wantErr string
+	}{
+		{
+			name:    "timeout",
+			handler: func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() },
+			wantErr: "deadline exceeded",
+		},
+		{
+			name:    "connection closed",
+			handler: func(w http.ResponseWriter, _ *http.Request) { hangUp(w) },
+			wantErr: "EOF",
+		},
+		{
+			name: "redirect loop",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, r.URL.String(), http.StatusFound)
+			},
+			wantErr: "redirect",
+		},
+		{
+			name: "key echoed in error body",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "invalid key "+r.URL.Query().Get("api_key"), http.StatusForbidden)
+			},
+			wantErr: "status 403",
+		},
+		{
+			name: "CSV download failure",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/csv" {
+					hangUp(w)
+					return
+				}
+				reportURL(w, r, "/csv")
+			},
+			wantErr: "failed to download CSV",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(tt.handler)
+			defer srv.Close()
+
+			var logs bytes.Buffer
+			stdout, stderr, mode := output.Current()
+			output.Init(&logs, io.Discard, output.ModeText)
+			config.DebugMode = true
+			defer func() {
+				config.DebugMode = false
+				output.Init(stdout, stderr, mode)
+			}()
+
+			s := NewAppLovinMaxSource()
+			require.NoError(t, s.Connect(context.Background(), "applovinmax://?"+url.Values{"api_key": {apiKey}}.Encode()))
+			s.client.Resty().SetBaseURL(srv.URL).SetTimeout(100 * time.Millisecond).
+				SetRetryCount(1).SetRetryWaitTime(time.Millisecond).SetRetryMaxWaitTime(time.Millisecond)
+
+			table, err := s.GetTable(context.Background(), source.TableRequest{Name: "user_ad_revenue:com.example.app"})
+			require.NoError(t, err)
+			day := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+			results, err := table.Read(context.Background(), source.ReadOptions{IntervalStart: &day, IntervalEnd: &day, Parallelism: 1})
+			require.NoError(t, err)
+
+			var readErr error
+			for res := range results {
+				readErr = res.Err
+			}
+			require.ErrorContains(t, readErr, tt.wantErr)
+			require.ErrorContains(t, readErr, "app=com.example.app date=2026-01-02 platform=ios")
+			require.Contains(t, logs.String(), "[HTTP] Request: GET")
+
+			for _, form := range []string{apiKey, url.QueryEscape(apiKey)} {
+				assert.NotContains(t, readErr.Error(), form)
+				assert.NotContains(t, logs.String(), form)
+			}
+		})
 	}
 }
