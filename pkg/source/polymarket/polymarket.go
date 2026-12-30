@@ -16,6 +16,33 @@ const (
 	dataURL  = "https://data-api.polymarket.com"
 )
 
+// The Data API v2 tables keep the URI parameters and column names they had with v1.
+var (
+	dataParams = map[string]string{"market": "condition"}
+	dataCursor = []string{"pagination", "next_cursor"}
+	dataFields = map[string]string{
+		"proxyWallet":     "proxy_wallet",
+		"asset":           "token_id",
+		"conditionId":     "condition_id",
+		"eventSlug":       "event_slug",
+		"outcomeIndex":    "outcome_index",
+		"transactionHash": "transaction_hash",
+	}
+	positionFields = map[string]string{
+		"proxyWallet":  "proxy_wallet",
+		"asset":        "token_id",
+		"conditionId":  "condition_id",
+		"size":         "current_size",
+		"avgPrice":     "avg_price",
+		"currentValue": "current_value",
+		"cashPnl":      "unrealized_pnl",
+		"percentPnl":   "percent_pnl",
+		"realizedPnl":  "realized_pnl",
+	}
+	// Without start, v2 leaves out rows older than three years.
+	fullHistory = map[string]string{"start": "1"}
+)
+
 type Source struct {
 	api *pm.JSONAPISource
 }
@@ -134,30 +161,31 @@ func tables() map[string]pm.TableSpec {
 			IntervalStartParam: "startTs", IntervalEndParam: "endTs",
 		},
 		"trades": {
-			Name: "trades", BaseURL: dataURL, Path: "/trades", ResultPath: nil,
-			QueryParams: []string{"limit", "offset", "takerOnly", "filterType", "filterAmount", "market", "eventId", "user", "side"},
-			Columns:     tradeColumns(), PrimaryKeys: []string{"transactionHash"}, IncrementalKey: "timestamp", Strategy: config.StrategyMerge,
-			Pagination: pm.PaginationOffset, LimitParam: "limit", LimitDefault: 100, LimitMax: 10000, OffsetParam: "offset",
+			Name: "trades", BaseURL: dataURL, Path: "/v2/trades", ResultPath: []string{"data"},
+			QueryParams: []string{"takerOnly", "filterType", "filterAmount", "market", "eventId", "user", "side"},
+			FixedParams: fullHistory, ParamNames: dataParams,
+			Columns: tradeColumns(), FieldNames: dataFields, PrimaryKeys: []string{"transactionHash"}, IncrementalKey: "timestamp", Strategy: config.StrategyMerge,
+			Pagination: pm.PaginationCursor, LimitParam: "limit", LimitDefault: 100, LimitMax: 1000, CursorParam: "cursor", CursorPath: dataCursor,
 		},
 		"positions": {
-			Name: "positions", BaseURL: dataURL, Path: "/positions", ResultPath: nil,
-			QueryParams: []string{"user", "market", "limit", "offset"}, RequiredParams: []string{"user"},
-			Columns:    commonColumns("proxyWallet", "asset", "conditionId", "size", "avgPrice", "currentValue", "cashPnl", "percentPnl", "title", "slug", "outcome"),
-			Pagination: pm.PaginationOffset, LimitParam: "limit", LimitDefault: 100, LimitMax: 10000, OffsetParam: "offset",
+			Name: "positions", BaseURL: dataURL, Path: "/v2/positions", ResultPath: []string{"data"},
+			QueryParams: []string{"user", "market"}, RequiredParams: []string{"user"}, ParamNames: dataParams,
+			Columns: commonColumns("proxyWallet", "asset", "conditionId", "size", "avgPrice", "currentValue", "cashPnl", "percentPnl", "title", "slug", "outcome"), FieldNames: positionFields,
+			Pagination: pm.PaginationCursor, LimitParam: "limit", LimitDefault: 100, LimitMax: 1000, CursorParam: "cursor", CursorPath: dataCursor,
 		},
 		"closed_positions": {
-			Name: "closed_positions", BaseURL: dataURL, Path: "/closed-positions", ResultPath: nil,
-			QueryParams: []string{"user", "market", "limit", "offset"}, RequiredParams: []string{"user"},
-			Columns:    commonColumns("proxyWallet", "asset", "conditionId", "size", "avgPrice", "realizedPnl", "title", "slug", "outcome"),
-			Pagination: pm.PaginationOffset, LimitParam: "limit", LimitDefault: 100, LimitMax: 10000, OffsetParam: "offset",
+			Name: "closed_positions", BaseURL: dataURL, Path: "/v2/positions", ResultPath: []string{"data"},
+			QueryParams: []string{"user", "market"}, RequiredParams: []string{"user"}, FixedParams: map[string]string{"status": "CLOSED"}, ParamNames: dataParams,
+			Columns: commonColumns("proxyWallet", "asset", "conditionId", "size", "avgPrice", "realizedPnl", "title", "slug", "outcome"), FieldNames: positionFields,
+			Pagination: pm.PaginationCursor, LimitParam: "limit", LimitDefault: 100, LimitMax: 1000, CursorParam: "cursor", CursorPath: dataCursor,
 		},
 		"activity": {
-			Name: "activity", BaseURL: dataURL, Path: "/activity", ResultPath: nil,
-			QueryParams: []string{"user", "limit", "offset", "type"}, RequiredParams: []string{"user"},
-			Columns:        commonColumns("proxyWallet", "timestamp", "type", "asset", "conditionId", "size", "price", "title", "slug", "outcome", "transactionHash"),
+			Name: "activity", BaseURL: dataURL, Path: "/v2/activity", ResultPath: []string{"data"},
+			QueryParams: []string{"user", "type"}, RequiredParams: []string{"user"}, FixedParams: fullHistory,
+			Columns: commonColumns("proxyWallet", "timestamp", "type", "asset", "conditionId", "size", "price", "title", "slug", "outcome", "transactionHash"), FieldNames: dataFields,
 			PrimaryKeys:    []string{"transactionHash"},
 			IncrementalKey: "timestamp", Strategy: config.StrategyMerge,
-			Pagination: pm.PaginationOffset, LimitParam: "limit", LimitDefault: 100, LimitMax: 10000, OffsetParam: "offset",
+			Pagination: pm.PaginationCursor, LimitParam: "limit", LimitDefault: 100, LimitMax: 1000, CursorParam: "cursor", CursorPath: dataCursor,
 		},
 	}
 }
