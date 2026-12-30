@@ -72,6 +72,16 @@ func checkDuckDBArrays(t *testing.T, db *sql.DB, from string, columns []duckDBAr
 	}
 }
 
+// nestedElementText is how an element of an inner array loads: JSON strings
+// lose their quotes, other JSON values keep their text.
+func nestedElementText(jsonValue string) string {
+	var s string
+	if json.Unmarshal([]byte(jsonValue), &s) == nil {
+		jsonValue = s
+	}
+	return strings.ReplaceAll(jsonValue, "'", "''")
+}
+
 func TestDuckDBSourceArrayNulls(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
@@ -136,7 +146,7 @@ func TestDuckDBSourceArrayNulls(t *testing.T) {
 				columns = append(columns,
 					duckDBArrayColumn{
 						"nested_list", fmt.Sprintf("[[%s, NULL], NULL, [], [%s]]", a, b), "VARCHAR[][]",
-						fmt.Sprintf("[['%s', NULL], NULL, [], ['%s']]", tt.jsonA, tt.jsonB),
+						fmt.Sprintf("[['%s', NULL], NULL, [], ['%s']]", nestedElementText(tt.jsonA), nestedElementText(tt.jsonB)),
 					},
 					duckDBArrayColumn{"fixed_null", fmt.Sprintf("[%s, NULL, %s]::%s[3]", a, b, tt.elem), "VARCHAR", jsonText(tt.jsonA, "null", tt.jsonB)},
 					duckDBArrayColumn{"fixed_full", fmt.Sprintf("[%s, %s]::%s[2]", a, b, tt.elem), "VARCHAR", jsonText(tt.jsonA, tt.jsonB)},
