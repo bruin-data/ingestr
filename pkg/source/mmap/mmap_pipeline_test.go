@@ -18,6 +18,7 @@ import (
 	_ "github.com/bruin-data/ingestr/pkg/destination/sqlite"
 	"github.com/bruin-data/ingestr/pkg/pipeline"
 	_ "github.com/bruin-data/ingestr/pkg/source/adbc"
+	"github.com/bruin-data/ingestr/pkg/source/duckdb"
 	_ "github.com/bruin-data/ingestr/pkg/source/mmap"
 	"github.com/stretchr/testify/require"
 )
@@ -331,6 +332,8 @@ func requireDuckDBEpochsMatch(t *testing.T, ctx context.Context, path, table str
 
 func TestMMapEmptyFileKeepsExistingColumns(t *testing.T) {
 	t.Parallel()
+
+	require.NoError(t, (&duckdb.Dialect{}).EnsureDriver(t.Context()))
 
 	for _, strategy := range []config.IncrementalStrategy{config.StrategyMerge, config.StrategyAppend, config.StrategyDeleteInsert} {
 		t.Run(string(strategy), func(t *testing.T) {
