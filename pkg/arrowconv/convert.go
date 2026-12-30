@@ -911,16 +911,16 @@ func appendListValue(b *array.ListBuilder, val interface{}) {
 			continue
 		}
 		if eb, ok := vb.(*array.ExtensionBuilder); ok && eb.Type().(arrow.ExtensionType).ExtensionName() == schema.UnknownExtensionName {
-			appendUnknownListElement(eb.StorageBuilder().(*array.StringBuilder), elem)
+			AppendUnknownListElement(eb.StorageBuilder().(*array.StringBuilder), elem)
 			continue
 		}
 		AppendValue(vb, elem)
 	}
 }
 
-// appendUnknownListElement stores list elements of unknown type as text: values that
+// AppendUnknownListElement stores list elements of unknown type as text: values that
 // encode to a JSON string (strings, timestamps) lose their quotes, others stay JSON.
-func appendUnknownListElement(b *array.StringBuilder, val interface{}) {
+func AppendUnknownListElement(b *array.StringBuilder, val interface{}) {
 	if s, ok := val.(string); ok {
 		b.Append(s)
 		return

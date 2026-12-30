@@ -20,6 +20,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/bruin-data/ingestr/internal/arrowutil"
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
 	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/schema"
@@ -431,7 +432,7 @@ func castVariableListToList(ctx context.Context, values array.VarLenListLike, ta
 	var total int64
 	nullCount := 0
 	items := values.ListValues()
-	if ext, ok := items.(array.ExtensionArray); ok && isUnknownType(items.DataType()) {
+	if ext, ok := items.(array.ExtensionArray); ok && isUnknownType(items.DataType()) && !isJSONType(target.Elem()) {
 		items = ext.Storage()
 	}
 	for i := 0; i < values.Len(); i++ {
@@ -466,7 +467,12 @@ func castVariableListToList(ctx context.Context, values array.VarLenListLike, ta
 		}
 	}
 	defer flattened.Release()
-	castedValues, err := castArrayToType(ctx, flattened, target.Elem(), safe)
+	var castedValues arrow.Array
+	if isUnknownType(target.Elem()) && isScalarListElement(flattened.DataType()) {
+		castedValues = castListElementsToUnknown(flattened, target.Elem())
+	} else {
+		castedValues, err = castArrayToType(ctx, flattened, target.Elem(), safe)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to cast list values from %s to %s: %w", flattened.DataType(), target.Elem(), err)
 	}
@@ -479,6 +485,36 @@ func castVariableListToList(ctx context.Context, values array.VarLenListLike, ta
 	data := array.NewData(target, values.Len(), []*memory.Buffer{validityBuffer, offsetBuffer}, []arrow.ArrayData{castedValues.Data()}, nullCount, 0)
 	defer data.Release()
 	return array.NewListData(data), nil
+}
+
+func isScalarListElement(dt arrow.DataType) bool {
+	switch dt.ID() {
+	case arrow.BOOL, arrow.INT8, arrow.INT16, arrow.INT32, arrow.INT64,
+		arrow.UINT8, arrow.UINT16, arrow.UINT32, arrow.UINT64, arrow.FLOAT32, arrow.FLOAT64,
+		arrow.DECIMAL128, arrow.DECIMAL256, arrow.STRING, arrow.LARGE_STRING,
+		arrow.BINARY, arrow.LARGE_BINARY, arrow.DATE32, arrow.DATE64, arrow.TIME64, arrow.TIMESTAMP:
+		return true
+	}
+	return false
+}
+
+// castListElementsToUnknown stores list elements as text, the same way sources
+// append them, so every element of a list<unknown> has one encoding.
+func castListElementsToUnknown(arr arrow.Array, target arrow.DataType) arrow.Array {
+	builder := array.NewExtensionBuilder(memory.DefaultAllocator, target.(arrow.ExtensionType))
+	defer builder.Release()
+	storage := builder.StorageBuilder().(*array.StringBuilder)
+	for i := 0; i < arr.Len(); i++ {
+		switch {
+		case arr.IsNull(i):
+			builder.AppendNull()
+		case arrowconv.IsNumeric(arr.DataType()) || arrow.IsDecimal(arr.DataType().ID()) || arr.DataType().ID() == arrow.BOOL:
+			storage.Append(arr.ValueStr(i))
+		default:
+			arrowconv.AppendUnknownListElement(storage, arrowutil.Value(arr, i))
+		}
+	}
+	return builder.NewArray()
 }
 
 func normalizeArrayOffset(arr arrow.Array) (arrow.Array, bool, error) {

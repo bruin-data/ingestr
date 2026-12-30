@@ -1109,6 +1109,55 @@ func TestNestedArrayStringsLoadWithoutJSONQuotes(t *testing.T) {
 	}
 }
 
+func TestNestedArrayCastsKeepValues(t *testing.T) {
+	nestedType := schema.DataTypeToArrowType(schema.Column{DataType: schema.TypeArray, ArrayType: schema.TypeArray})
+	cast := func(arr arrow.Array, target arrow.DataType) string {
+		t.Helper()
+		record := array.NewRecordBatch(arrow.NewSchema([]arrow.Field{{Name: "v", Type: arr.DataType(), Nullable: true}}, nil), []arrow.Array{arr}, int64(arr.Len()))
+		defer record.Release()
+		casted, err := CastRecordToSchema(record, arrow.NewSchema([]arrow.Field{{Name: "v", Type: target, Nullable: true}}, nil), true)
+		require.NoError(t, err)
+		defer casted.Release()
+		return casted.Column(0).(*array.List).ListValues().(*array.List).ListValues().String()
+	}
+	castNested := func(arr arrow.Array) arrow.Array {
+		record := array.NewRecordBatch(arrow.NewSchema([]arrow.Field{{Name: "v", Type: arr.DataType(), Nullable: true}}, nil), []arrow.Array{arr}, int64(arr.Len()))
+		defer record.Release()
+		casted, err := CastRecordToSchema(record, arrow.NewSchema([]arrow.Field{{Name: "v", Type: nestedType, Nullable: true}}, nil), true)
+		require.NoError(t, err)
+		col := casted.Column(0)
+		col.Retain()
+		casted.Release()
+		return col
+	}
+
+	strs := array.NewBuilder(memory.DefaultAllocator, arrow.ListOf(arrow.ListOf(arrow.BinaryTypes.String)))
+	defer strs.Release()
+	require.NoError(t, strs.AppendValueFromString(`[["a", "1", null]]`))
+	native := strs.NewArray()
+	defer native.Release()
+	fromStrings := castNested(native)
+	defer fromStrings.Release()
+	assert.Equal(t, `(extension<unknown>)["a" "1" (null)]`, fromStrings.(*array.List).ListValues().(*array.List).ListValues().String())
+	assert.Equal(t, `["a" "1" (null)]`, cast(fromStrings, arrow.ListOf(arrow.ListOf(arrow.BinaryTypes.String))))
+
+	ints := array.NewBuilder(memory.DefaultAllocator, arrow.ListOf(arrow.ListOf(arrow.PrimitiveTypes.Int64)))
+	defer ints.Release()
+	require.NoError(t, ints.AppendValueFromString(`[[1, -2]]`))
+	nativeInts := ints.NewArray()
+	defer nativeInts.Release()
+	fromInts := castNested(nativeInts)
+	defer fromInts.Release()
+	assert.Equal(t, `[1 -2]`, cast(fromInts, arrow.ListOf(arrow.ListOf(arrow.PrimitiveTypes.Int64))))
+
+	appended := array.NewBuilder(memory.DefaultAllocator, nestedType)
+	defer appended.Release()
+	arrowconv.AppendValue(appended, []any{[]any{int64(1), "x"}})
+	mixed := appended.NewArray()
+	defer mixed.Release()
+	assert.Equal(t, `(extension<json>)["1" "\"x\""]`, cast(mixed, arrow.ListOf(arrow.ListOf(schema.JSONArrowType))))
+}
+
 func TestCastRecordToSchema_RejectsDuplicateArrowMapKeys(t *testing.T) {
 	builder := array.NewMapBuilder(memory.DefaultAllocator, arrow.BinaryTypes.String, arrow.PrimitiveTypes.Int64, false)
 	keys := builder.KeyBuilder().(*array.StringBuilder)
