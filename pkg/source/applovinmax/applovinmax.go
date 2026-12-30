@@ -201,7 +201,7 @@ func (s *AppLovinMaxSource) read(ctx context.Context, opts source.ReadOptions) (
 		defer close(results)
 		if err := s.readUserAdRevenue(ctx, opts, results); err != nil {
 			select {
-			case results <- source.RecordBatchResult{Err: err}:
+			case results <- source.RecordBatchResult{Err: httpclient.RedactError(err, s.apiKey)}:
 			case <-ctx.Done():
 			}
 		}

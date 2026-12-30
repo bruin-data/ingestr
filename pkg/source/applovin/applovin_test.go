@@ -1,8 +1,10 @@
 package applovin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/internal/output"
 	httpclient "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/assert"
@@ -496,4 +499,58 @@ func TestTableFiltersForwardedToAPI(t *testing.T) {
 	assert.Equal(t, "com.a.app,com.b.app", gotQuery.Get("filter_campaign_package_name"))
 	assert.Equal(t, "advertiser", gotQuery.Get("report_type"))
 	assert.Equal(t, "2024-01-01", gotQuery.Get("start"))
+}
+
+func TestAPIKeyIsNotExposed(t *testing.T) {
+	const apiKey = "secret-key/with+symbols="
+
+	tests := []struct {
+		name    string
+		handler http.HandlerFunc
+		wantErr string
+	}{
+		{
+			name:    "timeout",
+			handler: func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() },
+			wantErr: "deadline exceeded",
+		},
+		{
+			name: "key echoed in error body",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "invalid key "+r.URL.Query().Get("api_key"), http.StatusForbidden)
+			},
+			wantErr: "status 403",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(tt.handler)
+			defer srv.Close()
+
+			var logs bytes.Buffer
+			stdout, stderr, mode := output.Current()
+			output.Init(&logs, io.Discard, output.ModeText)
+			config.DebugMode = true
+			defer func() {
+				config.DebugMode = false
+				output.Init(stdout, stderr, mode)
+			}()
+
+			s := NewAppLovinSource()
+			require.NoError(t, s.Connect(context.Background(), "applovin://?"+url.Values{"api_key": {apiKey}}.Encode()))
+			s.client.Resty().SetBaseURL(srv.URL).SetTimeout(100 * time.Millisecond).
+				SetRetryCount(1).SetRetryWaitTime(time.Millisecond).SetRetryMaxWaitTime(time.Millisecond)
+
+			day := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+			_, err := readAll(t, s, "publisher-report", day, day, 0)
+			require.ErrorContains(t, err, tt.wantErr)
+			require.Contains(t, logs.String(), "[HTTP] Request: GET")
+
+			for _, form := range []string{apiKey, url.QueryEscape(apiKey)} {
+				assert.NotContains(t, err.Error(), form)
+				assert.NotContains(t, logs.String(), form)
+			}
+		})
+	}
 }
