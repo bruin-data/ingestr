@@ -510,6 +510,9 @@ func castListElementsToUnknown(arr arrow.Array, target arrow.DataType) arrow.Arr
 			builder.AppendNull()
 		case arrowconv.IsNumeric(arr.DataType()) || arrow.IsDecimal(arr.DataType().ID()) || arr.DataType().ID() == arrow.BOOL:
 			storage.Append(arr.ValueStr(i))
+		case arr.DataType().ID() == arrow.TIMESTAMP:
+			unit := arr.DataType().(*arrow.TimestampType).Unit
+			arrowconv.AppendUnknownListElement(storage, arr.(*array.Timestamp).Value(i).ToTime(unit))
 		default:
 			arrowconv.AppendUnknownListElement(storage, arrowutil.Value(arr, i))
 		}

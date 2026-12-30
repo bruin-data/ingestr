@@ -1150,6 +1150,18 @@ func TestNestedArrayCastsKeepValues(t *testing.T) {
 	defer fromInts.Release()
 	assert.Equal(t, `[1 -2]`, cast(fromInts, arrow.ListOf(arrow.ListOf(arrow.PrimitiveTypes.Int64))))
 
+	nanos := array.NewListBuilder(memory.DefaultAllocator, arrow.ListOf(&arrow.TimestampType{Unit: arrow.Nanosecond}))
+	defer nanos.Release()
+	nanos.Append(true)
+	inner := nanos.ValueBuilder().(*array.ListBuilder)
+	inner.Append(true)
+	inner.ValueBuilder().(*array.TimestampBuilder).Append(1_000_000_001)
+	nativeNanos := nanos.NewArray()
+	defer nativeNanos.Release()
+	fromNanos := castNested(nativeNanos)
+	defer fromNanos.Release()
+	assert.Equal(t, `(extension<unknown>)["1970-01-01T00:00:01.000000001Z"]`, fromNanos.(*array.List).ListValues().(*array.List).ListValues().String())
+
 	appended := array.NewBuilder(memory.DefaultAllocator, nestedType)
 	defer appended.Release()
 	arrowconv.AppendValue(appended, []any{[]any{int64(1), "x"}})
