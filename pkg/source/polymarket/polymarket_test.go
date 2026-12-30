@@ -56,6 +56,13 @@ func TestDataAPITables(t *testing.T) {
 			row:     event,
 			want:    map[string]interface{}{"asset": "123", "type": "TRADE", "transactionHash": "0x1"},
 		},
+		{
+			table:   "price_history",
+			params:  url.Values{"market": {"123"}, "interval": {"1d"}, "bucket_seconds": {"3600"}},
+			request: "/v2/prices-history?bucket_seconds=3600&interval=1d&token_id=123",
+			row:     `{"timestamp":1798640892,"price":0.4,"resolution_seconds":3600}`,
+			want:    map[string]interface{}{"t": 1798640892.0, "p": 0.4},
+		},
 	}
 
 	for _, tt := range tests {
@@ -100,5 +107,20 @@ func TestDataAPITables(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestFidelityIsSentInSeconds(t *testing.T) {
+	s := NewSource()
+	if err := s.Connect(context.Background(), "polymarket://?market=123&fidelity=60"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer func() { _ = s.Close(context.Background()) }()
+
+	if got := s.api.Params.Get("bucket_seconds"); got != "3600" {
+		t.Errorf("bucket_seconds = %q, want 3600", got)
+	}
+	if err := NewSource().Connect(context.Background(), "polymarket://?fidelity=1h"); err == nil {
+		t.Error("expected an error for a fidelity that is not a number")
 	}
 }

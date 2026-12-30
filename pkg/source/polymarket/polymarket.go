@@ -2,6 +2,8 @@ package polymarket
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 
 	"github.com/bruin-data/ingestr/internal/config"
 	ingestrhttp "github.com/bruin-data/ingestr/pkg/http"
@@ -63,6 +65,13 @@ func (s *Source) Connect(ctx context.Context, uri string) error {
 	params, err := pm.ParseURI(uri, "polymarket")
 	if err != nil {
 		return err
+	}
+	if fidelity := params.Get("fidelity"); fidelity != "" {
+		minutes, err := strconv.Atoi(fidelity)
+		if err != nil {
+			return fmt.Errorf("invalid fidelity %q: must be a number of minutes", fidelity)
+		}
+		params.Set("bucket_seconds", strconv.Itoa(minutes*60))
 	}
 
 	s.api = &pm.JSONAPISource{
@@ -153,12 +162,14 @@ func tables() map[string]pm.TableSpec {
 			Columns: commonColumns("price", "side"), Strategy: config.StrategyReplace,
 		},
 		"price_history": {
-			Name: "price_history", BaseURL: clobURL, Path: "/prices-history", ResultPath: []string{"history"},
-			QueryParams: []string{"market", "interval", "fidelity"}, RequiredParams: []string{"market"},
+			Name: "price_history", BaseURL: dataURL, Path: "/v2/prices-history", ResultPath: []string{"data"},
+			QueryParams: []string{"market", "interval", "bucket_seconds"}, RequiredParams: []string{"market"}, ParamNames: map[string]string{"market": "token_id"},
 			Columns:        []schema.Column{{Name: "t", DataType: schema.TypeTimestampTZ, Nullable: true}, {Name: "p", DataType: schema.TypeFloat64, Nullable: true}, rawColumn()},
+			FieldNames:     map[string]string{"t": "timestamp", "p": "price"},
 			PrimaryKeys:    []string{"t"},
 			IncrementalKey: "t", Strategy: config.StrategyMerge,
-			IntervalStartParam: "startTs", IntervalEndParam: "endTs",
+			Pagination: pm.PaginationCursor, CursorParam: "cursor", CursorPath: dataCursor,
+			IntervalStartParam: "start", IntervalEndParam: "end",
 		},
 		"trades": {
 			Name: "trades", BaseURL: dataURL, Path: "/v2/trades", ResultPath: []string{"data"},
