@@ -505,6 +505,7 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 	}
 	display.PrintSummary(&preFetchConfig)
 
+	warnStrategyOverride(p.config, preFetchStrategy)
 	if shouldWarnCDCStrategy(p.config, preFetchStrategy) {
 		output.Warnf("Warning: change data source is using %q strategy instead of %q; delete and update operations may not be properly reflected in the destination\n", preFetchStrategy, config.StrategyMerge)
 	}
@@ -1833,6 +1834,7 @@ func (p *Pipeline) runMultiTable(ctx context.Context, src source.MultiTableSourc
 		}
 	}
 
+	warnStrategyOverride(p.config, resolvedStrategy)
 	if shouldWarnCDCStrategy(p.config, resolvedStrategy) {
 		output.Warnf("Warning: change data source is using %q strategy instead of %q; delete and update operations may not be properly reflected in the destination\n", resolvedStrategy, config.StrategyMerge)
 	}
@@ -3075,6 +3077,15 @@ func hasIgnoredDestSchema(cfg *config.IngestConfig) bool {
 // a non-merge strategy with a CDC source.
 func shouldWarnCDCStrategy(cfg *config.IngestConfig, resolvedStrategy config.IncrementalStrategy) bool {
 	return isManagedChangeSource(cfg.SourceURI) && !cfg.FullRefresh && resolvedStrategy != config.StrategyMerge
+}
+
+// warnStrategyOverride tells the user when the source replaced the strategy they
+// asked for. A full refresh is the user's own choice of replace, so it is silent.
+func warnStrategyOverride(cfg *config.IngestConfig, resolvedStrategy config.IncrementalStrategy) {
+	if !cfg.IncrementalStrategyExplicit || cfg.IncrementalStrategy == "" || cfg.IncrementalStrategy == resolvedStrategy || (cfg.FullRefresh && !cfg.Stream) {
+		return
+	}
+	output.Warnf("Warning: this source chooses its own incremental strategy: using %q instead of the requested %q\n", resolvedStrategy, cfg.IncrementalStrategy)
 }
 
 func resolveStrategy(cfg *config.IngestConfig, src source.Source, table source.SourceTable) config.IncrementalStrategy {

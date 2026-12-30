@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -3018,6 +3019,108 @@ func TestResolveStrategyStreamingAndCDC(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, resolveStrategy(&tc.cfg, tc.src, &mockSourceTable{pks: tc.pks}))
+		})
+	}
+}
+
+type mergeOnlySource struct{ connHoldingSource }
+
+func (s *mergeOnlySource) HandlesIncrementality() bool { return true }
+func (s *mergeOnlySource) GetTable(context.Context, source.TableRequest) (source.SourceTable, error) {
+	return &mergeOnlyTable{s.table}, nil
+}
+
+type mergeOnlyTable struct{ *connHoldingTable }
+
+func (*mergeOnlyTable) Strategy() config.IncrementalStrategy { return config.StrategyMerge }
+
+func TestRunWarnsWhenSourceOverridesStrategy(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		requested   config.IncrementalStrategy
+		explicit    bool
+		fullRefresh bool
+		userDecides bool
+		wantUsed    config.IncrementalStrategy
+		wantWarning bool
+	}{
+		{name: "source overrides request", requested: config.StrategyDeleteInsert, explicit: true, wantUsed: config.StrategyMerge, wantWarning: true},
+		{name: "explicit replace is still a request", requested: config.StrategyReplace, explicit: true, wantUsed: config.StrategyMerge, wantWarning: true},
+		{name: "default replace is not a request", requested: config.StrategyReplace, wantUsed: config.StrategyMerge},
+		{name: "request matches source", requested: config.StrategyMerge, explicit: true, wantUsed: config.StrategyMerge},
+		{name: "full refresh is the user's choice", requested: config.StrategyDeleteInsert, explicit: true, fullRefresh: true, wantUsed: config.StrategyReplace},
+		{name: "source honours request", requested: config.StrategyAppend, explicit: true, userDecides: true, wantUsed: config.StrategyAppend},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			base := connHoldingSource{table: &connHoldingTable{
+				tableSchema: &schema.TableSchema{
+					Name: "items",
+					Columns: []schema.Column{
+						{Name: "id", DataType: schema.TypeInt64},
+						{Name: "name", DataType: schema.TypeString, Nullable: true},
+					},
+					PrimaryKeys: []string{"id"},
+				},
+				batches: 1,
+				rowsPer: 1,
+				alloc:   memory.NewCheckedAllocator(memory.NewGoAllocator()),
+			}}
+			internalregistry.RegisterSource([]string{"strategyoverride"}, func() any {
+				if tt.userDecides {
+					return &base
+				}
+				return &mergeOnlySource{base}
+			})
+			out := captureWarnings(t)
+
+			cfg := config.DefaultConfig()
+			cfg.SourceURI = "strategyoverride://source"
+			cfg.SourceTable = "items"
+			cfg.DestURI = "sqlite:///" + filepath.Join(t.TempDir(), "dest.db")
+			cfg.DestTable = "items"
+			cfg.IncrementalStrategy = tt.requested
+			cfg.IncrementalStrategyExplicit = tt.explicit
+			cfg.FullRefresh = tt.fullRefresh
+			require.NoError(t, New(cfg).Run(t.Context()))
+
+			require.Regexp(t, `Incremental Strategy:\S* `+regexp.QuoteMeta(string(tt.wantUsed))+`\n`, out.String())
+			if tt.wantWarning {
+				require.Contains(t, out.String(), fmt.Sprintf("using %q instead of the requested %q", tt.wantUsed, tt.requested))
+			} else {
+				require.NotContains(t, out.String(), "instead of the requested")
+			}
+		})
+	}
+}
+
+func TestRunMultiTableWarnsWhenCDCOverridesStrategy(t *testing.T) {
+	oldSource, err := internalregistry.Default.GetSourceConstructor("mongodb+cdc")
+	require.NoError(t, err)
+	defer internalregistry.Default.RegisterSource([]string{"mongodb+cdc"}, oldSource)
+	internalregistry.Default.RegisterSource([]string{"mongodb+cdc"}, func() any {
+		return &staticMultiTableSource{tables: []source.SourceTableInfo{{
+			Name:        "items",
+			Schema:      &schema.TableSchema{Name: "items", Columns: []schema.Column{{Name: "id", DataType: schema.TypeInt64}}},
+			PrimaryKeys: []string{"id"},
+		}}}
+	})
+
+	for _, explicit := range []bool{true, false} {
+		t.Run(fmt.Sprintf("explicit=%t", explicit), func(t *testing.T) {
+			out := captureWarnings(t)
+			cfg := config.DefaultConfig()
+			cfg.SourceURI = "mongodb+cdc://source/db"
+			cfg.DestURI = "sqlite:///" + filepath.Join(t.TempDir(), "dest.db")
+			cfg.IncrementalStrategy = config.StrategyReplace
+			cfg.IncrementalStrategyExplicit = explicit
+			require.ErrorContains(t, New(cfg).Run(t.Context()), "ReadAll must not run")
+
+			require.Regexp(t, `Incremental Strategy:\S* merge\n`, out.String())
+			if explicit {
+				require.Contains(t, out.String(), `using "merge" instead of the requested "replace"`)
+			} else {
+				require.NotContains(t, out.String(), "instead of the requested")
+			}
 		})
 	}
 }

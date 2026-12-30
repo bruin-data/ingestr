@@ -16,7 +16,7 @@ Before you use incremental loading, you should understand 3 important keys:
   - `delete+insert`: delete existing destination rows inside the incremental-key interval and then insert the staged rows.
   - `scd2`: keep historical versions of rows using Slowly Changing Dimension Type 2 columns.
 
-Not every strategy is available for every source and destination. Some sources handle incrementality internally and may choose their own strategy or incremental key, and destinations only support the strategies they can execute safely.
+Not every strategy is available for every source and destination. Some sources handle incrementality internally and may choose their own strategy or incremental key, and destinations only support the strategies they can execute safely. If you request a strategy and the source uses a different one, ingestr prints a warning that names both.
 
 ## Replace
 Replace is the default strategy, and it simply replaces the entire destination table with the source table.
