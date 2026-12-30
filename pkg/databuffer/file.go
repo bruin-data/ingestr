@@ -20,7 +20,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
-	"github.com/bruin-data/ingestr/internal/arrowutil"
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
 	"github.com/bruin-data/ingestr/pkg/numericguard"
 	"github.com/bruin-data/ingestr/pkg/schema"
@@ -467,14 +466,12 @@ func castVariableListToList(ctx context.Context, values array.VarLenListLike, ta
 		}
 	}
 	defer flattened.Release()
-	var castedValues arrow.Array
-	if isUnknownType(target.Elem()) && isScalarListElement(flattened.DataType()) {
-		castedValues = castListElementsToUnknown(flattened, target.Elem())
-	} else {
-		castedValues, err = castArrayToType(ctx, flattened, target.Elem(), safe)
-	}
+	castedValues, err := castArrayToType(ctx, flattened, target.Elem(), safe)
 	if err != nil {
 		return nil, fmt.Errorf("failed to cast list values from %s to %s: %w", flattened.DataType(), target.Elem(), err)
+	}
+	if isUnknownType(target.Elem()) && !isUnknownType(flattened.DataType()) {
+		castedValues = unquoteUnknownStrings(castedValues)
 	}
 	defer castedValues.Release()
 
@@ -487,35 +484,25 @@ func castVariableListToList(ctx context.Context, values array.VarLenListLike, ta
 	return array.NewListData(data), nil
 }
 
-func isScalarListElement(dt arrow.DataType) bool {
-	switch dt.ID() {
-	case arrow.BOOL, arrow.INT8, arrow.INT16, arrow.INT32, arrow.INT64,
-		arrow.UINT8, arrow.UINT16, arrow.UINT32, arrow.UINT64, arrow.FLOAT32, arrow.FLOAT64,
-		arrow.DECIMAL128, arrow.DECIMAL256, arrow.STRING, arrow.LARGE_STRING,
-		arrow.BINARY, arrow.LARGE_BINARY, arrow.DATE32, arrow.DATE64, arrow.TIME64, arrow.TIMESTAMP:
-		return true
-	}
-	return false
-}
-
-// castListElementsToUnknown stores list elements as text, the same way sources
-// append them, so every element of a list<unknown> has one encoding.
-func castListElementsToUnknown(arr arrow.Array, target arrow.DataType) arrow.Array {
-	builder := array.NewExtensionBuilder(memory.DefaultAllocator, target.(arrow.ExtensionType))
+// unquoteUnknownStrings stores JSON string values of a list<unknown> as plain text,
+// the same way sources append them, so every element has one encoding.
+func unquoteUnknownStrings(arr arrow.Array) arrow.Array {
+	defer arr.Release()
+	storage := arr.(array.ExtensionArray).Storage()
+	builder := array.NewExtensionBuilder(memory.DefaultAllocator, arr.DataType().(arrow.ExtensionType))
 	defer builder.Release()
-	storage := builder.StorageBuilder().(*array.StringBuilder)
+	text := builder.StorageBuilder().(*array.StringBuilder)
 	for i := 0; i < arr.Len(); i++ {
-		switch {
-		case arr.IsNull(i):
+		if arr.IsNull(i) {
 			builder.AppendNull()
-		case arrowconv.IsNumeric(arr.DataType()) || arrow.IsDecimal(arr.DataType().ID()) || arr.DataType().ID() == arrow.BOOL:
-			storage.Append(arr.ValueStr(i))
-		case arr.DataType().ID() == arrow.TIMESTAMP:
-			unit := arr.DataType().(*arrow.TimestampType).Unit
-			arrowconv.AppendUnknownListElement(storage, arr.(*array.Timestamp).Value(i).ToTime(unit))
-		default:
-			arrowconv.AppendUnknownListElement(storage, arrowutil.Value(arr, i))
+			continue
 		}
+		raw, _ := schemainfer.StringValueAt(storage, i)
+		var s string
+		if strings.HasPrefix(raw, `"`) && json.Unmarshal([]byte(raw), &s) == nil {
+			raw = s
+		}
+		text.Append(raw)
 	}
 	return builder.NewArray()
 }
