@@ -927,7 +927,16 @@ func (d *BigQueryDestination) PrepareTable(ctx context.Context, opts destination
 			tableSchema = makeNonPKColumnsNullable(opts.Schema, cdcKeyColumns)
 		}
 		tableSchema = d.normalizeSchemaForLoadMethod(tableSchema, requiredColumns)
-		metadata := BuildTableMetadata(tableSchema, opts.PrimaryKeys, d.effectiveLocation(), opts.PartitionBy, opts.ClusterBy, opts.ExpiresAfter)
+		partitionBy := opts.PartitionBy
+		if err := validatePartitionColumnType(resolveTarget, partitionBy, tableSchema); err != nil {
+			// Only a staging table that is swapped in (TargetTable set) passes its partitioning on.
+			// Others can go without, so a target created with another column type keeps loading.
+			if opts.TargetTable != "" {
+				return err
+			}
+			partitionBy = ""
+		}
+		metadata := BuildTableMetadata(tableSchema, opts.PrimaryKeys, d.effectiveLocation(), partitionBy, opts.ClusterBy, opts.ExpiresAfter)
 		errCh := make(chan error, 1)
 		d.setPendingTableErr(tableKey, errCh)
 		go func() {
@@ -1013,6 +1022,9 @@ func (d *BigQueryDestination) PrepareTable(ctx context.Context, opts destination
 		tableSchema = makeNonPKColumnsNullable(opts.Schema, cdcKeyColumns)
 	}
 	tableSchema = d.normalizeSchemaForLoadMethod(tableSchema, requiredColumns)
+	if err := validatePartitionColumnType(resolveTarget, opts.PartitionBy, tableSchema); err != nil {
+		return err
+	}
 	metadata := BuildTableMetadata(tableSchema, opts.PrimaryKeys, d.effectiveLocation(), opts.PartitionBy, opts.ClusterBy, opts.ExpiresAfter)
 
 	config.Debug("[DEST] Creating table: %s", opts.Table)

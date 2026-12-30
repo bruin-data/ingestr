@@ -801,7 +801,7 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 	// Build the evolution plan but do NOT apply it here. Strategies decide when to apply.
 	var evolutionPlan *schemaevolution.EvolutionPlan
 	if resolvedStrategy != config.StrategyReplace || usesInPlaceReplace(resolvedStrategy, p.config.DestURI) {
-		evolutionPlan, err = p.evolveSchemaIfNeeded(ctx, p.config.DestTable, destSchema, resolvedStrategy)
+		evolutionPlan, err = p.evolveSchemaIfNeeded(ctx, p.config.DestTable, destSchema, resolvedStrategy, isEmptyTable(table))
 		if err != nil {
 			return fmt.Errorf("schema evolution failed: %w", err)
 		}
@@ -1995,7 +1995,7 @@ func (p *Pipeline) runMultiTable(ctx context.Context, src source.MultiTableSourc
 	if resolvedStrategy != config.StrategyReplace {
 		evolutionPlans = make(map[string]*schemaevolution.EvolutionPlan)
 		for _, table := range tables {
-			plan, err := p.evolveSchemaIfNeeded(ctx, tableDestNames[table.Name], table.Schema, resolvedStrategy)
+			plan, err := p.evolveSchemaIfNeeded(ctx, tableDestNames[table.Name], table.Schema, resolvedStrategy, false)
 			if err != nil {
 				return fmt.Errorf("schema evolution failed for table %s: %w", table.Name, err)
 			}
@@ -2166,7 +2166,8 @@ func multiTableDestinationNames(tables []source.SourceTableInfo, maxLen int, nam
 
 // evolveSchemaIfNeeded inspects the destination's current schema and builds an
 // EvolutionPlan describing how it should change to accommodate sourceSchema.
-func (p *Pipeline) evolveSchemaIfNeeded(ctx context.Context, destTable string, sourceSchema *schema.TableSchema, strategy config.IncrementalStrategy) (*schemaevolution.EvolutionPlan, error) {
+// A load without rows only adds missing columns.
+func (p *Pipeline) evolveSchemaIfNeeded(ctx context.Context, destTable string, sourceSchema *schema.TableSchema, strategy config.IncrementalStrategy, noRows bool) (*schemaevolution.EvolutionPlan, error) {
 	// Get destination table schema (nil if table doesn't exist)
 	destSchema, err := p.dest.GetTableSchema(ctx, destTable)
 	if err != nil {
@@ -2217,6 +2218,10 @@ func (p *Pipeline) evolveSchemaIfNeeded(ctx context.Context, destTable string, s
 	compareSource, err := destination.WithoutGeneratedColumns(ctx, p.dest, destTable, sourceSchema)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get generated columns: %w", err)
+	}
+	if noRows {
+		compareSource = keepExistingColumns(compareSource, comparisonDestSchema)
+		opts.Overrides = nil
 	}
 	comparison, err := schemaevolution.Compare(destination.DestinationTableSchema(compareSource), comparisonDestSchema, opts)
 	if err != nil {
@@ -2347,6 +2352,23 @@ func (p *Pipeline) evolveSchemaIfNeeded(ctx context.Context, destTable string, s
 	}
 	config.Debug("[SCHEMA EVOLUTION] Built plan with %d changes (deferred apply)", len(p.filteredSchemaComparison.Changes))
 	return plan, nil
+}
+
+func isEmptyTable(table source.SourceTable) bool {
+	et, ok := table.(source.EmptyTable)
+	return ok && et.IsEmpty()
+}
+
+// keepExistingColumns returns the destination's columns plus the source columns it lacks.
+func keepExistingColumns(sourceSchema, destSchema *schema.TableSchema) *schema.TableSchema {
+	merged := *sourceSchema
+	merged.Columns = slices.Clone(destSchema.Columns)
+	for _, col := range sourceSchema.Columns {
+		if !slices.ContainsFunc(destSchema.Columns, func(c schema.Column) bool { return strings.EqualFold(c.Name, col.Name) }) {
+			merged.Columns = append(merged.Columns, col)
+		}
+	}
+	return &merged
 }
 
 func buildFinalSchema(destinationSchema, sourceSchema *schema.TableSchema, comparison *schemaevolution.SchemaComparison) *schema.TableSchema {

@@ -328,3 +328,72 @@ func requireDuckDBEpochsMatch(t *testing.T, ctx context.Context, path, table str
 	`, table)).Scan(&mismatches))
 	require.Zero(t, mismatches)
 }
+
+func TestMMapEmptyFileKeepsExistingColumns(t *testing.T) {
+	t.Parallel()
+
+	for _, strategy := range []config.IncrementalStrategy{config.StrategyMerge, config.StrategyAppend, config.StrategyDeleteInsert} {
+		t.Run(string(strategy), func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			dir := t.TempDir()
+			sourcePath := filepath.Join(dir, "empty.arrow")
+			destPath := filepath.Join(dir, "empty.duckdb")
+
+			f, err := os.Create(sourcePath)
+			require.NoError(t, err)
+			w, err := ipc.NewFileWriter(f, ipc.WithSchema(arrow.NewSchema([]arrow.Field{
+				{Name: "day", Type: arrow.FixedWidthTypes.Date32, Nullable: true},
+				{Name: "amount", Type: &arrow.Decimal128Type{Precision: 38, Scale: 9}, Nullable: true},
+				{Name: "added", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+			}, nil)))
+			require.NoError(t, err)
+			require.NoError(t, w.Close())
+
+			db, err := sql.Open("adbc_generic", fmt.Sprintf("driver=duckdb;path=%s", destPath))
+			require.NoError(t, err)
+			for _, stmt := range []string{
+				`CREATE SCHEMA raw`,
+				`CREATE TABLE raw.events (day VARCHAR PRIMARY KEY, amount DOUBLE, required INTEGER NOT NULL)`,
+				`INSERT INTO raw.events VALUES ('2025-06-01', 1.5, 7)`,
+			} {
+				_, err = db.ExecContext(ctx, stmt)
+				require.NoError(t, err)
+			}
+			require.NoError(t, db.Close())
+
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			end := start.Add(24 * time.Hour)
+			cfg := config.DefaultConfig()
+			cfg.SourceURI = "mmap://" + sourcePath
+			cfg.SourceTable = "asset_data"
+			cfg.DestURI = "duckdb://" + destPath
+			cfg.DestTable = "raw.events"
+			cfg.IncrementalStrategy = strategy
+			cfg.PrimaryKeys = []string{"day"}
+			cfg.IncrementalKey = "day"
+			cfg.IntervalStart = &start
+			cfg.IntervalEnd = &end
+			cfg.Yes = true
+			cfg.Progress = config.ProgressLog
+			require.NoError(t, pipeline.New(cfg).Run(ctx))
+
+			db, err = sql.Open("adbc_generic", fmt.Sprintf("driver=duckdb;path=%s", destPath))
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			var columns string
+			require.NoError(t, db.QueryRowContext(ctx, `
+				SELECT string_agg(column_name || ':' || data_type || ':' || is_nullable, ',' ORDER BY column_name)
+				FROM information_schema.columns
+				WHERE table_name = 'events' AND NOT starts_with(column_name, '_ingestr')
+			`).Scan(&columns))
+			require.Contains(t, columns, "amount:DOUBLE:YES")
+			require.Contains(t, columns, "day:VARCHAR:NO")
+			require.Contains(t, columns, "required:INTEGER:NO")
+			var rows int64
+			require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM raw.events WHERE day = '2025-06-01' AND amount = 1.5`).Scan(&rows))
+			require.Equal(t, int64(1), rows)
+		})
+	}
+}

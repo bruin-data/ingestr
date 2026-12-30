@@ -2,6 +2,7 @@ package bigquery
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -150,6 +151,33 @@ func bigQueryPartitioning(partitionBy string) (*bigquery.TimePartitioning, *bigq
 		}, nil
 	}
 	return &bigquery.TimePartitioning{Field: spec.Column, Type: bigquery.TimePartitioningType(spec.Granularity)}, nil, nil
+}
+
+// validatePartitionColumnType rejects a partition_by column that BigQuery cannot partition on.
+func validatePartitionColumnType(table, partitionBy string, tableSchema *schema.TableSchema) error {
+	if partitionBy == "" || tableSchema == nil {
+		return nil
+	}
+	tp, rp, err := bigQueryPartitioning(partitionBy)
+	if err != nil {
+		return err
+	}
+	column, want := "", ""
+	allowed := []bigquery.FieldType{bigquery.DateFieldType, bigquery.TimestampFieldType, bigquery.DateTimeFieldType}
+	if rp != nil {
+		column, want = rp.Field, "an integer"
+		allowed = []bigquery.FieldType{bigquery.IntegerFieldType}
+	} else {
+		column, want = tp.Field, "a date or timestamp"
+	}
+	fieldType, ok := partitionFieldType(BuildBigQuerySchema(tableSchema), column)
+	if !ok {
+		return fmt.Errorf("cannot partition %s by %q: the load has no such column", table, column)
+	}
+	if !slices.Contains(allowed, fieldType) {
+		return fmt.Errorf("cannot partition %s by %q: the column is %s, but partition_by needs %s column; load it as that type with --columns (enforce_schema: true in a Bruin asset), or remove partition_by", table, column, fieldType, want)
+	}
+	return nil
 }
 
 func BuildTableMetadata(tableSchema *schema.TableSchema, primaryKeys []string, location string, partitionBy string, clusterBy []string, expiresAfter time.Duration) *bigquery.TableMetadata {

@@ -2366,7 +2366,7 @@ func TestEvolveSchemaIfNeededBuildsAbstractPlanForSchemaEvolver(t *testing.T) {
 		},
 	}
 
-	plan, err := p.evolveSchemaIfNeeded(context.Background(), "events", sourceSchema, config.StrategyAppend)
+	plan, err := p.evolveSchemaIfNeeded(context.Background(), "events", sourceSchema, config.StrategyAppend, false)
 	if err != nil {
 		t.Fatalf("evolveSchemaIfNeeded() error = %v", err)
 	}
@@ -2406,7 +2406,7 @@ func TestEvolveSchemaIfNeededFreezeAddsIngestrColumns(t *testing.T) {
 		}},
 	}
 
-	plan, err := p.evolveSchemaIfNeeded(t.Context(), "events", sourceSchema, config.StrategyAppend)
+	plan, err := p.evolveSchemaIfNeeded(t.Context(), "events", sourceSchema, config.StrategyAppend, false)
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 	require.True(t, plan.HasChanges())
@@ -2448,7 +2448,7 @@ func TestEvolveSchemaIfNeededChecksWithTheDestination(t *testing.T) {
 			}}
 			p := &Pipeline{config: &config.IngestConfig{SourceURI: tt.sourceURI, DestTable: "events", SchemaContract: "discard_row"}, dest: dest}
 
-			_, err := p.evolveSchemaIfNeeded(t.Context(), "events", sourceSchema, config.StrategyMerge)
+			_, err := p.evolveSchemaIfNeeded(t.Context(), "events", sourceSchema, config.StrategyMerge, false)
 			require.EqualError(t, err, "refused")
 			require.Equal(t, "events", dest.load.Table)
 			require.Equal(t, schemaevolution.ContractDiscardRow, dest.load.Contract)
@@ -2475,7 +2475,7 @@ func TestEvolveSchemaIfNeededDoesNotRelaxPrimaryKeyNullability(t *testing.T) {
 		}},
 	}
 
-	plan, err := p.evolveSchemaIfNeeded(context.Background(), "events", sourceSchema, config.StrategyMerge)
+	plan, err := p.evolveSchemaIfNeeded(context.Background(), "events", sourceSchema, config.StrategyMerge, false)
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 	require.False(t, plan.HasChanges())
@@ -2489,7 +2489,7 @@ func TestEvolveSchemaIfNeededUsesDestinationTypeNormalization(t *testing.T) {
 	}}
 	p := &Pipeline{config: &config.IngestConfig{DestTable: "events"}, dest: dest}
 
-	plan, err := p.evolveSchemaIfNeeded(context.Background(), "events", sourceSchema, config.StrategyAppend)
+	plan, err := p.evolveSchemaIfNeeded(context.Background(), "events", sourceSchema, config.StrategyAppend, false)
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 	require.False(t, plan.HasChanges())
@@ -2507,7 +2507,7 @@ func TestEvolveSchemaIfNeededPreservesMSSQLPrimaryKeyLength(t *testing.T) {
 	}}
 	p := &Pipeline{config: &config.IngestConfig{DestTable: "attachment_inventory", SchemaContract: "freeze"}, dest: dest}
 
-	plan, err := p.evolveSchemaIfNeeded(t.Context(), "attachment_inventory", sourceSchema, config.StrategyMerge)
+	plan, err := p.evolveSchemaIfNeeded(t.Context(), "attachment_inventory", sourceSchema, config.StrategyMerge, false)
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 	require.False(t, plan.HasChanges())
