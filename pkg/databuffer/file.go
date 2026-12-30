@@ -431,6 +431,9 @@ func castVariableListToList(ctx context.Context, values array.VarLenListLike, ta
 	var total int64
 	nullCount := 0
 	items := values.ListValues()
+	if ext, ok := items.(array.ExtensionArray); ok && isUnknownType(items.DataType()) {
+		items = ext.Storage()
+	}
 	for i := 0; i < values.Len(); i++ {
 		if values.IsNull(i) {
 			nullCount++
