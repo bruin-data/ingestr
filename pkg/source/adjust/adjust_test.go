@@ -321,6 +321,18 @@ func TestBuildDatePeriod(t *testing.T) {
 	}
 }
 
+func TestBuildDatePeriodCoversWholeDays(t *testing.T) {
+	start := time.Date(2025, 1, 10, 5, 30, 0, 0, time.UTC)
+	end := time.Date(2025, 1, 12, 7, 0, 0, 0, time.UTC)
+	s := &AdjustSource{lookBackDays: "2"}
+
+	period, err := s.buildDatePeriod(&source.ReadOptions{IntervalStart: &start, IntervalEnd: &end})
+	require.NoError(t, err)
+	assert.Equal(t, "2025-01-08:2025-01-12", period)
+	assert.Equal(t, time.Date(2025, 1, 8, 0, 0, 0, 0, time.UTC), start)
+	assert.Equal(t, time.Date(2025, 1, 12, 23, 59, 59, 999999000, time.UTC), end)
+}
+
 func TestSplitDatePeriodByDay(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -775,11 +787,15 @@ func TestGetTable_Strategies(t *testing.T) {
 		strategy config.IncrementalStrategy
 		wantPKs  []string
 		wantKey  string
+		scope    *source.DeleteScope
 	}{
-		{"events is replace", "events", config.StrategyReplace, []string{"id"}, ""},
-		{"campaigns is merge", "campaigns", config.StrategyMerge, defaultPrimaryKeys, "day"},
-		{"creatives is merge", "creatives", config.StrategyMerge, creativePrimaryKeys, "day"},
-		{"custom is delete-insert", "custom:day:installs", config.StrategyDeleteInsert, []string{"day"}, "day"},
+		{"events is replace", "events", config.StrategyReplace, []string{"id"}, "", nil},
+		{"campaigns replaces days per app", "campaigns", config.StrategyDeleteInsert, defaultPrimaryKeys, "day", &source.DeleteScope{Columns: []string{"app_token"}, FallbackColumns: []string{"app", "store_type"}}},
+		{"creatives replaces days per app", "creatives", config.StrategyDeleteInsert, creativePrimaryKeys, "day", &source.DeleteScope{Columns: []string{"app_token"}, FallbackColumns: []string{"app", "store_type"}}},
+		{"custom without apps has no scope", "custom:day:installs", config.StrategyDeleteInsert, []string{"day"}, "day", nil},
+		{"custom with token only", "custom:day,app_token:installs", config.StrategyDeleteInsert, []string{"day", "app_token"}, "day", &source.DeleteScope{Columns: []string{"app_token"}}},
+		{"custom with app name", "custom:day,app:installs", config.StrategyDeleteInsert, []string{"day", "app"}, "day", &source.DeleteScope{Columns: []string{"app"}}},
+		{"custom with app name and store", "custom:day,store_type,app:installs", config.StrategyDeleteInsert, []string{"day", "store_type", "app"}, "day", &source.DeleteScope{Columns: []string{"app", "store_type"}}},
 	}
 
 	for _, tt := range tests {
@@ -790,6 +806,7 @@ func TestGetTable_Strategies(t *testing.T) {
 			assert.Equal(t, tt.strategy, dst.TableStrategy)
 			assert.Equal(t, tt.wantPKs, dst.TablePrimaryKeys)
 			assert.Equal(t, tt.wantKey, dst.TableIncrementalKey)
+			assert.Equal(t, tt.scope, dst.TableDeleteScope)
 		})
 	}
 }

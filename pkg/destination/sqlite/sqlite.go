@@ -709,7 +709,7 @@ func (d *SQLiteDestination) DeleteInsertTable(ctx context.Context, opts destinat
 	quotedTargetTable := destination.QuoteTableName(opts.TargetTable)
 	quotedStagingTable := destination.QuoteTableName(opts.StagingTable)
 
-	deleteSQL := destination.IntervalDeleteSQL(quotedTargetTable, "target", destination.QuoteIdentifier(opts.IncrementalKey), "?", "?", opts.IncrementalPredicate)
+	deleteSQL := destination.IntervalDeleteSQL(quotedTargetTable, "target", destination.QuoteIdentifier(opts.IncrementalKey), "?", "?", opts.DeletePredicate("target", quotedStagingTable, destination.QuoteIdentifier, true, ""))
 	config.Debug("[DELETE+INSERT] Executing DELETE: %s", deleteSQL)
 
 	if _, err := tx.ExecContext(ctx, deleteSQL, opts.IntervalStart, opts.IntervalEnd); err != nil {
@@ -893,6 +893,7 @@ func (d *SQLiteDestination) SupportsDeleteInsertPredicate() bool { return true }
 
 // SupportsDeleteInsertStrategy returns true as SQLite supports the delete+insert strategy.
 func (d *SQLiteDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *SQLiteDestination) SupportsDeleteInsertScope() bool    { return true }
 
 // SupportsSCD2Strategy returns true as SQLite supports the SCD2 strategy.
 func (d *SQLiteDestination) SupportsSCD2Strategy() bool { return true }

@@ -22,6 +22,7 @@ func (d *D1Destination) SupportsReplaceStrategy() bool      { return true }
 func (d *D1Destination) SupportsAppendStrategy() bool       { return true }
 func (d *D1Destination) SupportsMergeStrategy() bool        { return true }
 func (d *D1Destination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *D1Destination) SupportsDeleteInsertScope() bool    { return true }
 func (d *D1Destination) SupportsSCD2Strategy() bool         { return false }
 func (d *D1Destination) SupportsAtomicSwap() bool           { return true }
 
@@ -363,7 +364,10 @@ func (d *D1Destination) DeleteInsertTable(ctx context.Context, opts destination.
 	columns := strings.Join(quoteColumns(opts.Columns), ", ")
 	selectSQL := destination.DedupStagingSelect(columns, strings.Join(quoteColumns(opts.PrimaryKeys), ", "), staging, key)
 	statements := []statement{
-		{SQL: fmt.Sprintf("DELETE FROM %s WHERE %s >= ? AND %s <= ?", target, key, key), Params: []interface{}{start, end}},
+		{SQL: destination.MergeJoinCondition(
+			fmt.Sprintf("DELETE FROM %s WHERE %s >= ? AND %s <= ?", target, key, key),
+			opts.DeletePredicate("", staging, destination.QuoteIdentifier, true, ""),
+		), Params: []interface{}{start, end}},
 		{SQL: fmt.Sprintf("INSERT INTO %s (%s) %s", target, columns, selectSQL)},
 	}
 	if err := d.executeBatch(ctx, statements); err != nil {

@@ -3,6 +3,7 @@ package strategy
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -699,4 +700,73 @@ func TestDeleteInsertStrategy_ChecksDestinationBeforeAnyWork(t *testing.T) {
 	require.Len(t, checked.checked, 1)
 	require.Equal(t, job.Config.DestTable, checked.checked[0].TargetTable)
 	require.Equal(t, "id", checked.checked[0].IncrementalKey)
+}
+
+type scopingDestination struct{ *fakeDestination }
+
+func (d *scopingDestination) SupportsDeleteInsertScope() bool { return true }
+
+type checkedScopingDestination struct{ *scopingDestination }
+
+func (d *checkedScopingDestination) CheckDeleteInsert(context.Context, destination.DeleteInsertCheckOptions) error {
+	return errors.New("table can't replace rows")
+}
+
+func TestDeleteInsertStrategy_DeleteScope(t *testing.T) {
+	run := func(t *testing.T, configure func(*IngestionJob, *fakeDestination)) *fakeDestination {
+		job, src, dest := minimalJob()
+		job.Config.IncrementalStrategy = config.StrategyDeleteInsert
+		job.Config.PrimaryKeys = []string{"id"}
+		job.Config.IncrementalKey = "id"
+		start, end := time.Unix(0, 0), time.Unix(1, 0)
+		job.Config.IntervalStart, job.Config.IntervalEnd = &start, &end
+		job.Schema = &schema.TableSchema{Columns: []schema.Column{
+			{Name: "id", DataType: schema.TypeInt64}, {Name: "token", DataType: schema.TypeString}, {Name: "app", DataType: schema.TypeString},
+		}}
+		job.SourceSchema = &schema.TableSchema{Columns: []schema.Column{
+			{Name: "id", DataType: schema.TypeInt64}, {Name: "app_token", DataType: schema.TypeString}, {Name: "app", DataType: schema.TypeString},
+		}}
+		job.ColumnRenamer = transformer.NewColumnRenamer(map[string]string{"app_token": "token"})
+		job.Table = &source.DynamicSourceTable{
+			TableDeleteScope: &source.DeleteScope{Columns: []string{"app_token"}, FallbackColumns: []string{"app"}},
+			ReadFn:           job.Table.Read,
+		}
+		job.Destination = &scopingDestination{dest}
+		src.readCh = mustClosedRecords()
+		configure(job, dest)
+		require.NoError(t, (&DeleteInsertStrategy{}).Execute(t.Context(), job))
+		return dest
+	}
+	withoutColumn := func(name string) func(*IngestionJob, *fakeDestination) {
+		return func(job *IngestionJob, _ *fakeDestination) {
+			job.SourceSchema.Columns = slices.DeleteFunc(job.SourceSchema.Columns, func(c schema.Column) bool { return c.Name == name })
+		}
+	}
+
+	dest := run(t, func(*IngestionJob, *fakeDestination) {})
+	require.Len(t, dest.diCalls, 1)
+	require.Equal(t, &source.DeleteScope{Columns: []string{"token"}, FallbackColumns: []string{"app"}}, dest.diCalls[0].Scope)
+
+	dest = run(t, withoutColumn("app"))
+	require.Len(t, dest.diCalls, 1)
+	require.Equal(t, &source.DeleteScope{Columns: []string{"token"}}, dest.diCalls[0].Scope)
+
+	for name, configure := range map[string]func(*IngestionJob, *fakeDestination){
+		"column not loaded": withoutColumn("app_token"),
+		"column masked": func(job *IngestionJob, _ *fakeDestination) {
+			masker, err := transformer.NewColumnMasker([]string{"token:hash"})
+			require.NoError(t, err)
+			job.ColumnMasker = masker
+		},
+		"destination ignores scopes": func(job *IngestionJob, dest *fakeDestination) { job.Destination = dest },
+		"table can't replace rows": func(job *IngestionJob, dest *fakeDestination) {
+			job.Destination = &checkedScopingDestination{&scopingDestination{dest}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dest := run(t, configure)
+			require.Empty(t, dest.diCalls, "an unscoped delete would remove other entities' rows")
+			require.Len(t, dest.mergeCalls, 1)
+		})
+	}
 }

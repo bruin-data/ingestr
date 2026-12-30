@@ -457,9 +457,9 @@ func (d *HanaDestination) DeleteInsertTable(ctx context.Context, opts destinatio
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	deleteSQL := fmt.Sprintf(
-		"DELETE FROM %s WHERE %s >= ? AND %s <= ?",
-		quoteTable(opts.TargetTable), quoteColumn(opts.IncrementalKey), quoteColumn(opts.IncrementalKey),
+	deleteSQL := destination.MergeJoinCondition(
+		fmt.Sprintf("DELETE FROM %s WHERE %s >= ? AND %s <= ?", quoteTable(opts.TargetTable), quoteColumn(opts.IncrementalKey), quoteColumn(opts.IncrementalKey)),
+		opts.DeletePredicate("", quoteTable(opts.StagingTable), quoteColumn, true, "TO_NVARCHAR(%s)"),
 	)
 	if _, err := tx.ExecContext(ctx, deleteSQL, opts.IntervalStart, opts.IntervalEnd); err != nil {
 		config.LogFailedQuery(deleteSQL, err)
@@ -653,6 +653,7 @@ func (d *HanaDestination) SupportsReplaceStrategy() bool      { return true }
 func (d *HanaDestination) SupportsAppendStrategy() bool       { return true }
 func (d *HanaDestination) SupportsMergeStrategy() bool        { return true }
 func (d *HanaDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *HanaDestination) SupportsDeleteInsertScope() bool    { return true }
 func (d *HanaDestination) SupportsSCD2Strategy() bool         { return true }
 func (d *HanaDestination) SupportsAtomicSwap() bool           { return true }
 

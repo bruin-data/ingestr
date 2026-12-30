@@ -832,11 +832,12 @@ func (d *OracleDestination) DeleteInsertTable(ctx context.Context, opts destinat
 		}
 		return "", false
 	}
-	deleteSQL := buildDeleteInsertDeleteSQL(opts.TargetTable, key, ":1", ":2", opts.IncrementalPredicate)
+	predicate := opts.DeletePredicate("target", quoteTable(opts.StagingTable), quoteColumn, true, "TO_CHAR(%s)")
+	deleteSQL := buildDeleteInsertDeleteSQL(opts.TargetTable, key, ":1", ":2", predicate)
 	deleteArgs := []interface{}{opts.IntervalStart, opts.IntervalEnd}
 	if start, ok := bound(opts.IntervalStart); ok {
 		if end, ok := bound(opts.IntervalEnd); ok {
-			deleteSQL = buildDeleteInsertDeleteSQL(opts.TargetTable, key, start, end, opts.IncrementalPredicate)
+			deleteSQL = buildDeleteInsertDeleteSQL(opts.TargetTable, key, start, end, predicate)
 			deleteArgs = nil
 		}
 	}
@@ -1006,6 +1007,7 @@ func (d *OracleDestination) SupportsAppendStrategy() bool       { return true }
 func (d *OracleDestination) SupportsMergeStrategy() bool        { return true }
 func (d *OracleDestination) SupportsIncrementalPredicate() bool { return true }
 func (d *OracleDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *OracleDestination) SupportsDeleteInsertScope() bool    { return true }
 func (d *OracleDestination) SupportsSCD2Strategy() bool         { return true }
 func (d *OracleDestination) SupportsAtomicSwap() bool           { return true }
 func (d *OracleDestination) SupportsCDCMerge() bool             { return true }

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bruin-data/ingestr/internal/config"
 	httpclient "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
@@ -202,6 +203,8 @@ func TestGetTable(t *testing.T) {
 		assert.Equal(t, "campaigns", table.Name())
 		assert.Equal(t, []string{"campaign", "geo", "app_id", "install_time"}, table.PrimaryKeys())
 		assert.Equal(t, "install_time", table.IncrementalKey())
+		assert.Equal(t, config.StrategyDeleteInsert, table.Strategy())
+		assert.Equal(t, &source.DeleteScope{Columns: []string{"app_id"}}, source.DeleteScopeOf(table))
 	})
 
 	t.Run("creatives table", func(t *testing.T) {
@@ -209,6 +212,8 @@ func TestGetTable(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "creatives", table.Name())
 		assert.Equal(t, []string{"campaign", "geo", "app_id", "install_time", "adset_id", "adset", "ad_id"}, table.PrimaryKeys())
+		assert.Equal(t, config.StrategyDeleteInsert, table.Strategy())
+		assert.Equal(t, &source.DeleteScope{Columns: []string{"app_id"}}, source.DeleteScopeOf(table))
 	})
 
 	t.Run("unsupported table", func(t *testing.T) {
@@ -336,6 +341,26 @@ func TestReadWithMockServerError(t *testing.T) {
 	result := <-ch
 	assert.Error(t, result.Err)
 	assert.Contains(t, result.Err.Error(), "500")
+}
+
+func TestReadStopsBeforeReplacingWithCutOffReport(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		row := `{"campaign":"c","geo":"US","app_id":"a","install_time":"2024-06-01"}`
+		_, _ = w.Write([]byte("[" + strings.Repeat(row+",", 199_999) + row + "]"))
+	}))
+	defer server.Close()
+
+	s := &AppsflyerSource{client: httpclient.New(httpclient.WithBaseURL(server.URL))}
+	table, err := s.GetTable(t.Context(), source.TableRequest{Name: "campaigns"})
+	require.NoError(t, err)
+	start, end := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 6, 2, 0, 0, 0, 0, time.UTC)
+	ch, err := table.Read(t.Context(), source.ReadOptions{IntervalStart: &start, IntervalEnd: &end})
+	require.NoError(t, err)
+
+	result := <-ch
+	require.ErrorContains(t, result.Err, "nothing was replaced")
+	_, open := <-ch
+	require.False(t, open)
 }
 
 func TestReadWithMockServerRateLimit(t *testing.T) {

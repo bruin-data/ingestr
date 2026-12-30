@@ -418,9 +418,9 @@ func (d *RedshiftDestination) DeleteInsertTable(ctx context.Context, opts destin
 		if _, err := tx.Exec(ctx, "LOCK "+targetRef); err != nil {
 			return fmt.Errorf("failed to lock target table %s: %w", opts.TargetTable, err)
 		}
-		deleteSQL := fmt.Sprintf(
-			`DELETE FROM %s WHERE %s >= $1 AND %s <= $2`,
-			targetRef, keyCol, keyCol,
+		deleteSQL := destination.MergeJoinCondition(
+			fmt.Sprintf(`DELETE FROM %s WHERE %s >= $1 AND %s <= $2`, targetRef, keyCol, keyCol),
+			opts.DeletePredicate("", stagingRef, destination.QuoteIdentifier, true, ""),
 		)
 		if _, err := tx.Exec(ctx, deleteSQL, opts.IntervalStart, opts.IntervalEnd); err != nil {
 			return fmt.Errorf("failed to delete matching rows from %s: %w", opts.TargetTable, err)

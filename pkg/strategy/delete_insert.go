@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -48,6 +49,11 @@ func (s *DeleteInsertStrategy) Execute(ctx context.Context, job *IngestionJob) e
 		return fmt.Errorf("destination %s does not support delete+insert strategy", job.Destination.GetScheme())
 	}
 
+	scope, err := resolveDeleteScope(job)
+	if err != nil {
+		return mergeUnscoped(ctx, job, err)
+	}
+
 	stagingTable := managedStagingTableName(job.Destination, job.Config.DestTable, "di", job.Config.StagingDataset, job.Config.RunID)
 	output.Statusf("[DELETE+INSERT] %s | Using staging table: %s\n", time.Now().Format("15:04:05"), stagingTable)
 
@@ -55,8 +61,11 @@ func (s *DeleteInsertStrategy) Execute(ctx context.Context, job *IngestionJob) e
 		key, _ := resolveSchemaColumn(job.Schema, job.Config.IncrementalKey)
 		if err := checker.CheckDeleteInsert(ctx, destination.DeleteInsertCheckOptions{
 			StagingTable: stagingTable, TargetTable: job.Config.DestTable, IncrementalKey: key,
-			Schema: destination.DestinationTableSchema(job.Schema),
+			Schema: destination.DestinationTableSchema(job.Schema), Scope: scope,
 		}); err != nil {
+			if scope != nil {
+				return mergeUnscoped(ctx, job, err)
+			}
 			return err
 		}
 	}
@@ -198,6 +207,7 @@ func (s *DeleteInsertStrategy) Execute(ctx context.Context, job *IngestionJob) e
 		Columns:              job.Schema.ColumnNames(),
 		PrimaryKeys:          job.Config.PrimaryKeys,
 		IncrementalPredicate: job.Config.IncrementalPredicate,
+		Scope:                scope,
 	}); err != nil {
 		return fmt.Errorf("failed to delete+insert data: %w", err)
 	}
@@ -209,6 +219,65 @@ func (s *DeleteInsertStrategy) Execute(ctx context.Context, job *IngestionJob) e
 	}
 
 	return nil
+}
+
+// resolveDeleteScope returns the table's delete scope with the column names used
+// in the destination, or nil if the table has none. It fails if the scope can't
+// be applied, in which case nothing may be deleted by interval.
+func resolveDeleteScope(job *IngestionJob) (*source.DeleteScope, error) {
+	scope := source.DeleteScopeOf(job.Table)
+	if scope == nil {
+		return nil, nil
+	}
+	if !destination.SupportsDeleteInsertScope(job.Destination) {
+		return nil, fmt.Errorf("destination %s cannot limit the delete", job.Destination.GetScheme())
+	}
+	columns, err := resolveScopeColumns(job, scope.Columns)
+	if err != nil {
+		return nil, err
+	}
+	fallback, err := resolveScopeColumns(job, scope.FallbackColumns)
+	if err != nil {
+		config.Debug("[DELETE+INSERT] Rows without %s are kept: %v", columns[0], err)
+		fallback = nil
+	}
+	return &source.DeleteScope{Columns: columns, FallbackColumns: fallback}, nil
+}
+
+func resolveScopeColumns(job *IngestionJob, names []string) ([]string, error) {
+	resolved := make([]string, len(names))
+	for i, name := range names {
+		// The write schema also has the target's columns that this load leaves empty.
+		if job.SourceSchema != nil && !slices.ContainsFunc(job.SourceSchema.Columns, func(col schema.Column) bool { return strings.EqualFold(col.Name, name) }) {
+			return nil, fmt.Errorf("column %q is not loaded", name)
+		}
+		if job.ColumnRenamer != nil {
+			if renamed, ok := job.ColumnRenamer.Mapping()[name]; ok {
+				name = renamed
+			}
+		}
+		idx := slices.IndexFunc(job.Schema.Columns, func(col schema.Column) bool { return strings.EqualFold(col.Name, name) })
+		if idx < 0 {
+			return nil, fmt.Errorf("column %q is not loaded", name)
+		}
+		// Masking can give different entities the same value.
+		if job.ColumnMasker != nil && slices.ContainsFunc(job.ColumnMasker.MaskedColumns(), func(col string) bool { return strings.EqualFold(col, name) }) {
+			return nil, fmt.Errorf("column %q is masked", name)
+		}
+		resolved[i] = job.Schema.Columns[idx].Name
+	}
+	return resolved, nil
+}
+
+// mergeUnscoped merges a table whose delete scope can't be applied, since
+// replacing the whole interval would delete rows that this load doesn't cover.
+func mergeUnscoped(ctx context.Context, job *IngestionJob, reason error) error {
+	output.Warnf("Warning: merging on %s instead of replacing whole intervals, so renamed rows keep their old version: %v\n", strings.Join(job.Config.PrimaryKeys, ", "), reason)
+	merge := &MergeStrategy{}
+	if err := merge.Validate(job.Config); err != nil {
+		return err
+	}
+	return merge.Execute(ctx, job)
 }
 
 func resolveSchemaColumn(tableSchema *schema.TableSchema, columnName string) (string, schema.DataType) {

@@ -10,6 +10,7 @@ import (
 	"github.com/bruin-data/ingestr/internal/arrowutil"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
+	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -633,4 +634,46 @@ func TestCanonicalDecimal256KeysCompareExactly(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 1, canonicalCmp(rat, float64(2)))
 	require.Equal(t, -1, canonicalCmp(float64(2), rat))
+}
+
+func TestDeleteInsertBatchesScopeKeepsOtherApps(t *testing.T) {
+	t.Parallel()
+	fields := []arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "token", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: "app", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: "store", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: "day", Type: arrow.PrimitiveTypes.Int64},
+	}
+	target := makeBatch(t, fields, [][]any{
+		{int64(1), "a", "Game", "android", int64(10)},
+		{int64(2), "b", "Game", "android", int64(10)},
+		{int64(3), nil, "Game", "android", int64(10)},
+		{int64(4), nil, "Game", "ios", int64(10)},
+		{int64(5), nil, "Other", "ios", int64(10)},
+		{int64(6), "a", "Game", "android", int64(99)},
+	})
+	defer target.Release()
+	staging := makeBatch(t, fields, [][]any{
+		{int64(7), "a", "Game", "android", int64(10)},
+		{int64(8), nil, "Other", "android", int64(10)},
+	})
+	defer staging.Release()
+
+	opts := destination.DeleteInsertOptions{
+		IncrementalKey: "day", IncrementalKeyType: schema.TypeInt64, IntervalStart: int64(0), IntervalEnd: int64(20),
+		Scope: &source.DeleteScope{Columns: []string{"token"}, FallbackColumns: []string{"app", "store"}},
+	}
+	ids := func(staging []arrow.RecordBatch) []int64 {
+		out, err := deleteInsertBatches(t.Context(), []arrow.RecordBatch{target}, staging, opts)
+		require.NoError(t, err)
+		defer releaseBatches(out)
+		var ids []int64
+		for _, row := range collectRows(out) {
+			ids = append(ids, row["id"].(int64))
+		}
+		return ids
+	}
+	assert.Equal(t, []int64{2, 4, 5, 6, 7, 8}, ids([]arrow.RecordBatch{staging}))
+	assert.Equal(t, []int64{1, 2, 3, 4, 5, 6}, ids(nil), "an empty load deletes nothing")
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -13,6 +14,7 @@ import (
 	icebergtable "github.com/apache/iceberg-go/table"
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/destination"
+	"github.com/bruin-data/ingestr/pkg/source"
 )
 
 // The Iceberg destination implements the incremental strategies natively.
@@ -169,6 +171,13 @@ func (d *Destination) DeleteInsertTable(ctx context.Context, opts destination.De
 		return err
 	}
 	filter := iceberggo.NewAnd(lower, upper)
+	if opts.Scope != nil {
+		scope, err := deleteScopeFilter(ctx, target, staging, opts.Scope)
+		if err != nil {
+			return err
+		}
+		filter = iceberggo.NewAnd(filter, scope)
+	}
 
 	writeSchema, err := tableWriteSchema(target)
 	if err != nil {
@@ -246,6 +255,64 @@ func (d *Destination) DeleteInsertTable(ctx context.Context, opts destination.De
 		return fmt.Errorf("iceberg: failed to commit delete+insert on table %s: %w", opts.TargetTable, err)
 	}
 	return nil
+}
+
+// deleteScopeFilter matches the target rows that belong to an entity present in staging.
+func deleteScopeFilter(ctx context.Context, target, staging *icebergtable.Table, scope *source.DeleteScope) (iceberggo.BooleanExpression, error) {
+	stagingSchema, err := tableWriteSchema(staging)
+	if err != nil {
+		return nil, err
+	}
+	stagingCols := arrowSchemaColumnNames(stagingSchema)
+	stagedRowsMatch := func(columns []string) (iceberggo.BooleanExpression, error) {
+		idxs := make([]int, len(columns))
+		for i, column := range columns {
+			if idxs[i] = slices.Index(stagingCols, column); idxs[i] < 0 {
+				return nil, fmt.Errorf("iceberg: delete scope column %q not found in the staging table", column)
+			}
+		}
+		seen := make(map[string]struct{})
+		var keys [][]any
+		if err := forEachScannedRow(ctx, staging, iceberggo.AlwaysTrue{}, func(row []any) error {
+			key := make([]any, len(idxs))
+			for i, idx := range idxs {
+				if row[idx] == nil {
+					return nil
+				}
+				key[i] = row[idx]
+			}
+			id := fmt.Sprintf("%q", key)
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				keys = append(keys, key)
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		matches, err := keyMatchFilter(target.Schema(), columns, keys)
+		if err != nil {
+			return nil, err
+		}
+		// The overwrite keeps the rows for which the negated filter is true. Comparing a NULL
+		// is neither true nor false, so without these checks it would drop rows with NULLs.
+		preds := make([]iceberggo.BooleanExpression, 0, len(columns)+1)
+		for _, column := range columns {
+			preds = append(preds, iceberggo.NotNull(iceberggo.Reference(column)))
+		}
+		return andAll(append(preds, matches)), nil
+	}
+
+	filter, err := stagedRowsMatch(scope.Columns)
+	if err != nil || len(scope.FallbackColumns) == 0 {
+		return filter, err
+	}
+	fallback, err := stagedRowsMatch(scope.FallbackColumns)
+	if err != nil {
+		return nil, err
+	}
+	missing := iceberggo.IsNull(iceberggo.Reference(scope.Columns[0]))
+	return iceberggo.NewOr(filter, iceberggo.NewAnd(missing, fallback)), nil
 }
 
 func (d *Destination) SCD2Table(ctx context.Context, opts destination.SCD2Options) error {

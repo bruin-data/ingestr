@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/bruin-data/ingestr/internal/config"
+	"github.com/bruin-data/ingestr/internal/output"
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
 	ingestrhttp "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/schema"
@@ -135,6 +137,7 @@ func (s *AdjustSource) GetTable(ctx context.Context, req source.TableRequest) (s
 
 	var primaryKeys []string
 	var mergeKey string
+	var deleteScope *source.DeleteScope
 	strategy := config.StrategyReplace
 
 	switch {
@@ -144,18 +147,24 @@ func (s *AdjustSource) GetTable(ctx context.Context, req source.TableRequest) (s
 	case tableName == "campaigns":
 		primaryKeys = defaultPrimaryKeys
 		mergeKey = "day"
-		strategy = config.StrategyMerge
+		strategy = config.StrategyDeleteInsert
+		deleteScope = appDeleteScope(defaultDimensions)
 	case tableName == "creatives":
 		primaryKeys = creativePrimaryKeys
 		mergeKey = "day"
-		strategy = config.StrategyMerge
+		strategy = config.StrategyDeleteInsert
+		deleteScope = appDeleteScope(creativeDimensions)
 	case strings.HasPrefix(tableName, "custom:"):
-		dims, _, _, parseErr := parseCustomTable(tableName)
+		dims, _, filters, parseErr := parseCustomTable(tableName)
 		if parseErr != nil {
 			return nil, parseErr
 		}
 		primaryKeys = strings.Split(dims, ",")
 		strategy = config.StrategyDeleteInsert
+		deleteScope = appDeleteScope(primaryKeys)
+		if deleteScope == nil && filtersByApp(filters) {
+			output.Warnf("Warning: this Adjust report is filtered by app but has neither the app_token nor the app dimension, so it replaces whole days for every app in the destination table. Add app_token to its dimensions if other apps share the table\n")
+		}
 
 		dimSet := make(map[string]bool, len(primaryKeys))
 		for _, d := range primaryKeys {
@@ -174,6 +183,7 @@ func (s *AdjustSource) GetTable(ctx context.Context, req source.TableRequest) (s
 		TablePrimaryKeys:    primaryKeys,
 		TableIncrementalKey: mergeKey,
 		TableStrategy:       strategy,
+		TableDeleteScope:    deleteScope,
 		KnownSchema:         false,
 		SchemaFn: func(ctx context.Context) (*schema.TableSchema, error) {
 			return nil, fmt.Errorf("adjust source does not have a predefined schema; schema inference is required")
@@ -182,6 +192,36 @@ func (s *AdjustSource) GetTable(ctx context.Context, req source.TableRequest) (s
 			return s.read(ctx, tableName, appTokens, attributionTypes, opts)
 		},
 	}, nil
+}
+
+// appDeleteScope limits a reload to the loaded apps, or returns nil if the
+// dimensions don't tell apps apart. App names aren't unique, as an app often has
+// the same name in each store, so matching by name includes the store.
+func appDeleteScope(dimensions []string) *source.DeleteScope {
+	var byName []string
+	if slices.Contains(dimensions, "app") {
+		byName = []string{"app"}
+		if slices.Contains(dimensions, "store_type") {
+			byName = append(byName, "store_type")
+		}
+	}
+	if slices.Contains(dimensions, "app_token") {
+		// Rows loaded before v0.15.0 have no app_token.
+		return &source.DeleteScope{Columns: []string{"app_token"}, FallbackColumns: byName}
+	}
+	if byName == nil {
+		return nil
+	}
+	return &source.DeleteScope{Columns: byName}
+}
+
+func filtersByApp(filters map[string]string) bool {
+	for key := range filters {
+		if strings.HasPrefix(key, "app_token") || key == "app" || strings.HasPrefix(key, "app__") {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *AdjustSource) read(ctx context.Context, table string, appTokens, attributionTypes string, opts source.ReadOptions) (<-chan source.RecordBatchResult, error) {
@@ -781,7 +821,8 @@ func splitDatePeriodByDay(datePeriod string) ([]string, error) {
 }
 
 // buildDatePeriod constructs the Adjust API date_period parameter and applies lookback_days.
-// NOTE: This method intentionally mutates opts.IntervalStart to expand it by lookback_days.
+// NOTE: This method intentionally mutates opts.IntervalStart to expand it by lookback_days, and
+// moves both bounds to the edges of their days, because Adjust returns whole days.
 // This is necessary so the delete-insert strategy's delete scope matches the expanded fetch range.
 // The mutation propagates through shared pointer aliasing (opts.IntervalStart points to the same
 // time.Time as job.Config.IntervalStart in the pipeline). This coupling is fragile — if any
@@ -802,7 +843,6 @@ func (s *AdjustSource) buildDatePeriod(opts *source.ReadOptions) (string, error)
 
 	if opts.IntervalStart != nil {
 		startDate = opts.IntervalStart.AddDate(0, 0, -days)
-		*opts.IntervalStart = startDate
 	}
 	if opts.IntervalEnd != nil {
 		endDate = *opts.IntervalEnd
@@ -814,6 +854,10 @@ func (s *AdjustSource) buildDatePeriod(opts *source.ReadOptions) (string, error)
 	if !startDate.Before(endDate) {
 		return "", fmt.Errorf("adjust date_period start (%s) must be before end (%s)", start, end)
 	}
+	if opts.IntervalStart != nil {
+		*opts.IntervalStart = startDate
+	}
+	source.WidenToWholeDays(opts.IntervalStart, opts.IntervalEnd)
 
 	return start + ":" + end, nil
 }

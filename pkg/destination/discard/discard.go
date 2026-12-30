@@ -156,6 +156,7 @@ func (d *DiscardDestination) SupportsMergeStrategy() bool { return true }
 
 // SupportsDeleteInsertStrategy returns true as discard accepts all strategies.
 func (d *DiscardDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *DiscardDestination) SupportsDeleteInsertScope() bool    { return true }
 
 // SupportsSCD2Strategy returns true as discard accepts all strategies.
 func (d *DiscardDestination) SupportsSCD2Strategy() bool { return true }

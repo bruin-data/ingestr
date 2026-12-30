@@ -2775,3 +2775,30 @@ func TestExecReturnsFailedParameterisedUpdateError(t *testing.T) {
 	err := d.exec(t.Context(), `DELETE FROM t WHERE k >= ? AND k <= ?`, "a", "b")
 	require.ErrorIs(t, err, updateErr)
 }
+
+func TestDeleteInsertTable_ScopeKeepsOtherApps(t *testing.T) {
+	ctx := context.Background()
+	dest, path := connectTestDuckDB(t, ctx)
+	require.NoError(t, dest.Exec(ctx, `CREATE TABLE target_table (id BIGINT, token VARCHAR, app VARCHAR, store VARCHAR, day BIGINT)`))
+	require.NoError(t, dest.Exec(ctx, `CREATE TABLE staging_table (id BIGINT, token VARCHAR, app VARCHAR, store VARCHAR, day BIGINT)`))
+	require.NoError(t, dest.Exec(ctx, `INSERT INTO target_table VALUES
+		(1, 'a', 'Game', 'android', 10),
+		(2, 'b', 'Game', 'android', 10),
+		(3, NULL, 'Game', 'android', 10),
+		(4, NULL, 'Game', 'ios', 10),
+		(5, NULL, 'Other', 'ios', 10),
+		(6, 'a', 'Game', 'android', 99)`))
+	// The second row has no token, which must not match the target rows without one.
+	require.NoError(t, dest.Exec(ctx, `INSERT INTO staging_table VALUES (7, 'a', 'Game', 'android', 10), (8, NULL, 'Other', 'android', 10)`))
+
+	require.NoError(t, dest.DeleteInsertTable(ctx, destination.DeleteInsertOptions{
+		StagingTable: "staging_table", TargetTable: "target_table", IncrementalKey: "day",
+		IntervalStart: int64(0), IntervalEnd: int64(20),
+		Columns: []string{"id", "token", "app", "store", "day"},
+		Scope:   &source.DeleteScope{Columns: []string{"token"}, FallbackColumns: []string{"app", "store"}},
+	}))
+
+	var ids string
+	require.NoError(t, openDuckDB(t, ctx, path).QueryRowContext(ctx, "SELECT string_agg(id::VARCHAR, ',' ORDER BY id) FROM target_table").Scan(&ids))
+	assert.Equal(t, "2,4,5,6,7,8", ids)
+}

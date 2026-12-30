@@ -22,6 +22,7 @@ type DynamicSourceTable struct {
 	TableSupportsExtractPartitioning bool
 	TableIgnoresInterval             bool
 	TableReadsIgnoreInterval         bool
+	TableDeleteScope                 *DeleteScope
 	KnownSchema                      bool
 	SchemaFn                         func(ctx context.Context) (*schema.TableSchema, error)
 	ReadSchemaFn                     func(ctx context.Context, opts ReadOptions) (*schema.TableSchema, error)
@@ -46,6 +47,10 @@ func (t *DynamicSourceTable) IncrementalKey() string {
 
 func (t *DynamicSourceTable) Strategy() config.IncrementalStrategy {
 	return t.TableStrategy
+}
+
+func (t *DynamicSourceTable) DeleteScope() *DeleteScope {
+	return t.TableDeleteScope
 }
 
 func (t *DynamicSourceTable) PartitionBy() string {

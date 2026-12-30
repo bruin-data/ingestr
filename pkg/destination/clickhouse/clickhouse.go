@@ -545,6 +545,14 @@ func (d *ClickHouseDestination) DeleteInsertTable(ctx context.Context, opts dest
 
 	deleteSQL, insertSQL, targetDB, targetName := d.buildDeleteInsertStatements(opts)
 
+	if opts.Scope != nil {
+		settings, err := d.subqueryMutationSettings(ctx, opts.StagingTable, opts.TargetTable)
+		if err != nil {
+			return err
+		}
+		deleteSQL += settings
+	}
+
 	config.Debug("[CLICKHOUSE DELETE+INSERT] Executing DELETE: %s", deleteSQL)
 	if err := d.conn.Exec(ctx, deleteSQL); err != nil {
 		config.LogFailedQuery(deleteSQL, err)
@@ -565,6 +573,32 @@ func (d *ClickHouseDestination) DeleteInsertTable(ctx context.Context, opts dest
 	return nil
 }
 
+// subqueryMutationSettings returns the SETTINGS clause for a mutation of target
+// that reads staging. Replicas re-run mutations against their own copies, so the
+// subqueries need identical data everywhere.
+func (d *ClickHouseDestination) subqueryMutationSettings(ctx context.Context, staging, target string) (string, error) {
+	if d.cluster == "" || !strings.EqualFold(d.engineType, "replicated_merge_tree") {
+		return "", nil
+	}
+	targetDB, targetName := d.parseTableName(target)
+	var engine string
+	if err := d.conn.QueryRow(ctx, "SELECT engine FROM system.tables WHERE database = ? AND name = ?", targetDB, targetName).Scan(&engine); err != nil {
+		return "", fmt.Errorf("failed to read engine of %s.%s: %w", targetDB, targetName, err)
+	}
+	if !strings.HasPrefix(engine, "Replicated") {
+		return "", nil
+	}
+	for _, name := range []string{staging, target} {
+		db, table := d.parseTableName(name)
+		syncSQL := fmt.Sprintf("SYSTEM SYNC REPLICA%s %s.%s", onClusterClause(d.cluster), quoteIdentifier(db), quoteIdentifier(table))
+		if err := d.conn.Exec(ctx, syncSQL); err != nil {
+			config.LogFailedQuery(syncSQL, err)
+			return "", fmt.Errorf("failed to sync replicas of %s.%s: %w", db, table, err)
+		}
+	}
+	return " SETTINGS allow_nondeterministic_mutations = 1, mutations_sync = 2", nil
+}
+
 // SCD2Table performs SCD2 (Slowly Changing Dimensions Type 2) merge logic.
 func (d *ClickHouseDestination) SCD2Table(ctx context.Context, opts destination.SCD2Options) error {
 	startOp := time.Now()
@@ -579,28 +613,9 @@ func (d *ClickHouseDestination) SCD2Table(ctx context.Context, opts destination.
 	// Format timestamp as ClickHouse DateTime64 literal
 	tsLiteral := fmt.Sprintf("toDateTime64('%s', 6)", opts.Timestamp.Format("2006-01-02 15:04:05.999999"))
 
-	// Replicas re-run mutations against their own copies, so the subqueries need identical data everywhere.
-	mutationSettings := ""
-	replicated := false
-	if d.cluster != "" && strings.EqualFold(d.engineType, "replicated_merge_tree") {
-		var engine string
-		if err := d.conn.QueryRow(ctx, "SELECT engine FROM system.tables WHERE database = ? AND name = ?", targetDB, targetName).Scan(&engine); err != nil {
-			return fmt.Errorf("failed to read engine of %s.%s: %w", targetDB, targetName, err)
-		}
-		replicated = strings.HasPrefix(engine, "Replicated")
-	}
-	if replicated {
-		for _, table := range []string{
-			fmt.Sprintf("%s.%s", quoteIdentifier(stagingDB), quoteIdentifier(stagingName)),
-			fmt.Sprintf("%s.%s", quoteIdentifier(targetDB), quoteIdentifier(targetName)),
-		} {
-			syncSQL := fmt.Sprintf("SYSTEM SYNC REPLICA%s %s", onClusterClause(d.cluster), table)
-			if err := d.conn.Exec(ctx, syncSQL); err != nil {
-				config.LogFailedQuery(syncSQL, err)
-				return fmt.Errorf("failed to sync replicas of %s: %w", table, err)
-			}
-		}
-		mutationSettings = " SETTINGS allow_nondeterministic_mutations = 1, mutations_sync = 2"
+	mutationSettings, err := d.subqueryMutationSettings(ctx, opts.StagingTable, opts.TargetTable)
+	if err != nil {
+		return err
 	}
 
 	// Step 1: Close changed records (update _scd_valid_to and _scd_is_current)
@@ -825,6 +840,7 @@ func (d *ClickHouseDestination) SupportsReplaceStrategy() bool      { return tru
 func (d *ClickHouseDestination) SupportsAppendStrategy() bool       { return true }
 func (d *ClickHouseDestination) SupportsMergeStrategy() bool        { return true }
 func (d *ClickHouseDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *ClickHouseDestination) SupportsDeleteInsertScope() bool    { return true }
 func (d *ClickHouseDestination) SupportsSCD2Strategy() bool         { return true }
 func (d *ClickHouseDestination) SupportsAtomicSwap() bool           { return true }
 
@@ -1256,6 +1272,7 @@ func (d *ClickHouseDestination) buildDeleteInsertStatements(opts destination.Del
 		incrementalKey,
 		formatClickHouseLiteral(opts.IntervalEnd, opts.IncrementalKeyType),
 	)
+	deleteSQL = destination.MergeJoinCondition(deleteSQL, opts.DeletePredicate("", stagingFQN, quoteIdentifier, true, ""))
 
 	selectClause := destination.DedupStagingSelect(colList, strings.Join(quoteColumns(opts.PrimaryKeys), ", "), stagingFQN, incrementalKey)
 	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) %s", targetFQN, colList, selectClause)

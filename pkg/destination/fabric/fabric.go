@@ -702,7 +702,7 @@ func (d *FabricDestination) DeleteInsertTable(ctx context.Context, opts destinat
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	deleteSQL := buildDeleteInsertDeleteSQL(opts.TargetTable, opts.IncrementalKey)
+	deleteSQL := buildDeleteInsertDeleteSQL(opts.TargetTable, opts.IncrementalKey, opts.DeletePredicate("target", quoteTable(opts.StagingTable), quoteColumn, false, ""))
 	config.Debug("[Fabric DELETE+INSERT] Executing DELETE: %s", deleteSQL)
 
 	if _, err := tx.ExecContext(ctx, deleteSQL, opts.IntervalStart, opts.IntervalEnd); err != nil {
@@ -729,7 +729,11 @@ func (d *FabricDestination) DeleteInsertTable(ctx context.Context, opts destinat
 	return nil
 }
 
-func buildDeleteInsertDeleteSQL(targetTable, incrementalKey string) string {
+func buildDeleteInsertDeleteSQL(targetTable, incrementalKey, predicate string) string {
+	if predicate != "" {
+		return fmt.Sprintf("DELETE target FROM %s AS target WITH (TABLOCKX, HOLDLOCK) WHERE %s", quoteTable(targetTable),
+			destination.IntervalDeleteCondition("target", quoteColumn(incrementalKey), "@p1", "@p2", predicate))
+	}
 	return fmt.Sprintf(
 		"DELETE FROM %s WITH (TABLOCKX, HOLDLOCK) WHERE %s >= @p1 AND %s <= @p2",
 		quoteTable(targetTable), quoteColumn(incrementalKey), quoteColumn(incrementalKey),
@@ -870,6 +874,7 @@ func (d *FabricDestination) SupportsAppendStrategy() bool       { return true }
 func (d *FabricDestination) SupportsMergeStrategy() bool        { return true }
 func (d *FabricDestination) SupportsIncrementalPredicate() bool { return true }
 func (d *FabricDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *FabricDestination) SupportsDeleteInsertScope() bool    { return true }
 func (d *FabricDestination) SupportsSCD2Strategy() bool         { return true }
 
 func (d *FabricDestination) SupportsAtomicSwap() bool { return true }

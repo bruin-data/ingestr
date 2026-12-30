@@ -187,6 +187,8 @@ type DeleteInsertOptions struct {
 	// IncrementalPredicate narrows the DELETE to target rows that also match
 	// it; the target is aliased like the merge target (t or target).
 	IncrementalPredicate string
+	// Scope narrows the DELETE to the entities present in the staging table.
+	Scope *source.DeleteScope
 }
 
 // ErrStagingRetained marks a SwapTable error after which the staging table may hold the only complete
@@ -320,6 +322,19 @@ type DeleteInsertCheckOptions struct {
 	TargetTable    string
 	IncrementalKey string
 	Schema         *schema.TableSchema
+	Scope          *source.DeleteScope
+}
+
+// DeleteInsertScopeSupport is implemented by destinations whose
+// DeleteInsertTable honors DeleteInsertOptions.Scope. The others would delete
+// rows outside the scope, so scoped tables are merged there.
+type DeleteInsertScopeSupport interface {
+	SupportsDeleteInsertScope() bool
+}
+
+func SupportsDeleteInsertScope(d Destination) bool {
+	sup, ok := d.(DeleteInsertScopeSupport)
+	return ok && d.SupportsDeleteInsertStrategy() && sup.SupportsDeleteInsertScope()
 }
 
 // DeleteInsertPredicateSupport is implemented by destinations whose
@@ -350,6 +365,47 @@ func IntervalDeleteCondition(alias, quotedKey, lower, upper, predicate string) s
 		return fmt.Sprintf("%s >= %s AND %s <= %s", quotedKey, lower, quotedKey, upper)
 	}
 	return MergeJoinCondition(fmt.Sprintf("%s.%s >= %s AND %s.%s <= %s", alias, quotedKey, lower, alias, quotedKey, upper), predicate)
+}
+
+// DeletePredicate combines Scope and IncrementalPredicate into one condition on
+// the target, which is empty if neither is set. alias is empty for dialects
+// that can't alias the target. Set rowValues for dialects that accept
+// (a, b) IN (SELECT a, b ...); the others need an alias. castLOB is the format of
+// a cast to a comparable string, for dialects that may store strings as LOBs.
+func (o DeleteInsertOptions) DeletePredicate(alias, quotedStaging string, quote func(string) string, rowValues bool, castLOB string) string {
+	if o.Scope == nil {
+		return o.IncrementalPredicate
+	}
+	target := func(column string) string {
+		if alias == "" {
+			return quote(column)
+		}
+		return alias + "." + quote(column)
+	}
+	staged := func(columns []string) string {
+		left, right, equal := make([]string, len(columns)), make([]string, len(columns)), make([]string, len(columns))
+		for i, column := range columns {
+			// Qualified, or a column missing from staging would resolve to the target's and match every row.
+			left[i], right[i] = target(column), "ingestr_staged."+quote(column)
+			if castLOB != "" {
+				left[i], right[i] = fmt.Sprintf(castLOB, left[i]), fmt.Sprintf(castLOB, right[i])
+			}
+			equal[i] = right[i] + " = " + left[i]
+		}
+		switch {
+		case len(columns) == 1:
+			return fmt.Sprintf("%s IN (SELECT %s FROM %s ingestr_staged)", left[0], right[0], quotedStaging)
+		case rowValues:
+			return fmt.Sprintf("(%s) IN (SELECT %s FROM %s ingestr_staged)", strings.Join(left, ", "), strings.Join(right, ", "), quotedStaging)
+		default:
+			return fmt.Sprintf("EXISTS (SELECT 1 FROM %s ingestr_staged WHERE %s)", quotedStaging, strings.Join(equal, " AND "))
+		}
+	}
+	scope := staged(o.Scope.Columns)
+	if len(o.Scope.FallbackColumns) > 0 {
+		scope = fmt.Sprintf("(%s OR (%s IS NULL AND %s))", scope, target(o.Scope.Columns[0]), staged(o.Scope.FallbackColumns))
+	}
+	return MergeJoinCondition(scope, o.IncrementalPredicate)
 }
 
 func MergeJoinCondition(condition, incrementalPredicate string) string {

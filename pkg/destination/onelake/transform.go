@@ -14,6 +14,7 @@ import (
 	"github.com/bruin-data/ingestr/internal/arrowutil"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
+	"github.com/bruin-data/ingestr/pkg/source"
 )
 
 const keySep = "\x1f"
@@ -162,12 +163,22 @@ func deleteInsertBatches(ctx context.Context, target, staging []arrow.RecordBatc
 	startC, startOK := boundCanonical(opts.IntervalStart, opts.IncrementalKeyType)
 	endC, endOK := boundCanonical(opts.IntervalEnd, opts.IncrementalKeyType)
 
+	inScope, err := deleteScopeMatcher(staging, opts.Scope)
+	if err != nil {
+		return nil, err
+	}
+
 	var out []arrow.RecordBatch
 	for _, tb := range target {
 		keyIdx, ok := fieldIndex(tb.Schema(), opts.IncrementalKey)
 		if !ok {
 			releaseBatches(out)
 			return nil, fmt.Errorf("incremental key %q not found in target", opts.IncrementalKey)
+		}
+		rowInScope, err := inScope(tb)
+		if err != nil {
+			releaseBatches(out)
+			return nil, err
 		}
 		col := tb.Column(keyIdx)
 		keep := make([]bool, tb.NumRows())
@@ -176,7 +187,7 @@ func deleteInsertBatches(ctx context.Context, target, staging []arrow.RecordBatc
 			// Keep a row unless it falls inside the deletion interval.
 			inRange := cellOK && startOK && endOK &&
 				canonicalCmp(cellC, startC) >= 0 && canonicalCmp(cellC, endC) <= 0
-			keep[r] = !inRange
+			keep[r] = !inRange || !rowInScope(r)
 		}
 		filtered, err := filterByMask(ctx, tb, keep)
 		if err != nil {
@@ -190,6 +201,54 @@ func deleteInsertBatches(ctx context.Context, target, staging []arrow.RecordBatc
 
 	out = append(out, retainAll(staging)...)
 	return out, nil
+}
+
+// deleteScopeMatcher tells which rows of a target batch belong to an entity
+// present in staging. A nil scope matches every row.
+func deleteScopeMatcher(staging []arrow.RecordBatch, scope *source.DeleteScope) (func(arrow.RecordBatch) (func(int) bool, error), error) {
+	if scope == nil {
+		return func(arrow.RecordBatch) (func(int) bool, error) { return func(int) bool { return true }, nil }, nil
+	}
+	stagedKeys := func(columns []string) (map[string]struct{}, error) {
+		if len(staging) == 0 || len(columns) == 0 {
+			return nil, nil
+		}
+		idxs, err := fieldIndices(staging[0].Schema(), columns)
+		if err != nil {
+			return nil, fmt.Errorf("delete scope: %w", err)
+		}
+		return buildKeySet(staging, idxs), nil
+	}
+	keys, err := stagedKeys(scope.Columns)
+	if err != nil {
+		return nil, err
+	}
+	fallbackKeys, err := stagedKeys(scope.FallbackColumns)
+	if err != nil {
+		return nil, err
+	}
+	matches := func(tb arrow.RecordBatch, idxs []int, keys map[string]struct{}, r int) bool {
+		for _, idx := range idxs {
+			if tb.Column(idx).IsNull(r) {
+				return false
+			}
+		}
+		_, ok := keys[rowKey(tb, idxs, r)]
+		return ok
+	}
+	return func(tb arrow.RecordBatch) (func(int) bool, error) {
+		idxs, err := fieldIndices(tb.Schema(), scope.Columns)
+		if err != nil {
+			return nil, fmt.Errorf("delete scope: %w", err)
+		}
+		fallbackIdxs, err := fieldIndices(tb.Schema(), scope.FallbackColumns)
+		if err != nil {
+			return nil, fmt.Errorf("delete scope: %w", err)
+		}
+		return func(r int) bool {
+			return matches(tb, idxs, keys, r) || (tb.Column(idxs[0]).IsNull(r) && matches(tb, fallbackIdxs, fallbackKeys, r))
+		}, nil
+	}, nil
 }
 
 // scd2Batches implements SCD2 (type-2) using the same semantics as the SQL

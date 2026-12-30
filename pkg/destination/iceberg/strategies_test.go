@@ -3,12 +3,14 @@ package iceberg
 import (
 	"context"
 	"net/url"
+	"slices"
 	"testing"
 	"time"
 
 	iceberggo "github.com/apache/iceberg-go"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
+	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/require"
 )
 
@@ -863,4 +865,50 @@ func TestReplaceTableWidensArrayElement(t *testing.T) {
 	rows := readTableRows(t, dest, table)
 	require.Len(t, rows.Rows, 1)
 	require.Equal(t, []any{int64(20000000000)}, rows.Rows[0][rows.ColIdx["nums"]])
+}
+
+func TestDeleteInsertTableScopeKeepsOtherApps(t *testing.T) {
+	dest := newHadoopDestination(t)
+	target, staging := "lake.di.scope_target", "lake.di.scope_staging"
+	columns := []string{"id", "token", "app", "store", "day"}
+	tableSchema := &schema.TableSchema{Columns: []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64},
+		{Name: "token", DataType: schema.TypeString, Nullable: true},
+		{Name: "app", DataType: schema.TypeString, Nullable: true},
+		{Name: "store", DataType: schema.TypeString, Nullable: true},
+		{Name: "day", DataType: schema.TypeInt64},
+	}}
+	opts := destination.DeleteInsertOptions{
+		StagingTable: staging, TargetTable: target, IncrementalKey: "day", IntervalStart: int64(0), IntervalEnd: int64(20), Columns: columns,
+		Scope: &source.DeleteScope{Columns: []string{"token"}, FallbackColumns: []string{"app", "store"}},
+	}
+	ids := func() []int64 {
+		var ids []int64
+		for id := range singleRowByKey(t, readTableRows(t, dest, target), "id") {
+			ids = append(ids, id.(int64))
+		}
+		slices.Sort(ids)
+		return ids
+	}
+
+	writeTableRows(t, dest, target, tableSchema, false, [][]any{
+		{int64(1), "a", "Game", "android", int64(10)},
+		{int64(2), "b", "Game", "android", int64(10)},
+		{int64(3), nil, "Game", "android", int64(10)},
+		{int64(4), nil, "Game", "ios", int64(10)},
+		{int64(5), nil, "Other", "ios", int64(10)},
+		{int64(6), "a", "Game", "android", int64(99)},
+		{int64(9), nil, nil, nil, int64(10)},
+		{int64(10), nil, "Game", nil, int64(10)},
+	})
+	writeTableRows(t, dest, staging, tableSchema, true, nil)
+	require.NoError(t, dest.DeleteInsertTable(t.Context(), opts))
+	require.Equal(t, []int64{1, 2, 3, 4, 5, 6, 9, 10}, ids(), "an empty load deletes nothing")
+
+	writeTableRows(t, dest, staging, tableSchema, true, [][]any{
+		{int64(7), "a", "Game", "android", int64(10)},
+		{int64(8), nil, "Other", "android", int64(10)},
+	})
+	require.NoError(t, dest.DeleteInsertTable(t.Context(), opts))
+	require.Equal(t, []int64{2, 4, 5, 6, 7, 8, 9, 10}, ids())
 }

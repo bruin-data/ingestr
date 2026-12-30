@@ -1419,7 +1419,7 @@ func (d *MySQLDestination) DeleteInsertTable(ctx context.Context, opts destinati
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	deleteSQL := buildDeleteInsertDeleteSQL(opts.TargetTable, opts.IncrementalKey, opts.IncrementalPredicate)
+	deleteSQL := buildDeleteInsertDeleteSQL(opts.TargetTable, opts.IncrementalKey, opts.DeletePredicate("target", quoteTable(opts.StagingTable), quoteColumn, true, ""))
 	config.Debug("[DELETE+INSERT] Executing DELETE: %s", deleteSQL)
 
 	if _, err := tx.ExecContext(ctx, deleteSQL, opts.IntervalStart, opts.IntervalEnd); err != nil {
@@ -1646,6 +1646,7 @@ func buildDeleteInsertDeleteSQL(targetTable, incrementalKey, predicate string) s
 		destination.IntervalDeleteCondition("target", key, "?", "?", predicate))
 }
 func (d *MySQLDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *MySQLDestination) SupportsDeleteInsertScope() bool    { return true }
 func (d *MySQLDestination) SupportsSCD2Strategy() bool         { return true }
 func (d *MySQLDestination) SupportsAtomicSwap() bool           { return true }
 func (d *MySQLDestination) SupportsCDCMerge() bool             { return true }

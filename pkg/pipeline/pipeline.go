@@ -486,6 +486,9 @@ func (p *Pipeline) Run(ctx context.Context) (retErr error) {
 	}
 
 	preFetchStrategy := resolveStrategy(p.config, src, table)
+	if preFetchStrategy == config.StrategyDeleteInsert && source.DeleteScopeOf(table) != nil && !canScopeDelete(p.config, dest) {
+		preFetchStrategy = config.StrategyMerge
+	}
 	if fixedStrategy != "" {
 		preFetchStrategy = fixedStrategy
 	}
@@ -3104,6 +3107,12 @@ func resolveStrategy(cfg *config.IngestConfig, src source.Source, table source.S
 		s = config.StrategyReplace
 	}
 	return s
+}
+
+// canScopeDelete reports whether dest can limit a delete+insert to a source.DeleteScope.
+func canScopeDelete(cfg *config.IngestConfig, dest destination.Destination) bool {
+	return destination.SupportsDeleteInsertScope(dest) &&
+		(strings.TrimSpace(cfg.IncrementalPredicate) == "" || destination.SupportsDeleteInsertPredicate(dest))
 }
 
 // resolveInterval reads the incremental key's type from keySchema, which must have --columns overrides applied.

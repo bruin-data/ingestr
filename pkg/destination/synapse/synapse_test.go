@@ -6,7 +6,7 @@ import (
 )
 
 func TestBuildDeleteInsertDeleteSQLUsesTableLock(t *testing.T) {
-	sql := buildDeleteInsertDeleteSQL("dbo.events", "updated_at")
+	sql := buildDeleteInsertDeleteSQL("dbo.events", "updated_at", "")
 
 	if !strings.Contains(sql, "DELETE FROM [dbo].[events] WITH (TABLOCKX, HOLDLOCK)") {
 		t.Fatalf("delete SQL missing table lock: %s", sql)
