@@ -18,7 +18,7 @@ Install `ingestr` with the SDK extra:
 pip install 'ingestr[sdk]'
 ```
 
-The `sdk` extra installs `pyarrow`, which is required for Python data ingestion.
+The `sdk` extra installs `pyarrow` (26.0.1 or newer), which is required for Python data ingestion. The Python package requires Python 3.11 or newer.
 
 ## Ingest rows
 
