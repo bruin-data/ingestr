@@ -51,7 +51,7 @@ NO_COLOR=\033[0m
 OK_COLOR=\033[32;01m
 ERROR_COLOR=\033[31;01m
 
-.PHONY: all clean test test-full test-python build deps generate licenses licenses-check licenses-audit licenses-audit-update licenses-notices-check lint lint-fast lint-full format lint-ci format-ci test-ci setup test-db2-integration cdc-stress-test cdc-postgres-stress-test cdc-mysql-stress-test cdc-mssql-stress-test
+.PHONY: all clean test test-full test-python build deps generate licenses licenses-check licenses-audit licenses-audit-update licenses-notices-check lint lint-fast lint-full format lint-ci format-ci test-ci setup test-db2-integration cdc-stress-test cdc-postgres-stress-test cdc-postgres-stress-workload cdc-mysql-stress-test cdc-mssql-stress-test
 
 .PHONY: actions-lock-update actions-lock-verify
 
@@ -179,10 +179,12 @@ cdc-stress-test: cdc-postgres-stress-test cdc-mysql-stress-test cdc-mssql-stress
 # PostgreSQL and DuckDB in parallel (~6 minutes with the default profile),
 # followed by focused schema-evolution regressions. The high-volume workload
 # remains gated behind the `stress` build tag.
-cdc-postgres-stress-test: generate
+cdc-postgres-stress-workload: generate
 	@echo "$(OK_COLOR)==> Running PostgreSQL CDC complex-workload stress test (default profile: ~6m)$(NO_COLOR)"
 	@$(STRESS_ENV_SETUP); \
 	$(TEST_ENV) go test -tags stress -count=1 -v -timeout 30m -run '^TestPostgresCDC_StressComplexWorkload$$' ./tests/integration/
+
+cdc-postgres-stress-test: cdc-postgres-stress-workload
 	@echo "$(OK_COLOR)==> Running PostgreSQL CDC schema-evolution regressions for DuckDB and MySQL$(NO_COLOR)"
 	@$(STRESS_ENV_SETUP); \
 	INTEGRATION_BACKENDS=postgres,mysql $(TEST_ENV) go test -tags integration -count=1 -v -timeout 5m -run '^TestPostgresCDC_StreamingSchemaEvolution_(DuckDB|MySQL)$$' ./tests/integration/

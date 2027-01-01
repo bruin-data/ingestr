@@ -25,6 +25,7 @@ import (
 // replay published changes across batch resumes and a stream restart, while
 // unpublished writes advance WAL in between.
 func TestStandbyBatchAndStreamResumeExactly(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}

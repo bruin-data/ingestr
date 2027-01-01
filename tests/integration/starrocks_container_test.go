@@ -89,7 +89,7 @@ func startStarRocksContainerWithCleanup(ctx context.Context, t *testing.T) (dsn,
 	dsn, uri, closeProxy := proxyStarRocksPorts(t, host, port.Port(), fePort.Port(), bePort.Port())
 	cleanup = func() {
 		closeProxy()
-		_ = container.Terminate(context.Background())
+		_ = container.Terminate(context.Background(), testcontainers.StopTimeout(0))
 	}
 
 	handedOff = true

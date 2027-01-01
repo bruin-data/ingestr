@@ -16,6 +16,7 @@ import (
 )
 
 func TestNormalSnapshotSpoolFiniteRunKeepsReplayEndpoint(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("requires PostgreSQL logical replication")
 	}

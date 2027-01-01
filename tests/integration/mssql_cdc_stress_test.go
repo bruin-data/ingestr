@@ -125,7 +125,7 @@ func msqStressSourceContainer(t *testing.T, ctx context.Context) (testcontainers
 		),
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	t.Cleanup(func() { _ = container.Terminate(ctx, testcontainers.StopTimeout(0)) })
 
 	host, err := container.Host(ctx)
 	require.NoError(t, err)

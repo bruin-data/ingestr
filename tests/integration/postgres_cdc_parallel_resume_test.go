@@ -186,7 +186,7 @@ func TestPostgresCDCParallelSnapshotDurableResume(t *testing.T) {
 			destinationURI.RawQuery = params.Encode()
 			destinationURI.Scheme = "parallelresumepostgres"
 			cfg := config.DefaultConfig()
-			cfg.SourceURI = strings.Replace(sourceURI, "postgres://", "postgres+cdc://", 1) + "&publication=parallel_resume_pub&slot=parallel_resume_slot&dest_schema=landing"
+			cfg.SourceURI = strings.Replace(sourceURI, "postgres://", "postgres+cdc://", 1) + "&discover_interval=1s&publication=parallel_resume_pub&slot=parallel_resume_slot&dest_schema=landing"
 			cfg.SourceTables = []string{"public.items", "public.anchor"}
 			cfg.DestURI = destinationURI.String()
 			cfg.CDCTableNaming = config.TableNamingTable

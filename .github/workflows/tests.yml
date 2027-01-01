@@ -39,8 +39,7 @@ jobs:
   test:
     runs-on: depot-ubuntu-24.04-4
     env:
-      # DuckDB's ADBC driver can crash when several package test binaries load it
-      # at the same time under race builds.
+      GORACE: atexit_sleep_ms=0
       TEST_CONCURRENCY: "1"
     steps:
       - uses: actions/checkout@v7.0.1
@@ -53,10 +52,27 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v10.3.3
       - name: Run full test suite
-        run: make test-full
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            make generate
+            # Only the packages that install DuckDB's ADBC driver need to run serially under -race.
+            packages=$(go list -f '{{.ImportPath}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./...)
+            export SF_DISABLE_MINICORE=true INGESTR_QUIET_PROGRESS=1
+            awk '!/\/internal\/adbctest/ {print $1}' <<< "$packages" | xargs go test -short -race -cover -p 4 -timeout 5m
+            # Lock execution, not compilation and linking.
+            awk '/\/internal\/adbctest/ {print $1}' <<< "$packages" | xargs go test -short -race -cover -p 4 -timeout 5m -exec "flock $RUNNER_TEMP/adbc.lock"
+            make test-python
+          else
+            make test-full
+          fi
 
   end2end:
+    name: ${{ matrix.suite == 'all' && 'end2end' || format('end2end ({0})', matrix.suite) }}
     runs-on: depot-ubuntu-24.04-4
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(github.event_name == 'pull_request' && '["packages","clickhouse","trino","postgres-source","postgres","mssql","mysql","streaming","services","destinations","starrocks","other"]' || '["all"]') }}
     env:
       # Skip the testcontainers reaper (ryuk) container. Safe on ephemeral CI
       # runners — they're destroyed after the job, no orphan-container risk.
@@ -65,9 +81,14 @@ jobs:
       - uses: actions/checkout@v7.0.1
 
       - name: Pre-pull testcontainer images (background)
+        if: matrix.suite == 'all'
         # Pull in parallel with go-test compilation; testcontainers will
         # find the image already cached and skip its own pull.
         run: hack/pull-test-images.sh
+
+      - name: Pre-pull StarRocks during setup
+        if: matrix.suite == 'starrocks' || matrix.suite == 'destinations'
+        run: docker pull starrocks/allin1-ubuntu:3.3-latest >/dev/null 2>&1 &
 
       - name: Setup Go
         uses: actions/setup-go@v7.0.0
@@ -75,7 +96,13 @@ jobs:
           go-version-file: 'go.mod'
           cache-dependency-path: "go.sum"
       - name: Run integration tests
+        if: matrix.suite == 'all'
         run: make test-integration
+      - name: Run PR integration tests
+        if: matrix.suite != 'all'
+        run: |
+          make generate
+          bash hack/test-pr-integration.sh "${{ matrix.suite }}"
 
   cdc-stress:
     name: ${{ matrix.name }}
@@ -86,7 +113,8 @@ jobs:
       matrix:
         include:
           - name: postgres-cdc-stress-test
-            target: cdc-postgres-stress-test
+            # The postgres PR integration group already runs both schema-evolution tests.
+            target: ${{ github.event_name == 'pull_request' && 'cdc-postgres-stress-workload' || 'cdc-postgres-stress-test' }}
             images: |
               postgres:16-alpine
           - name: mysql-cdc-stress-test
@@ -102,6 +130,8 @@ jobs:
     env:
       GOFLAGS: "-p=1"
       TESTCONTAINERS_RYUK_DISABLED: "true"
+      # stressEventDelay distributes late tables and schema changes over the load window.
+      STRESS_LOAD_DURATION: ${{ github.event_name == 'pull_request' && '50s' || '3m' }}
     steps:
       - uses: actions/checkout@v7.0.1
 

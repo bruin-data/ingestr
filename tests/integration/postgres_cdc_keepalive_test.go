@@ -5,8 +5,7 @@ package integration
 import (
 	"context"
 	"fmt"
-	"net/url"
-	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,79 +13,38 @@ import (
 	"github.com/bruin-data/ingestr/internal/registry"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/destination/duckdb"
-	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
-// slowDuckDBDestination wraps a real DuckDB destination and sleeps for a
-// configurable duration before each Write / WriteParallel. It exists only to
-// drive the destination-write phase of a CDC batch run past the source's
-// wal_sender_timeout so the keepalive goroutine in postgres_cdc.Source can be
-// regression-tested.
 type slowDuckDBDestination struct {
 	*duckdb.DuckDBDestination
-	writeDelay time.Duration
-}
-
-func newSlowDuckDB() *slowDuckDBDestination {
-	return &slowDuckDBDestination{DuckDBDestination: duckdb.NewDuckDBDestination()}
 }
 
 func (s *slowDuckDBDestination) Schemes() []string { return []string{"slowduckdb"} }
 
 func (s *slowDuckDBDestination) GetScheme() string { return "duckdb" }
 
-// Connect parses our scheme's `delay` query param, then forwards to the
-// embedded DuckDB destination with a rewritten `duckdb://` URI.
 func (s *slowDuckDBDestination) Connect(ctx context.Context, uri string) error {
-	parsed, err := url.Parse(uri)
-	if err != nil {
-		return fmt.Errorf("invalid slowduckdb URI: %w", err)
-	}
-	q := parsed.Query()
-	if raw := q.Get("delay"); raw != "" {
-		d, err := time.ParseDuration(raw)
-		if err != nil {
-			return fmt.Errorf("invalid delay %q: %w", raw, err)
-		}
-		s.writeDelay = d
-		q.Del("delay")
-	}
-	parsed.Scheme = "duckdb"
-	parsed.RawQuery = q.Encode()
-	return s.DuckDBDestination.Connect(ctx, parsed.String())
+	return s.DuckDBDestination.Connect(ctx, strings.TrimPrefix(uri, "slow"))
 }
 
-func (s *slowDuckDBDestination) Write(ctx context.Context, records <-chan source.RecordBatchResult, opts destination.WriteOptions) error {
-	if err := s.sleep(ctx); err != nil {
-		return err
-	}
-	return s.DuckDBDestination.Write(ctx, records, opts)
-}
-
-func (s *slowDuckDBDestination) WriteParallel(ctx context.Context, records <-chan source.RecordBatchResult, opts destination.WriteOptions) error {
-	if err := s.sleep(ctx); err != nil {
-		return err
-	}
-	return s.DuckDBDestination.WriteParallel(ctx, records, opts)
-}
-
-func (s *slowDuckDBDestination) sleep(ctx context.Context) error {
-	if s.writeDelay <= 0 {
-		return nil
-	}
+// Delay once after reading through the WAL barrier, before FinalizeBatch can
+// acknowledge it. Staging and checkpoint writes don't need separate delays.
+func (s *slowDuckDBDestination) MergeCDCTablesAtomically(ctx context.Context, merges []destination.CDCAtomicTableMerge) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(s.writeDelay):
-		return nil
+	case <-time.After(10 * time.Second):
+		return s.DuckDBDestination.MergeCDCTablesAtomically(ctx, merges)
 	}
 }
 
 func init() {
-	registry.Default.RegisterDestination([]string{"slowduckdb"}, func() interface{} { return newSlowDuckDB() })
+	registry.Default.RegisterDestination([]string{"slowduckdb"}, func() interface{} {
+		return &slowDuckDBDestination{DuckDBDestination: duckdb.NewDuckDBDestination()}
+	})
 }
 
 // setupPostgresCDCContainerWithTimeout is a variant of setupPostgresCDCContainer
@@ -157,13 +115,7 @@ func TestPostgresCDC_BatchRunAdvancesSlotWithSlowWrites(t *testing.T) {
 	defer func() { _ = sourceContainer.Terminate(ctx) }()
 	setupCDCSource(t, ctx, sourceConnString)
 
-	tmpDir, err := os.MkdirTemp("", "cdc_slot_keepalive_*")
-	require.NoError(t, err)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-
-	// slowduckdb adds a 10s sleep before each Write/WriteParallel call,
-	// pushing the destination phase past the 8s wal_sender_timeout above.
-	destURI := fmt.Sprintf("slowduckdb:///%s/test.duckdb?delay=10s", tmpDir)
+	destURI := "slowduckdb://" + t.TempDir() + "/test.duckdb"
 	cdcSourceURI := "postgres+cdc://" + sourceConnString[len("postgres://"):] + "&publication=test_pub&mode=batch"
 
 	assertBatchRunsAdvanceSlot(t, ctx, sourceConnString, func() *config.IngestConfig {

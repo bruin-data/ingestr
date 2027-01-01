@@ -27,30 +27,6 @@ type mysqlCDCRegressionHarness struct {
 	destDB    *sql.DB
 }
 
-func newMySQLCDCRegressionHarness(t *testing.T, ctx context.Context, sourceOptions ...string) *mysqlCDCRegressionHarness {
-	t.Helper()
-
-	sourceCommand := []string{
-		"--server-id=21777",
-		"--log-bin=mysql-bin",
-		"--gtid-mode=ON",
-		"--enforce-gtid-consistency=ON",
-		"--binlog-format=ROW",
-		"--binlog-row-image=FULL",
-		"--max-connections=100",
-	}
-	sourceCommand = append(sourceCommand, sourceOptions...)
-	_, sourceURI, sourceDSN := mysqlStressContainer(t, ctx, sourceCommand)
-	_, destURI, destDSN := mysqlStressContainer(t, ctx, []string{"--max-connections=100"})
-
-	return &mysqlCDCRegressionHarness{
-		sourceURI: mysqlCDCRegressionSourceURI(t, sourceURI),
-		destURI:   destURI,
-		sourceDB:  mysqlStressOpenDB(t, sourceDSN, 12),
-		destDB:    mysqlStressOpenDB(t, destDSN, 12),
-	}
-}
-
 func mysqlCDCRegressionSourceURI(t *testing.T, rawURI string) string {
 	t.Helper()
 	u, err := url.Parse(rawURI)
@@ -108,8 +84,29 @@ func TestMySQLCDC_StressCorrectnessRegressions(t *testing.T) {
 		t.Skip("skipping stress test: Docker provider is not available/healthy")
 	}
 
+	// These cases run serially. Share the servers, but start each case with fresh
+	// sessions, tables and CDC state. Compression and row images are session settings.
+	_, sourceURI, sourceDSN := mysqlStressContainer(t, ctx, []string{
+		"--server-id=21777", "--log-bin=mysql-bin", "--gtid-mode=ON", "--enforce-gtid-consistency=ON",
+		"--binlog-format=ROW", "--binlog-row-image=FULL", "--max-connections=100",
+	})
+	_, destURI, destDSN := mysqlStressContainer(t, ctx, []string{"--max-connections=100"})
+	newHarness := func(t *testing.T) *mysqlCDCRegressionHarness {
+		t.Helper()
+		h := &mysqlCDCRegressionHarness{
+			sourceURI: mysqlCDCRegressionSourceURI(t, sourceURI),
+			destURI:   destURI,
+			sourceDB:  mysqlStressOpenDB(t, sourceDSN, 12),
+			destDB:    mysqlStressOpenDB(t, destDSN, 12),
+		}
+		require.NoError(t, execMySQLCDCRegression(ctx, h.sourceDB, "DROP TABLE IF EXISTS cdc_regression_items, uncaptured_items"))
+		require.NoError(t, execMySQLCDCRegression(ctx, h.destDB, "DROP TABLE IF EXISTS cdc_regression_items"))
+		require.NoError(t, execMySQLCDCRegression(ctx, h.destDB, "DROP DATABASE IF EXISTS _bruin_staging"))
+		return h
+	}
+
 	t.Run("compressed transaction payload", func(t *testing.T) {
-		h := newMySQLCDCRegressionHarness(t, ctx, "--binlog-transaction-compression=ON")
+		h := newHarness(t)
 		require.NoError(t, execMySQLCDCRegression(ctx, h.sourceDB, `CREATE TABLE cdc_regression_items (
 			id BIGINT NOT NULL PRIMARY KEY,
 			payload MEDIUMTEXT NULL
@@ -181,7 +178,7 @@ func TestMySQLCDC_StressCorrectnessRegressions(t *testing.T) {
 	})
 
 	t.Run("truncate table", func(t *testing.T) {
-		h := newMySQLCDCRegressionHarness(t, ctx)
+		h := newHarness(t)
 		require.NoError(t, execMySQLCDCRegression(ctx, h.sourceDB, `CREATE TABLE cdc_regression_items (
 			id BIGINT NOT NULL PRIMARY KEY,
 			payload TEXT NULL
@@ -198,7 +195,7 @@ func TestMySQLCDC_StressCorrectnessRegressions(t *testing.T) {
 	})
 
 	t.Run("xa rollback", func(t *testing.T) {
-		h := newMySQLCDCRegressionHarness(t, ctx)
+		h := newHarness(t)
 		require.NoError(t, execMySQLCDCRegression(ctx, h.sourceDB, `CREATE TABLE cdc_regression_items (
 			id BIGINT NOT NULL PRIMARY KEY,
 			payload TEXT NULL
@@ -252,7 +249,7 @@ func TestMySQLCDC_StressCorrectnessRegressions(t *testing.T) {
 	})
 
 	t.Run("producer session uses noblob row image", func(t *testing.T) {
-		h := newMySQLCDCRegressionHarness(t, ctx)
+		h := newHarness(t)
 		require.NoError(t, execMySQLCDCRegression(ctx, h.sourceDB, `CREATE TABLE cdc_regression_items (
 			id BIGINT NOT NULL PRIMARY KEY,
 			payload TEXT NULL,
@@ -275,7 +272,7 @@ func TestMySQLCDC_StressCorrectnessRegressions(t *testing.T) {
 	})
 
 	t.Run("unresolved empty xa transactions are bounded", func(t *testing.T) {
-		h := newMySQLCDCRegressionHarness(t, ctx)
+		h := newHarness(t)
 		h.sourceURI = mysqlCDCRegressionURIParam(t, h.sourceURI, "xa_pending_limit", "2")
 		require.NoError(t, execMySQLCDCRegression(ctx, h.sourceDB, `CREATE TABLE cdc_regression_items (
 			id BIGINT NOT NULL PRIMARY KEY,
@@ -309,7 +306,7 @@ func TestMySQLCDC_StressCorrectnessRegressions(t *testing.T) {
 	})
 
 	t.Run("xa payload bytes are bounded", func(t *testing.T) {
-		h := newMySQLCDCRegressionHarness(t, ctx)
+		h := newHarness(t)
 		h.sourceURI = mysqlCDCRegressionURIParam(t, h.sourceURI, "xa_buffer_bytes_limit", "4096")
 		require.NoError(t, execMySQLCDCRegression(ctx, h.sourceDB, `CREATE TABLE cdc_regression_items (
 			id BIGINT NOT NULL PRIMARY KEY,
@@ -347,7 +344,7 @@ func TestMySQLCDC_StressCorrectnessRegressions(t *testing.T) {
 	})
 
 	t.Run("resume lookup failure", func(t *testing.T) {
-		h := newMySQLCDCRegressionHarness(t, ctx)
+		h := newHarness(t)
 		h.destURI = mysqlCDCRegressionURIParam(t, h.destURI, "lock_wait_timeout", "1")
 		require.NoError(t, execMySQLCDCRegression(ctx, h.sourceDB, `CREATE TABLE cdc_regression_items (
 			id BIGINT NOT NULL PRIMARY KEY,
@@ -375,7 +372,7 @@ func TestMySQLCDC_StressCorrectnessRegressions(t *testing.T) {
 	})
 
 	t.Run("recovery snapshot replaces stale target", func(t *testing.T) {
-		h := newMySQLCDCRegressionHarness(t, ctx)
+		h := newHarness(t)
 		require.NoError(t, execMySQLCDCRegression(ctx, h.sourceDB, `CREATE TABLE cdc_regression_items (
 			id BIGINT NOT NULL PRIMARY KEY,
 			payload TEXT NULL
@@ -408,7 +405,7 @@ func TestMySQLCDC_StressCorrectnessRegressions(t *testing.T) {
 	})
 
 	t.Run("concurrent connector run is rejected", func(t *testing.T) {
-		h := newMySQLCDCRegressionHarness(t, ctx)
+		h := newHarness(t)
 		require.NoError(t, execMySQLCDCRegression(ctx, h.sourceDB, `CREATE TABLE cdc_regression_items (
 			id BIGINT NOT NULL PRIMARY KEY,
 			payload TEXT NULL
@@ -438,7 +435,7 @@ func TestMySQLCDC_StressCorrectnessRegressions(t *testing.T) {
 	})
 
 	t.Run("full refresh uses a fenced atomic swap", func(t *testing.T) {
-		h := newMySQLCDCRegressionHarness(t, ctx)
+		h := newHarness(t)
 		require.NoError(t, execMySQLCDCRegression(ctx, h.sourceDB, `CREATE TABLE cdc_regression_items (
 			id BIGINT NOT NULL PRIMARY KEY,
 			payload TEXT NULL
@@ -462,7 +459,7 @@ func TestMySQLCDC_StressCorrectnessRegressions(t *testing.T) {
 	})
 
 	t.Run("partial target row skips earlier rows in one event", func(t *testing.T) {
-		h := newMySQLCDCRegressionHarness(t, ctx)
+		h := newHarness(t)
 		require.NoError(t, execMySQLCDCRegression(ctx, h.sourceDB, `CREATE TABLE cdc_regression_items (
 			id BIGINT NOT NULL PRIMARY KEY,
 			payload TEXT NULL
@@ -488,7 +485,7 @@ func TestMySQLCDC_StressCorrectnessRegressions(t *testing.T) {
 	})
 
 	t.Run("legacy state position column is widened", func(t *testing.T) {
-		h := newMySQLCDCRegressionHarness(t, ctx)
+		h := newHarness(t)
 		require.NoError(t, execMySQLCDCRegression(ctx, h.sourceDB, `CREATE TABLE cdc_regression_items (
 			id BIGINT NOT NULL PRIMARY KEY,
 			payload TEXT NULL

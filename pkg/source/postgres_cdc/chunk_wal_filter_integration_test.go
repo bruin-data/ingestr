@@ -12,6 +12,7 @@ import (
 )
 
 func TestChunkedSnapshotDefersFutureWritesAcrossResume(t *testing.T) {
+	t.Parallel()
 	f := newSerialSnapshotFixture(t)
 	f.opts.PageSize = 1
 	f.opts.CDCChunkedSnapshot.ChunkSize = 20

@@ -278,7 +278,7 @@ func TestMain(m *testing.M) {
 		pgSource.container, pgDest.container, chDest.container,
 		mysqlDest.container, mssqlDest.container, oracleDest.container, cratedbDest.container,
 		maxcomputeDest.container, minioShared.container, dynamoDBDest.container,
-		cassandraShared.container, elasticShared.container,
+		cassandraShared.container, elasticShared.container, rabbitmqShared.container, mqttShared.container,
 	}
 	var twg sync.WaitGroup
 	for _, c := range containers {
@@ -286,17 +286,11 @@ func TestMain(m *testing.M) {
 			twg.Add(1)
 			go func(c testcontainers.Container) {
 				defer twg.Done()
-				_ = c.Terminate(ctx)
+				_ = c.Terminate(ctx, testcontainers.StopTimeout(0))
 			}(c)
 		}
 	}
 	twg.Wait()
-	if rabbitmqShared.container != nil {
-		_ = rabbitmqShared.container.Terminate(ctx)
-	}
-	if mqttShared.container != nil {
-		_ = mqttShared.container.Terminate(ctx)
-	}
 	if maxcomputeDest.dbPath != "" {
 		_ = os.Remove(maxcomputeDest.dbPath)
 	}
