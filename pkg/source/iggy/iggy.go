@@ -155,11 +155,18 @@ func (r *topicRead) batch(ctx context.Context, partitions []iggcon.PartitionCont
 		if p.MessagesCount == 0 {
 			continue
 		}
-		cursor := iggcon.FirstPollingStrategy().WithContext(p.Context)
-		for {
+		start := iggcon.FirstPollingStrategy()
+		if r.opts.IntervalStart != nil {
+			start = iggcon.TimestampPollingStrategy(uint64(max(r.opts.IntervalStart.UnixMicro(), 0)))
+		}
+		cursor := start.WithContext(p.Context)
+		for first := true; ; first = false {
 			page, err := r.s.client.PollMessages(ctx, r.s.stream, r.topic, p.Id, iggcon.DefaultConsumer(), cursor, iggcon.DefaultPollOptions())
 			if err != nil {
 				return fmt.Errorf("iggy: poll partition %d: %w", p.Id, err)
+			}
+			if len(page.Messages) == 0 && first && r.opts.IntervalStart != nil {
+				break
 			}
 			if len(page.Messages) == 0 {
 				return fmt.Errorf("iggy: partition %d ended before offset %d", p.Id, p.CurrentOffset)

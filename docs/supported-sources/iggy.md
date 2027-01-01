@@ -14,7 +14,7 @@ Set `stream` to the stream name and `--source-table` to the topic name. URL-enco
 
 ## Batch
 
-At the start of a read, ingestr records the last offset in every partition. It reads retained messages through those offsets without changing consumer offsets. The default strategy is replace. Use `--interval-start` and `--interval-end` to filter by the time the broker received each message. Both bounds are inclusive. Filtering happens on the client.
+At the start of a read, ingestr records the last offset in every partition. It reads retained messages through those offsets without changing consumer offsets. The default strategy is replace. Use `--interval-start` and `--interval-end` to filter by the time the broker received each message. Both bounds are inclusive. With `--interval-start`, each partition is read from the first message at or after that time.
 
 | Column | Type | Contents |
 | --- | --- | --- |
