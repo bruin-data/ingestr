@@ -46,7 +46,7 @@ func TestSchemaEvolutionWidensUnboundedPrimaryKeyToIndexableLength(t *testing.T)
 	require.NoError(t, err)
 	require.Equal(t, []string{
 		"ALTER TABLE app.attachments MODIFY COLUMN `narrow_key` VARCHAR(768) NOT NULL",
-		"ALTER TABLE app.attachments MODIFY COLUMN `note` TEXT NULL",
+		"ALTER TABLE app.attachments MODIFY COLUMN `note` LONGTEXT NULL",
 	}, statements)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
@@ -367,7 +367,7 @@ func TestSchemaEvolutionFitsStringKeysIntoTheKeyLimit(t *testing.T) {
 			name:   "non-key columns are not capped",
 			dest:   []keyTestColumn{varchar("k", 100, true), varchar("note", 100, false)},
 			source: []schema.Column{source("k", 0), source("note", 0)},
-			want:   []string{modify("k", "VARCHAR(768) NOT NULL"), modify("note", "TEXT NULL")},
+			want:   []string{modify("k", "VARCHAR(768) NOT NULL"), modify("note", "LONGTEXT NULL")},
 		},
 		{
 			name:   "tables without a primary key are not capped",

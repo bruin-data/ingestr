@@ -35,9 +35,9 @@ func MapDataTypeToMySQL(col schema.Column) string {
 		if col.MaxLength > 0 && col.MaxLength <= 16383 {
 			return fmt.Sprintf("VARCHAR(%d)", col.MaxLength)
 		}
-		return "TEXT"
+		return "LONGTEXT"
 	case schema.TypeBinary:
-		return "BLOB"
+		return "LONGBLOB"
 	case schema.TypeDate:
 		return "DATE"
 	case schema.TypeTime:
@@ -55,6 +55,6 @@ func MapDataTypeToMySQL(col schema.Column) string {
 	case schema.TypeInterval:
 		return "VARCHAR(255)"
 	default:
-		return "TEXT"
+		return "LONGTEXT"
 	}
 }
