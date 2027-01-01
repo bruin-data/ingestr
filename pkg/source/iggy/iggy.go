@@ -1,6 +1,7 @@
 package iggy
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -22,6 +23,9 @@ import (
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
 )
+
+// The client retries a failed connection until its context ends.
+var connectTimeout = 10 * time.Second
 
 type Source struct {
 	client            iggcon.Client
@@ -60,9 +64,11 @@ func (s *Source) Connect(ctx context.Context, raw string) error {
 	if err != nil {
 		return fmt.Errorf("iggy: create client: %w", err)
 	}
-	if err = c.Connect(ctx); err != nil {
+	connectCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	if err = c.Connect(connectCtx); err != nil {
 		_ = c.Close()
-		return fmt.Errorf("iggy: connect: %w", err)
+		return fmt.Errorf("iggy: connect to %s: %w", u.Host, err)
 	}
 	s.client = c
 	return nil
@@ -290,7 +296,8 @@ func (r *topicRead) row(page *iggcon.PolledMessage, m iggcon.IggyMessage) map[st
 }
 
 func encodePayload(b []byte) (string, string) {
-	if !utf8.Valid(b) {
+	// PostgreSQL cannot store a zero byte in JSON.
+	if !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
 		return `"` + base64.StdEncoding.EncodeToString(b) + `"`, "base64"
 	}
 	if json.Valid(b) {
