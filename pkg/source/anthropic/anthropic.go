@@ -2,6 +2,7 @@ package anthropic
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -171,10 +172,31 @@ func (s *AnthropicSource) fetch(ctx context.Context, endpoint string, params map
 	}
 
 	if !resp.IsSuccess() {
-		return nil, fmt.Errorf("API returned status %d for %s: %s", resp.StatusCode(), endpoint, resp.String())
+		return nil, &statusError{endpoint: endpoint, status: resp.StatusCode(), body: resp.String()}
 	}
 
 	return result, nil
+}
+
+type statusError struct {
+	endpoint string
+	status   int
+	body     string
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("API returned status %d for %s: %s", e.status, e.endpoint, e.body)
+}
+
+// isUnavailableWorkspaceErr reports whether the API refused this one workspace (400 or 403;
+// fetch already treats 404 as no data). Other errors (network, revoked key, rate limit,
+// server) say nothing about the workspace and must fail the load.
+func isUnavailableWorkspaceErr(err error) bool {
+	var se *statusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	return se.status == http.StatusBadRequest || se.status == http.StatusForbidden
 }
 
 func (s *AnthropicSource) readClaudeCodeUsage(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
@@ -245,8 +267,7 @@ func (s *AnthropicSource) readClaudeCodeUsage(ctx context.Context, opts source.R
 
 			resp, err := s.fetch(ctx, "/v1/organizations/usage_report/claude_code", params)
 			if err != nil {
-				config.Debug("[ANTHROPIC] Error fetching claude_code_usage for %s: %v", dateStr, err)
-				break
+				return fmt.Errorf("failed to fetch claude_code_usage for %s: %w", dateStr, err)
 			}
 			if resp == nil {
 				break
@@ -810,8 +831,11 @@ func (s *AnthropicSource) readWorkspaceMembers(ctx context.Context, opts source.
 			endpoint := fmt.Sprintf("/v1/organizations/workspaces/%s/members", workspaceID)
 			resp, err := s.fetch(ctx, endpoint, params)
 			if err != nil {
-				config.Debug("[ANTHROPIC] Error fetching members for workspace %s: %v", workspaceID, err)
-				break
+				if isUnavailableWorkspaceErr(err) {
+					config.Debug("[ANTHROPIC] Skipping members of workspace %s: %v", workspaceID, err)
+					break
+				}
+				return fmt.Errorf("failed to fetch members of workspace %s: %w", workspaceID, err)
 			}
 			if resp == nil {
 				break
