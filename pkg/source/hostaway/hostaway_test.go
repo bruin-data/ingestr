@@ -3,9 +3,11 @@ package hostaway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -313,4 +315,66 @@ func TestFilterByInterval(t *testing.T) {
 			t.Error("expected false when field is empty string with interval")
 		}
 	})
+}
+
+func TestFetchPerResourceParallelErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr bool
+	}{
+		{name: "400 skipped", status: http.StatusBadRequest, wantErr: false},
+		{name: "403 skipped", status: http.StatusForbidden, wantErr: false},
+		{name: "404 skipped", status: http.StatusNotFound, wantErr: false},
+		{name: "401 fails", status: http.StatusUnauthorized, wantErr: true},
+		{name: "429 fails", status: http.StatusTooManyRequests, wantErr: true},
+		{name: "500 fails", status: http.StatusInternalServerError, wantErr: true},
+		{name: "invalid json fails", status: http.StatusOK, body: "{invalid", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/listings/2/feeSettings" {
+					w.WriteHeader(tt.status)
+					if tt.body != "" {
+						_, _ = fmt.Fprint(w, tt.body)
+					}
+					return
+				}
+				_, _ = fmt.Fprint(w, `{"status":"success","result":[{"id":1}]}`)
+			}))
+			defer srv.Close()
+
+			s := &HostawaySource{client: httpclient.New(httpclient.WithBaseURL(srv.URL), httpclient.WithDisableRetry())}
+			defer func() { require.NoError(t, s.client.Close()) }()
+
+			ids := []json.Number{"1", "2", "3"}
+			results := make(chan source.RecordBatchResult, 10)
+			done := make(chan int64, 1)
+			go func() {
+				var rows int64
+				for res := range results {
+					if res.Batch != nil {
+						rows += res.Batch.NumRows()
+						res.Batch.Release()
+					}
+				}
+				done <- rows
+			}()
+
+			err := s.fetchPerResourceParallel(context.Background(), ids, "/listings/%s/feeSettings", "listing_fee_settings", source.ReadOptions{}, results)
+			close(results)
+			rows := <-done
+
+			if tt.wantErr {
+				require.Error(t, err)
+				require.True(t, strings.Contains(err.Error(), "/listings/2/feeSettings"), "expected error to mention endpoint, got: %v", err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, int64(2), rows)
+		})
+	}
 }

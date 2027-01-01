@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -722,6 +723,13 @@ func (s *HostawaySource) fetchPerResourceParallel(ctx context.Context, ids []jso
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, 1)
+	recordErr := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+		cancel()
+	}
 
 	for i := 0; i < parallelism; i++ {
 		wg.Add(1)
@@ -736,11 +744,7 @@ func (s *HostawaySource) fetchPerResourceParallel(ctx context.Context, ids []jso
 				}
 				record, err := arrowconv.ItemsToArrowRecordWithSchema(batch, nil, opts.ExcludeColumns)
 				if err != nil {
-					select {
-					case errCh <- fmt.Errorf("failed to convert %s to Arrow: %w", label, err):
-					default:
-					}
-					cancel()
+					recordErr(fmt.Errorf("failed to convert %s to Arrow: %w", label, err))
 					return false
 				}
 				select {
@@ -763,18 +767,22 @@ func (s *HostawaySource) fetchPerResourceParallel(ctx context.Context, ids []jso
 				endpoint := fmt.Sprintf(endpointPattern, id.String())
 				resp, err := s.client.R(workerCtx).Get(endpoint)
 				if err != nil {
-					config.Debug("[HOSTAWAY] failed to fetch %s for id %s: %v", label, id, err)
-					continue
+					recordErr(fmt.Errorf("failed to fetch %s for id %s (%s): %w", label, id, endpoint, err))
+					return
 				}
 				if !resp.IsSuccess() {
-					config.Debug("[HOSTAWAY] %s for id %s returned status %d", label, id, resp.StatusCode())
-					continue
+					if isUnavailableResourceStatus(resp.StatusCode()) {
+						config.Debug("[HOSTAWAY] %s for id %s returned status %d, skipping", label, id, resp.StatusCode())
+						continue
+					}
+					recordErr(fmt.Errorf("failed to fetch %s for id %s (%s): status %d: %s", label, id, endpoint, resp.StatusCode(), resp.String()))
+					return
 				}
 
 				items, err := extractResult(resp.Body())
 				if err != nil {
-					config.Debug("[HOSTAWAY] failed to parse %s for id %s: %v", label, id, err)
-					continue
+					recordErr(fmt.Errorf("failed to parse %s for id %s (%s): %w", label, id, endpoint, err))
+					return
 				}
 
 				if len(filters) > 0 && filters[0] != nil {
@@ -815,6 +823,18 @@ func (s *HostawaySource) fetchPerResourceParallel(ctx context.Context, ids []jso
 	case err := <-errCh:
 		return err
 	default:
-		return nil
+		return ctx.Err()
+	}
+}
+
+// isUnavailableResourceStatus reports whether Hostaway answered that it has no
+// sub-resource for this specific id. Other statuses (expired token, rate limit,
+// server error) indicate a broader failure and must fail the load.
+func isUnavailableResourceStatus(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound:
+		return true
+	default:
+		return false
 	}
 }
