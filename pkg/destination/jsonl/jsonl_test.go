@@ -21,6 +21,8 @@ func TestWriteRecordBatchCells(t *testing.T) {
 		input string
 		want  string
 	}{
+		{"time_microseconds", &arrow.Time64Type{Unit: arrow.Microsecond}, `["09:30:00","09:30:00.123456",null]`, "{\"value\":\"09:30:00\"}\n{\"value\":\"09:30:00.123456\"}\n{\"value\":null}\n"},
+		{"time_nanoseconds", &arrow.Time64Type{Unit: arrow.Nanosecond}, `["09:30:00","23:59:59.000001",null]`, "{\"value\":\"09:30:00\"}\n{\"value\":\"23:59:59.000001\"}\n{\"value\":null}\n"},
 		{"uint8", arrow.PrimitiveTypes.Uint8, `[7,255,null]`, "{\"value\":7}\n{\"value\":255}\n{\"value\":null}\n"},
 		{"uint16", arrow.PrimitiveTypes.Uint16, `[7,65535,null]`, "{\"value\":7}\n{\"value\":65535}\n{\"value\":null}\n"},
 		{"uint32", arrow.PrimitiveTypes.Uint32, `[7,4294967295,null]`, "{\"value\":7}\n{\"value\":4294967295}\n{\"value\":null}\n"},

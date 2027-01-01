@@ -30,6 +30,8 @@ func TestWriteRecordBatchCells(t *testing.T) {
 		{"map", arrow.MapOf(arrow.PrimitiveTypes.Int64, arrow.BinaryTypes.String), `[[{"key":2,"value":"two"},{"key":2,"value":null}],[],null]`, []string{`[{"key":2,"value":"two"},{"key":2,"value":null}]`, `[]`, ""}},
 		{"time_microseconds", &arrow.Time64Type{Unit: arrow.Microsecond}, `["01:00:00","23:12:34",null]`, []string{"01:00:00", "23:12:34", ""}},
 		{"time_nanoseconds", &arrow.Time64Type{Unit: arrow.Nanosecond}, `["01:00:00","23:12:34",null]`, []string{"01:00:00", "23:12:34", ""}},
+		{"time_fraction_microseconds", &arrow.Time64Type{Unit: arrow.Microsecond}, `["09:30:00.123456","23:59:59.000001",null]`, []string{"09:30:00.123456", "23:59:59.000001", ""}},
+		{"time_fraction_nanoseconds", &arrow.Time64Type{Unit: arrow.Nanosecond}, `["09:30:00.5","23:59:59.000001",null]`, []string{"09:30:00.500000", "23:59:59.000001", ""}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

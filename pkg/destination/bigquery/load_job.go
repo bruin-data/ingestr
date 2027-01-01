@@ -23,6 +23,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"github.com/bruin-data/ingestr/internal/arrowutil"
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/databuffer"
 	"github.com/bruin-data/ingestr/pkg/destination"
@@ -1528,19 +1529,7 @@ func extractJSONLValue(arr arrow.Array, idx int) any {
 	case *array.Date64:
 		return a.Value(idx).ToTime().Format("2006-01-02")
 	case *array.Time64:
-		val := int64(a.Value(idx))
-		unit := a.DataType().(*arrow.Time64Type).Unit
-		var d time.Duration
-		switch unit {
-		case arrow.Nanosecond:
-			d = time.Duration(val) * time.Nanosecond
-		default:
-			d = time.Duration(val) * time.Microsecond
-		}
-		hours := int(d.Hours())
-		mins := int(d.Minutes()) % 60
-		secs := int(d.Seconds()) % 60
-		return fmt.Sprintf("%02d:%02d:%02d", hours, mins, secs)
+		return arrowutil.TimeOfDay(a, idx)
 	case *array.Timestamp:
 		ts := a.Value(idx)
 		t := ts.ToTime(a.DataType().(*arrow.TimestampType).Unit)
