@@ -25,6 +25,7 @@ type MMapSource struct {
 	filePaths   []string
 	arrowSchema *arrow.Schema
 	knownSchema *schema.TableSchema
+	empty       bool
 }
 
 const (
@@ -50,7 +51,7 @@ func (s *MMapSource) Connect(ctx context.Context, uri string) error {
 		return err
 	}
 
-	arrowSchema, err := readArrowSchema(filePaths[0])
+	arrowSchema, batches, err := readArrowSchema(filePaths[0])
 	if err != nil {
 		return fmt.Errorf("failed to read mmap arrow schema: %w", err)
 	}
@@ -58,6 +59,7 @@ func (s *MMapSource) Connect(ctx context.Context, uri string) error {
 	s.filePaths = filePaths
 	s.arrowSchema = arrowSchema
 	s.knownSchema = schemaFromArrow(arrowSchema, "")
+	s.empty = len(filePaths) == 1 && batches == 0
 
 	config.Debug("[MMAP] Connected to %d Arrow file(s), first: %s", len(filePaths), filePaths[0])
 	return nil
@@ -86,6 +88,7 @@ func (s *MMapSource) GetTable(ctx context.Context, req source.TableRequest) (sou
 		TableIncrementalKey:      req.IncrementalKey,
 		TableStrategy:            strategy,
 		TableReadsIgnoreInterval: true,
+		TableIsEmpty:             s.empty,
 		KnownSchema:              s.knownSchema != nil,
 		SchemaFn: func(ctx context.Context) (*schema.TableSchema, error) {
 			if s.knownSchema == nil {
@@ -353,20 +356,20 @@ func applyExcludeColumns(record arrow.RecordBatch, exclude map[string]struct{}) 
 	return filtered, false
 }
 
-func readArrowSchema(filePath string) (*arrow.Schema, error) {
+func readArrowSchema(filePath string) (*arrow.Schema, int, error) {
 	mapped, err := xpmmap.Open(filePath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open file: %w", err)
+		return nil, 0, fmt.Errorf("failed to open file: %w", err)
 	}
 	defer func() { _ = mapped.Close() }()
 
 	reader, err := ipc.NewFileReader(io.NewSectionReader(mapped, 0, int64(mapped.Len())), ipc.WithAllocator(memory.DefaultAllocator))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create arrow file reader: %w", err)
+		return nil, 0, fmt.Errorf("failed to create arrow file reader: %w", err)
 	}
 	defer func() { _ = reader.Close() }()
 
-	return reader.Schema(), nil
+	return reader.Schema(), reader.NumRecords(), nil
 }
 
 func schemaFromArrow(arrowSchema *arrow.Schema, name string) *schema.TableSchema {

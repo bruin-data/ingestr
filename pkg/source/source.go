@@ -511,6 +511,12 @@ type IntervalUnfilteredTable interface {
 	ReadsIgnoreInterval() bool
 }
 
+// EmptyTable is implemented by tables that can tell before a read that they have no rows.
+// Such a load must not change the columns of an existing destination table.
+type EmptyTable interface {
+	IsEmpty() bool
+}
+
 // PartitionedTable is an optional interface that a SourceTable can implement
 // to declare a partition key for the destination table.
 type PartitionedTable interface {

@@ -22,6 +22,7 @@ type DynamicSourceTable struct {
 	TableSupportsExtractPartitioning bool
 	TableIgnoresInterval             bool
 	TableReadsIgnoreInterval         bool
+	TableIsEmpty                     bool
 	KnownSchema                      bool
 	SchemaFn                         func(ctx context.Context) (*schema.TableSchema, error)
 	ReadSchemaFn                     func(ctx context.Context, opts ReadOptions) (*schema.TableSchema, error)
@@ -58,6 +59,10 @@ func (t *DynamicSourceTable) IgnoresInterval() bool {
 
 func (t *DynamicSourceTable) ReadsIgnoreInterval() bool {
 	return t.TableReadsIgnoreInterval
+}
+
+func (t *DynamicSourceTable) IsEmpty() bool {
+	return t.TableIsEmpty
 }
 
 func (t *DynamicSourceTable) SupportsExtractPartitioning() bool {

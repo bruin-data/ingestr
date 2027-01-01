@@ -914,6 +914,71 @@ func TestPrepareTableDropFirst(t *testing.T) {
 	}
 }
 
+func TestPrepareTablePartitionColumnType(t *testing.T) {
+	tests := []struct {
+		name          string
+		columnType    schema.DataType
+		partitionBy   string
+		dropFirst     bool
+		targetTable   string
+		wantPartition string
+		wantErr       string
+	}{
+		{name: "new target with date column", columnType: schema.TypeDate, partitionBy: "day", wantPartition: "timePartitioning"},
+		{name: "new target with text column", columnType: schema.TypeString, partitionBy: "day", wantErr: "cannot partition test-dataset.events by \"day\": the column is STRING"},
+		{name: "new target with integer column and time partitioning", columnType: schema.TypeInt64, partitionBy: "day", wantErr: "needs a date or timestamp column"},
+		{name: "new target with integer range", columnType: schema.TypeInt64, partitionBy: "RANGE_BUCKET(day, GENERATE_ARRAY(0, 10, 1))", wantPartition: "rangePartitioning"},
+		{name: "new target without the column", columnType: schema.TypeDate, partitionBy: "other", wantErr: "no such column"},
+		{name: "merge staging with date column", columnType: schema.TypeDate, partitionBy: "day", dropFirst: true, wantPartition: "timePartitioning"},
+		{name: "merge staging for a target with a text column", columnType: schema.TypeString, partitionBy: "day", dropFirst: true},
+		{name: "swapped staging names the target", columnType: schema.TypeString, partitionBy: "day", dropFirst: true, targetTable: "test-dataset.final", wantErr: "cannot partition test-dataset.final by"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			created := make(chan map[string]any, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tables") {
+					var body map[string]any
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					created <- body
+					writeBigQueryTableMetadata(w, "DATE")
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"code":404,"message":"Not found"}}`))
+			}))
+			defer server.Close()
+			client, err := bigquery.NewClient(t.Context(), "test-project", option.WithEndpoint(server.URL), option.WithoutAuthentication())
+			require.NoError(t, err)
+			defer func() { _ = client.Close() }()
+			dest := &BigQueryDestination{client: client, projectID: "test-project", location: "US", knownDatasets: map[string]bool{"test-project.test-dataset": true}}
+
+			err = dest.PrepareTable(t.Context(), destination.PrepareOptions{
+				Table:       "test-dataset.events",
+				TargetTable: tt.targetTable,
+				Schema:      &schema.TableSchema{Columns: []schema.Column{{Name: "day", DataType: tt.columnType}}},
+				DropFirst:   tt.dropFirst,
+				PartitionBy: tt.partitionBy,
+			})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				require.Empty(t, created)
+				return
+			}
+			require.NoError(t, err)
+			body := <-created
+			for _, key := range []string{"timePartitioning", "rangePartitioning"} {
+				if key == tt.wantPartition {
+					require.Contains(t, body, key)
+				} else {
+					require.NotContains(t, body, key)
+				}
+			}
+		})
+	}
+}
+
 func TestValidateBigQuerySchemaCompatibilityParameterizedTypes(t *testing.T) {
 	tests := []struct {
 		name     string
