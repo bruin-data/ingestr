@@ -10,7 +10,7 @@ authors = [
 dynamic = ["version"]
 description = "ingestr is a command-line application that ingests data from various sources and stores them in any database."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
 ]
 classifiers = [
@@ -28,7 +28,7 @@ Homepage = "https://github.com/bruin-data/ingestr"
 Issues = "https://github.com/bruin-data/ingestr/issues"
 
 [project.optional-dependencies]
-sdk = ["pyarrow>=10"]
+sdk = ["pyarrow>=26.0.1"]
 
 [project.scripts]
 ingestr = "ingestr._runner:main"
