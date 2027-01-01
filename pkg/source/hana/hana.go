@@ -183,16 +183,15 @@ func (s *HanaSource) getSchema(ctx context.Context, table string) (*schema.Table
 		ORDER BY POSITION
 	`
 
-	var primaryKeys []string
 	pkRows, err := s.db.QueryContext(ctx, pkQuery, schemaName, tableName)
-	if err == nil {
-		defer func() { _ = pkRows.Close() }()
-		for pkRows.Next() {
-			var pkName string
-			if err := pkRows.Scan(&pkName); err == nil {
-				primaryKeys = append(primaryKeys, pkName)
-			}
-		}
+	if err != nil {
+		return nil, fmt.Errorf("failed to query primary key: %w", err)
+	}
+	defer func() { _ = pkRows.Close() }()
+
+	primaryKeys, err := source.ReadPrimaryKeys(pkRows)
+	if err != nil {
+		return nil, err
 	}
 
 	for i := range columns {
