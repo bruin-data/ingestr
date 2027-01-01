@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/bitutil"
 	"github.com/apache/arrow-go/v18/arrow/compute"
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/bruin-data/ingestr/pkg/arrowconv"
@@ -368,16 +370,12 @@ func castArrayToType(ctx context.Context, arr arrow.Array, target arrow.DataType
 	var casted arrow.Array
 	if safe {
 		casted, err = compute.CastArray(ctx, arr, compute.SafeCastOptions(target))
+	} else if isDecimalType(arr.DataType()) && target.ID() == arrow.INT64 && arr.DataType().(arrow.DecimalType).GetPrecision() > maxFloat64Digits {
+		casted, err = castDecimalToInt64(ctx, arr)
 	} else if isDecimalType(arr.DataType()) && isIntegerType(target) {
 		// Cast decimal via float64 to truncate toward zero (matching Python's int()).
 		// Arrow's direct decimal → int path rounds instead of truncating.
-		floatArr, floatErr := compute.CastArray(ctx, arr, compute.UnsafeCastOptions(arrow.PrimitiveTypes.Float64))
-		if floatErr == nil {
-			casted, err = compute.CastArray(ctx, floatArr, compute.UnsafeCastOptions(target))
-			floatArr.Release()
-		} else {
-			err = floatErr
-		}
+		casted, err = castViaFloat64(ctx, arr, target)
 	} else {
 		casted, err = compute.CastArray(ctx, arr, compute.UnsafeCastOptions(target))
 	}
@@ -985,6 +983,88 @@ var _ DataBuffer = (*FileBuffer)(nil)
 
 // castDecimalToBool maps 0 and 1 to false and true, as stored in a NUMBER(1,0)
 // flag column; Arrow has no decimal→bool kernel, and other values are rejected.
+// maxFloat64Digits is how many decimal digits a float64 holds exactly.
+const maxFloat64Digits = 15
+
+// castDecimalToInt64 truncates toward zero without going through a float64,
+// which would change whole numbers above 2^53, such as long ids. Values that
+// don't fit an int64 are converted like before.
+func castDecimalToInt64(ctx context.Context, arr arrow.Array) (arrow.Array, error) {
+	exact := decimalToInt64(arr)
+	builder := array.NewInt64Builder(memory.DefaultAllocator)
+	defer builder.Release()
+	builder.Reserve(arr.Len())
+	var rounded arrow.Array
+	for i := range arr.Len() {
+		if arr.IsNull(i) {
+			builder.UnsafeAppendBoolToBitmap(false)
+			continue
+		}
+		value, ok := exact(i)
+		if !ok {
+			if rounded == nil {
+				var err error
+				if rounded, err = castViaFloat64(ctx, arr, arrow.PrimitiveTypes.Int64); err != nil {
+					return nil, err
+				}
+				defer rounded.Release()
+			}
+			value = rounded.(*array.Int64).Value(i)
+		}
+		builder.UnsafeAppend(value)
+	}
+	return builder.NewArray(), nil
+}
+
+func castViaFloat64(ctx context.Context, arr arrow.Array, target arrow.DataType) (arrow.Array, error) {
+	floats, err := compute.CastArray(ctx, arr, compute.UnsafeCastOptions(arrow.PrimitiveTypes.Float64))
+	if err != nil {
+		return nil, err
+	}
+	defer floats.Release()
+	return compute.CastArray(ctx, floats, compute.UnsafeCastOptions(target))
+}
+
+// decimalToInt64 returns a function that truncates a value of arr to an int64,
+// or reports that it doesn't fit.
+func decimalToInt64(arr arrow.Array) func(int) (int64, bool) {
+	scale := arr.DataType().(arrow.DecimalType).GetScale()
+	if scale >= 0 && scale <= 38 {
+		if a, ok := arr.(*array.Decimal128); ok {
+			divisor := decimal128.GetScaleMultiplier(int(scale))
+			small := int64(divisor.LowBits()) // the whole divisor up to a scale of 18
+			return func(i int) (int64, bool) {
+				value := a.Value(i)
+				low := int64(value.LowBits())
+				if scale <= 18 && value.HighBits() == low>>63 {
+					return low / small, true
+				}
+				value, _ = value.Div(divisor)
+				low = int64(value.LowBits())
+				return low, value.HighBits() == low>>63
+			}
+		}
+	}
+	factor := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(max(scale, -scale))), nil)
+	return func(i int) (int64, bool) {
+		var value *big.Int
+		switch a := arr.(type) {
+		case *array.Decimal128:
+			value = a.Value(i).BigInt()
+		case *array.Decimal256:
+			value = a.Value(i).BigInt()
+		default:
+			return 0, false
+		}
+		if scale >= 0 {
+			value.Quo(value, factor)
+		} else {
+			value.Mul(value, factor)
+		}
+		return value.Int64(), value.IsInt64()
+	}
+}
+
 func castDecimalToBool(ctx context.Context, arr arrow.Array) (arrow.Array, error) {
 	ints, err := compute.CastArray(ctx, arr, compute.SafeCastOptions(arrow.PrimitiveTypes.Int64))
 	if err != nil {

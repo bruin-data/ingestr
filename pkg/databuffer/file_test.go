@@ -1653,10 +1653,9 @@ func TestUnsafeCast(t *testing.T) {
 		assert.Equal(t, int64(0), casted.NumRows())
 	})
 
-	t.Run("large decimal128 precision loss through float64", func(t *testing.T) {
-		// float64 has 53-bit mantissa, so decimal values > 2^53 may lose precision
-		// when cast via the decimal → float64 → int64 path.
-		// 2^53 + 1 = 9007199254740993 cannot be represented exactly in float64.
+	t.Run("large decimal128 stays exact", func(t *testing.T) {
+		// 2^53 + 1 = 9007199254740993 cannot be represented exactly in float64,
+		// so the cast must not go through one.
 		sourceSchema := arrow.NewSchema([]arrow.Field{
 			{Name: "val", Type: &arrow.Decimal128Type{Precision: 38, Scale: 0}, Nullable: true},
 		}, nil)
@@ -1680,8 +1679,7 @@ func TestUnsafeCast(t *testing.T) {
 
 		col := casted.Column(0).(*array.Int64)
 		assert.Equal(t, int64(100), col.Value(0))
-		// 9007199254740993 rounds to 9007199254740992 through float64 — documents the precision limit
-		assert.Equal(t, int64(9007199254740992), col.Value(1))
+		assert.Equal(t, int64(9007199254740993), col.Value(1))
 	})
 }
 
@@ -2469,4 +2467,37 @@ func TestCastRecordToSchema_DecimalToBool(t *testing.T) {
 	_, err = CastRecordToSchema(bad, tgt, true)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "value 5 is not a boolean")
+}
+
+func TestCastDecimalToInt64KeepsLargeValues(t *testing.T) {
+	want := map[string]string{
+		"9007199254740993":      "9007199254740993",
+		"844197938335842305":    "844197938335842305",
+		"-844197938335842305.9": "-844197938335842305",
+		"9223372036854775807":   "9223372036854775807",
+		"-9223372036854775808":  "-9223372036854775808",
+		"999999999999999.99999": "999999999999999",
+		"12.9":                  "12",
+		"-0.5":                  "0",
+	}
+	types := []arrow.DataType{
+		&arrow.Decimal128Type{Precision: 30, Scale: 5},
+		&arrow.Decimal128Type{Precision: 38, Scale: 19},
+		&arrow.Decimal256Type{Precision: 50, Scale: 5},
+	}
+	for _, dt := range types {
+		for text, integer := range want {
+			b := array.NewBuilder(memory.DefaultAllocator, dt)
+			arrowconv.AppendValue(b, text)
+			b.AppendNull()
+			arr := b.NewArray()
+			got, err := castArrayToType(context.Background(), arr, arrow.PrimitiveTypes.Int64, false)
+			require.NoError(t, err)
+			require.Equal(t, integer, got.ValueStr(0), "%s as %s", text, dt)
+			require.True(t, got.IsNull(1))
+			got.Release()
+			arr.Release()
+			b.Release()
+		}
+	}
 }
