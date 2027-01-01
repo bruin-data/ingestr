@@ -1389,7 +1389,7 @@ func (d *MSSQLDestination) DeleteInsertTable(ctx context.Context, opts destinati
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	deleteSQL := buildDeleteInsertDeleteSQL(opts.TargetTable, opts.IncrementalKey, opts.IncrementalPredicate)
+	deleteSQL := buildDeleteInsertDeleteSQL(opts.TargetTable, opts.IncrementalKey, opts.DeletePredicate("target", quoteTable(opts.StagingTable), quoteColumn, false, ""))
 	config.Debug("[DELETE+INSERT] Executing DELETE: %s", deleteSQL)
 
 	if _, err := tx.ExecContext(ctx, deleteSQL, opts.IntervalStart, opts.IntervalEnd); err != nil {
@@ -1561,6 +1561,7 @@ func (d *MSSQLDestination) SupportsMergeStrategy() bool            { return true
 func (d *MSSQLDestination) SupportsIncrementalPredicate() bool     { return true }
 func (d *MSSQLDestination) SupportsDeleteInsertPredicate() bool    { return true }
 func (d *MSSQLDestination) SupportsDeleteInsertStrategy() bool     { return true }
+func (d *MSSQLDestination) SupportsDeleteInsertScope() bool        { return true }
 func (d *MSSQLDestination) SupportsSCD2Strategy() bool             { return true }
 func (d *MSSQLDestination) SupportsAtomicSwap() bool               { return true }
 func (d *MSSQLDestination) DeferReplaceStagingPrimaryKey() bool    { return true }

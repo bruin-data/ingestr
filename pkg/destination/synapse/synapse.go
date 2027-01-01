@@ -496,7 +496,7 @@ func (d *SynapseDestination) DeleteInsertTable(ctx context.Context, opts destina
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	deleteSQL := buildDeleteInsertDeleteSQL(opts.TargetTable, opts.IncrementalKey)
+	deleteSQL := buildDeleteInsertDeleteSQL(opts.TargetTable, opts.IncrementalKey, opts.DeletePredicate("target", quoteTable(opts.StagingTable), quoteColumn, false, ""))
 	config.Debug("[Synapse DELETE+INSERT] Executing DELETE: %s", deleteSQL)
 
 	if _, err := tx.ExecContext(ctx, deleteSQL, opts.IntervalStart, opts.IntervalEnd); err != nil {
@@ -523,7 +523,11 @@ func (d *SynapseDestination) DeleteInsertTable(ctx context.Context, opts destina
 	return nil
 }
 
-func buildDeleteInsertDeleteSQL(targetTable, incrementalKey string) string {
+func buildDeleteInsertDeleteSQL(targetTable, incrementalKey, predicate string) string {
+	if predicate != "" {
+		return fmt.Sprintf("DELETE target FROM %s AS target WITH (TABLOCKX, HOLDLOCK) WHERE %s", quoteTable(targetTable),
+			destination.IntervalDeleteCondition("target", quoteColumn(incrementalKey), "@p1", "@p2", predicate))
+	}
 	return fmt.Sprintf(
 		"DELETE FROM %s WITH (TABLOCKX, HOLDLOCK) WHERE %s >= @p1 AND %s <= @p2",
 		quoteTable(targetTable), quoteColumn(incrementalKey), quoteColumn(incrementalKey),
@@ -660,6 +664,7 @@ func (d *SynapseDestination) SupportsAppendStrategy() bool       { return true }
 func (d *SynapseDestination) SupportsMergeStrategy() bool        { return true }
 func (d *SynapseDestination) SupportsIncrementalPredicate() bool { return true }
 func (d *SynapseDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *SynapseDestination) SupportsDeleteInsertScope() bool    { return true }
 func (d *SynapseDestination) SupportsSCD2Strategy() bool         { return true }
 func (d *SynapseDestination) SupportsAtomicSwap() bool           { return true }
 

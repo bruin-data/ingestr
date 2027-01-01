@@ -11,6 +11,7 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
+	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/require"
 	"github.com/trinodb/trino-go-client/trino"
 )
@@ -217,4 +218,22 @@ func TestCheckDeleteInsertDropsItsTable(t *testing.T) {
 			require.ErrorContains(t, err, tt.wantErr)
 		})
 	}
+}
+
+func TestDeleteInsertScopeCondition(t *testing.T) {
+	d, mock := newEventsMock(t)
+	mock.ExpectQuery(`SELECT DISTINCT CAST("app_token" AS VARCHAR) FROM "lake"."stage"."events" WHERE "app_token" IS NOT NULL`).
+		WillReturnRows(sqlmock.NewRows([]string{"app_token"}).AddRow("a").AddRow("b"))
+	mock.ExpectQuery(`SELECT DISTINCT CAST("app" AS VARCHAR), CAST("store" AS VARCHAR) FROM "lake"."stage"."events" WHERE "app" IS NOT NULL AND "store" IS NOT NULL`).
+		WillReturnRows(sqlmock.NewRows([]string{"app", "store"}).AddRow("Cat's Game", "ios"))
+	opts := destination.DeleteInsertOptions{StagingTable: "stage.events", Scope: &source.DeleteScope{Columns: []string{"app_token"}, FallbackColumns: []string{"app", "store"}}}
+	got, err := d.scopeCondition(t.Context(), opts)
+	require.NoError(t, err)
+	require.Equal(t, `((t."app_token" = 'a') OR (t."app_token" = 'b')) OR (t."app_token" IS NULL AND ((t."app" = 'Cat''s Game' AND t."store" = 'ios')))`, got)
+
+	mock.ExpectQuery(`SELECT DISTINCT CAST("app_token" AS VARCHAR) FROM "lake"."stage"."events" WHERE "app_token" IS NOT NULL`).
+		WillReturnRows(sqlmock.NewRows([]string{"app_token"}))
+	got, err = d.scopeCondition(t.Context(), destination.DeleteInsertOptions{StagingTable: "stage.events", Scope: &source.DeleteScope{Columns: []string{"app_token"}}})
+	require.NoError(t, err)
+	require.Equal(t, "FALSE", got)
 }

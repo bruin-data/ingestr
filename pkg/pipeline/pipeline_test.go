@@ -27,9 +27,11 @@ import (
 	icebergdest "github.com/bruin-data/ingestr/pkg/destination/iceberg"
 	"github.com/bruin-data/ingestr/pkg/destination/mssql"
 	postgresdest "github.com/bruin-data/ingestr/pkg/destination/postgres"
+	"github.com/bruin-data/ingestr/pkg/destination/redshift"
 	"github.com/bruin-data/ingestr/pkg/destination/salesforce"
 	snowflakedest "github.com/bruin-data/ingestr/pkg/destination/snowflake"
 	_ "github.com/bruin-data/ingestr/pkg/destination/sqlite"
+	"github.com/bruin-data/ingestr/pkg/destination/starrocks"
 	"github.com/bruin-data/ingestr/pkg/naming"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/schemaevolution"
@@ -2986,6 +2988,17 @@ func TestResolveIncrementality(t *testing.T) {
 			require.Equal(t, tt.wantIncrementalKey, resolveIncrementalKey(tt.cfg, src, tt.table))
 		})
 	}
+}
+
+func TestCanScopeDelete(t *testing.T) {
+	plain := &config.IngestConfig{}
+	withPredicate := &config.IngestConfig{IncrementalPredicate: "day > 1"}
+
+	require.True(t, canScopeDelete(plain, postgresdest.NewPostgresDestination()))
+	require.True(t, canScopeDelete(withPredicate, postgresdest.NewPostgresDestination()))
+	require.True(t, canScopeDelete(plain, redshift.NewRedshiftDestination()))
+	require.False(t, canScopeDelete(withPredicate, redshift.NewRedshiftDestination()), "merge honors the predicate on Redshift, delete+insert doesn't")
+	require.False(t, canScopeDelete(plain, starrocks.NewStarRocksDestination()))
 }
 
 func TestResolveStrategyStreamingAndCDC(t *testing.T) {

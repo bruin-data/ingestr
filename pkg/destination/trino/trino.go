@@ -1433,6 +1433,7 @@ func (d *TrinoDestination) SupportsAppendStrategy() bool       { return true }
 func (d *TrinoDestination) SupportsMergeStrategy() bool        { return true }
 func (d *TrinoDestination) SupportsIncrementalPredicate() bool { return true }
 func (d *TrinoDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *TrinoDestination) SupportsDeleteInsertScope() bool    { return true }
 func (d *TrinoDestination) SupportsSCD2Strategy() bool         { return true }
 func (d *TrinoDestination) SupportsAtomicSwap() bool           { return true }
 

@@ -17,6 +17,18 @@ import (
 
 const apiBaseURL = "https://hq1.appsflyer.com"
 
+const (
+	maxRequestedRows  = 1_000_000
+	documentedMaxRows = 200_000
+)
+
+// isCutOff reports whether a report is as long as the row limit that ingestr
+// requests or the one that the Master API documents. AppsFlyer drops further
+// rows without an error, and replacing days with such a report would delete them.
+func isCutOff(rows int) bool {
+	return rows == documentedMaxRows || rows >= maxRequestedRows
+}
+
 var dimensionResponseMapping = map[string]string{
 	"c":           "campaign",
 	"af_adset_id": "adset_id",
@@ -156,6 +168,8 @@ type tableMeta struct {
 	metrics        []string
 	primaryKeys    []string
 	incrementalKey string
+	strategy       config.IncrementalStrategy
+	deleteScope    *source.DeleteScope
 }
 
 var supportedTables = map[string]tableMeta{
@@ -164,12 +178,16 @@ var supportedTables = map[string]tableMeta{
 		metrics:        campaignsMetrics,
 		primaryKeys:    buildPrimaryKeys(campaignsDimensions),
 		incrementalKey: "install_time",
+		strategy:       config.StrategyDeleteInsert,
+		deleteScope:    &source.DeleteScope{Columns: []string{"app_id"}},
 	},
 	"creatives": {
 		dimensions:     creativesDimensions,
 		metrics:        creativesMetrics,
 		primaryKeys:    buildPrimaryKeys(creativesDimensions),
 		incrementalKey: "install_time",
+		strategy:       config.StrategyDeleteInsert,
+		deleteScope:    &source.DeleteScope{Columns: []string{"app_id"}},
 	},
 }
 
@@ -201,6 +219,7 @@ func (s *AppsflyerSource) GetTable(ctx context.Context, req source.TableRequest)
 			metrics:        metrics,
 			primaryKeys:    buildPrimaryKeys(dimensions),
 			incrementalKey: "install_time",
+			strategy:       config.StrategyMerge,
 		}
 	} else {
 		m, ok := supportedTables[tableName]
@@ -220,7 +239,8 @@ func (s *AppsflyerSource) GetTable(ctx context.Context, req source.TableRequest)
 		TableName:           tableName,
 		TablePrimaryKeys:    meta.primaryKeys,
 		TableIncrementalKey: meta.incrementalKey,
-		TableStrategy:       config.StrategyMerge,
+		TableStrategy:       meta.strategy,
+		TableDeleteScope:    meta.deleteScope,
 		KnownSchema:         false,
 		SchemaFn: func(ctx context.Context) (*schema.TableSchema, error) {
 			return nil, fmt.Errorf("appsflyer source does not have a predefined schema; schema inference is required")
@@ -242,6 +262,10 @@ func (s *AppsflyerSource) read(ctx context.Context, meta tableMeta, schemaCols [
 	startDate := opts.IntervalStart.Format("2006-01-02")
 	endDate := opts.IntervalEnd.Format("2006-01-02")
 
+	if meta.strategy == config.StrategyDeleteInsert {
+		source.WidenToWholeDays(opts.IntervalStart, opts.IntervalEnd)
+	}
+
 	results := make(chan source.RecordBatchResult, 8)
 
 	go func() {
@@ -256,6 +280,10 @@ func (s *AppsflyerSource) read(ctx context.Context, meta tableMeta, schemaCols [
 		}
 
 		if len(data) == 0 {
+			return
+		}
+		if meta.strategy == config.StrategyDeleteInsert && isCutOff(len(data)) {
+			results <- source.RecordBatchResult{Err: fmt.Errorf("appsflyer returned exactly its row limit (%d) for %s to %s, so rows are probably missing; nothing was replaced, load a shorter interval instead", len(data), startDate, endDate)}
 			return
 		}
 
@@ -329,7 +357,7 @@ func (s *AppsflyerSource) fetchData(ctx context.Context, fromDate, toDate string
 	}
 
 	if maxRows <= 0 {
-		maxRows = 1000000
+		maxRows = maxRequestedRows
 	}
 
 	params := url.Values{}

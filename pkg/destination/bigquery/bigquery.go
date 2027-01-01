@@ -2290,9 +2290,10 @@ func (d *BigQueryDestination) buildDeleteInsertStatements(project, stagingDatase
 	startVal := formatBigQueryValue(opts.IntervalStart, opts.IncrementalKeyType)
 	endVal := formatBigQueryValue(opts.IntervalEnd, opts.IncrementalKeyType)
 
+	quotedStaging := fmt.Sprintf("%s.%s.%s", quoteIdentifier(project), quoteIdentifier(stagingDataset), quoteIdentifier(stagingTableName))
 	deleteSQL := destination.IntervalDeleteSQL(
 		fmt.Sprintf("%s.%s.%s", quoteIdentifier(project), quoteIdentifier(targetDataset), quoteIdentifier(targetTableName)),
-		"t", quoteIdentifier(opts.IncrementalKey), startVal, endVal, opts.IncrementalPredicate,
+		"t", quoteIdentifier(opts.IncrementalKey), startVal, endVal, opts.DeletePredicate("t", quotedStaging, quoteIdentifier, false, ""),
 	)
 
 	quotedCols := make([]string, len(opts.Columns))
@@ -2969,6 +2970,7 @@ func (d *BigQueryDestination) SupportsDeleteInsertPredicate() bool { return true
 
 // SupportsDeleteInsertStrategy returns true as BigQuery supports the delete+insert strategy.
 func (d *BigQueryDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *BigQueryDestination) SupportsDeleteInsertScope() bool    { return true }
 
 // SupportsSCD2Strategy returns true as BigQuery supports the SCD2 strategy.
 func (d *BigQueryDestination) SupportsSCD2Strategy() bool { return true }

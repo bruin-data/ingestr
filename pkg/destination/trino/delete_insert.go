@@ -48,7 +48,11 @@ func (d *TrinoDestination) CheckDeleteInsert(ctx context.Context, opts destinati
 		}
 	}
 
-	if err := d.checkDeleteInsertTable(ctx, probe, key); err != nil {
+	check := d.checkDeleteInsertTable
+	if opts.Scope != nil {
+		check = d.checkIntervalMerge // Hive's transactional DELETE only drops whole partitions
+	}
+	if err := check(ctx, probe, key); err != nil {
 		return fmt.Errorf("cannot run delete+insert on Trino table %s, nothing was changed: %w", opts.TargetTable, err)
 	}
 	return nil
@@ -134,17 +138,21 @@ func (d *TrinoDestination) DeleteInsertTable(ctx context.Context, opts destinati
 	}
 	err = d.checkIntervalMerge(ctx, opts.TargetTable, opts.IncrementalKey)
 	if err == nil {
-		return d.deleteInsertByMerge(ctx, opts, lower, upper)
+		scope, err := d.scopeCondition(ctx, opts)
+		if err != nil {
+			return err
+		}
+		return d.deleteInsertByMerge(ctx, opts, lower, upper, scope)
 	}
-	if !isTrinoOperationUnsupported(err) {
+	if opts.Scope != nil || !isTrinoOperationUnsupported(err) {
 		return err
 	}
 	return d.deleteInsertInTransaction(ctx, opts, lower, upper)
 }
 
-func (d *TrinoDestination) deleteInsertByMerge(ctx context.Context, opts destination.DeleteInsertOptions, lower, upper string) error {
+func (d *TrinoDestination) deleteInsertByMerge(ctx context.Context, opts destination.DeleteInsertOptions, lower, upper, scope string) error {
 	start := time.Now()
-	mergeSQL := buildIntervalMergeSQL(qualifyTrinoTable(d.parseTableName(opts.TargetTable)), d.stagedRowsSQL(opts), opts, lower, upper)
+	mergeSQL := buildIntervalMergeSQL(qualifyTrinoTable(d.parseTableName(opts.TargetTable)), d.stagedRowsSQL(opts), opts, lower, upper, scope)
 	config.Debug("[TRINO DELETE+INSERT] Executing MERGE: %s", mergeSQL)
 	if _, err := d.db.ExecContext(ctx, mergeSQL); err != nil {
 		config.LogFailedQuery(mergeSQL, err)
@@ -158,7 +166,7 @@ func (d *TrinoDestination) deleteInsertByMerge(ctx context.Context, opts destina
 // source is the staged rows plus one marker row. Only the marker matches target rows, so no target row
 // matches twice and every staged row is inserted. Comparing the marker to an expression over the target,
 // not to a constant, gives the join an equality to hash on; otherwise Trino compares every pair of rows.
-func buildIntervalMergeSQL(targetFQN, stagedRows string, opts destination.DeleteInsertOptions, lower, upper string) string {
+func buildIntervalMergeSQL(targetFQN, stagedRows string, opts destination.DeleteInsertOptions, lower, upper, scope string) string {
 	marker := uniqueTrinoAlias("__ingestr_deletes", opts.Columns)
 	key := "t." + quoteIdentifier(opts.IncrementalKey)
 	columns := quoteColumns(opts.Columns)
@@ -173,15 +181,71 @@ USING (
   UNION ALL
   SELECT 1%s
 ) AS s
-ON %s >= %s AND %s <= %s AND IF(%s IS NULL, 0, 1) = s.%s
+ON %s AND IF(%s IS NULL, 0, 1) = s.%s
 WHEN MATCHED THEN DELETE
 WHEN NOT MATCHED AND s.%s = 0 THEN INSERT (%s) VALUES (%s)`,
 		targetFQN,
 		marker, strings.Join(columns, ", "), stagedRows,
 		strings.Repeat(", NULL", len(columns)),
-		key, lower, key, upper, key, marker,
+		destination.MergeJoinCondition(fmt.Sprintf("%s >= %s AND %s <= %s", key, lower, key, upper), scope), key, marker,
 		marker, strings.Join(columns, ", "), strings.Join(values, ", "),
 	)
+}
+
+// scopeCondition returns opts.Scope as a condition on the target t. It lists the
+// staged values, because Trino does not plan subqueries in a MERGE condition.
+func (d *TrinoDestination) scopeCondition(ctx context.Context, opts destination.DeleteInsertOptions) (string, error) {
+	if opts.Scope == nil {
+		return "", nil
+	}
+	scope, err := d.stagedValuesCondition(ctx, opts.StagingTable, opts.Scope.Columns)
+	if err != nil || len(opts.Scope.FallbackColumns) == 0 {
+		return scope, err
+	}
+	fallback, err := d.stagedValuesCondition(ctx, opts.StagingTable, opts.Scope.FallbackColumns)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("(%s) OR (t.%s IS NULL AND (%s))", scope, quoteIdentifier(opts.Scope.Columns[0]), fallback), nil
+}
+
+func (d *TrinoDestination) stagedValuesCondition(ctx context.Context, stagingTable string, columns []string) (string, error) {
+	selected, notNull := make([]string, len(columns)), make([]string, len(columns))
+	for i, column := range columns {
+		selected[i] = fmt.Sprintf("CAST(%s AS VARCHAR)", quoteIdentifier(column))
+		notNull[i] = quoteIdentifier(column) + " IS NOT NULL"
+	}
+	query := fmt.Sprintf("SELECT DISTINCT %s FROM %s WHERE %s", strings.Join(selected, ", "),
+		qualifyTrinoTable(d.parseTableName(stagingTable)), strings.Join(notNull, " AND "))
+	rows, err := d.db.QueryContext(ctx, query)
+	if err != nil {
+		config.LogFailedQuery(query, err)
+		return "", fmt.Errorf("failed to read the delete scope from the staged rows: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var matches []string
+	for rows.Next() {
+		values, dest := make([]string, len(columns)), make([]any, len(columns))
+		for i := range values {
+			dest[i] = &values[i]
+		}
+		if err := rows.Scan(dest...); err != nil {
+			return "", fmt.Errorf("failed to read the delete scope from the staged rows: %w", err)
+		}
+		equal := make([]string, len(columns))
+		for i, column := range columns {
+			equal[i] = fmt.Sprintf("t.%s = '%s'", quoteIdentifier(column), strings.ReplaceAll(values[i], "'", "''"))
+		}
+		matches = append(matches, "("+strings.Join(equal, " AND ")+")")
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("failed to read the delete scope from the staged rows: %w", err)
+	}
+	if len(matches) == 0 {
+		return "FALSE", nil
+	}
+	return strings.Join(matches, " OR "), nil
 }
 
 func (d *TrinoDestination) stagedRowsSQL(opts destination.DeleteInsertOptions) string {

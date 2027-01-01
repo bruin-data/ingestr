@@ -90,9 +90,9 @@ Adjust source allows ingesting data from various sources:
 | Table           | PK/Merge Key | Inc Key | Inc Strategy | Details                                                                                                                                        |
 | --------------- | ----------- | --------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | [Events](https://dev.adjust.com/en/api/rs-api/events)        | id | –  |        replace     | Retrieves data for [events](https://dev.adjust.com/en/api/rs-api/events/) and event slugs.              |                                        |
-| [campaigns](https://dev.adjust.com/en/api/rs-api/reports) | day | –                | merge            | Retrieves data for a campaign, showing the app's revenue and network costs over multiple cohort windows (D0–D120). `Columns:` campaign, day, app, app_token, store_type, channel, country, installs, network_cost, and `{all_revenue,ad_revenue,revenue}_total_d{0,1,3,7,14,21,30,60,90,120}` |
-| [creatives](https://dev.adjust.com/en/api/rs-api/reports)   | day | -     | merge  | Retrieves data for a creative assets, detailing the app's revenue and network costs across multiple cohort windows (D0–D120). `Columns:` campaign, day, app, app_token, store_type, channel, country, adgroup, creative, installs, network_cost, and `{all_revenue,ad_revenue,revenue}_total_d{0,1,3,7,14,21,30,60,90,120}` |
-| `custom`   | `configurable` | -     | merge  | Retrieves custom data based on the dimensions and metrics specified. Please refer to the `custom reports` section below for more information.
+| [campaigns](https://dev.adjust.com/en/api/rs-api/reports) | campaign, day, app, store_type, channel, country | day | delete+insert | Retrieves data for a campaign, showing the app's revenue and network costs over multiple cohort windows (D0–D120). `Columns:` campaign, day, app, app_token, store_type, channel, country, installs, network_cost, and `{all_revenue,ad_revenue,revenue}_total_d{0,1,3,7,14,21,30,60,90,120}` |
+| [creatives](https://dev.adjust.com/en/api/rs-api/reports)   | campaign, day, app, store_type, channel, country, adgroup, creative | day | delete+insert | Retrieves data for a creative assets, detailing the app's revenue and network costs across multiple cohort windows (D0–D120). `Columns:` campaign, day, app, app_token, store_type, channel, country, adgroup, creative, installs, network_cost, and `{all_revenue,ad_revenue,revenue}_total_d{0,1,3,7,14,21,30,60,90,120}` |
+| `custom`   | the dimensions | the finest time dimension | delete+insert | Retrieves custom data based on the dimensions and metrics specified. Please refer to the `custom reports` section below for more information.
 
 #### Custom reports: `custom:<dimensions>:<metrics>[:<filters>]`
 
@@ -110,6 +110,21 @@ Parameters:
 
 > [!WARNING]
 > Custom tables require a time-based dimension for efficient operation, such as `hour`, `day`, `week`, `month`, or `year`.
+
+### How reloads replace data
+
+`campaigns`, `creatives`, and custom reports replace the days they load. A campaign that was renamed in Adjust is therefore counted once, under its new name. ingestr only replaces rows of apps that are in the loaded data, so several loads can write different apps to one destination table:
+
+- With the `app_token` dimension, which `campaigns` and `creatives` always have, ingestr matches apps by token. Rows from before ingestr v0.15.0 have no token, so it matches those by `app` and `store_type`. If two apps have the same name in the same store, it can't tell their old rows apart, and loading one of them replaces the old rows of both.
+- A custom report with `app` but without `app_token` matches by `app`, and by `store_type` if you include it. Add `app_token` if two of your apps have the same name.
+- A custom report with neither replaces whole days for every app. Don't share its destination table between apps.
+
+If Adjust returns no rows for an app, its existing rows stay.
+
+Destinations that can't replace days, such as StarRocks, merge on the key columns instead. ingestr also merges if you exclude or mask `app_token`. A renamed campaign then keeps its old rows.
+
+> [!NOTE]
+> Days that ingestr doesn't load again keep the duplicates they already have. To correct them, load those days once with `--interval-start` and `--interval-end`. Don't use `--full-refresh` on a table that several loads share, because it replaces the whole table.
 
  ## Examples
 

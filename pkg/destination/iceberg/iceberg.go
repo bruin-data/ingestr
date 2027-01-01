@@ -308,6 +308,7 @@ func (d *Destination) SupportsReplaceStrategy() bool            { return true }
 func (d *Destination) SupportsAppendStrategy() bool             { return true }
 func (d *Destination) SupportsMergeStrategy() bool              { return true }
 func (d *Destination) SupportsDeleteInsertStrategy() bool       { return true }
+func (d *Destination) SupportsDeleteInsertScope() bool          { return true }
 func (d *Destination) SupportsSCD2Strategy() bool               { return true }
 func (d *Destination) SupportsAtomicSwap() bool                 { return false }
 func (d *Destination) SupportsDirectReplaceDeduplication() bool { return true }

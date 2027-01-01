@@ -1305,7 +1305,7 @@ func (d *PostgresDestination) DeleteInsertTable(ctx context.Context, opts destin
 		return fmt.Errorf("failed to lock target table: %w", err)
 	}
 
-	deleteSQL := destination.IntervalDeleteSQL(quotedTargetTable, "target", destination.QuoteIdentifier(opts.IncrementalKey), "$1", "$2", opts.IncrementalPredicate)
+	deleteSQL := destination.IntervalDeleteSQL(quotedTargetTable, "target", destination.QuoteIdentifier(opts.IncrementalKey), "$1", "$2", opts.DeletePredicate("target", quotedStagingTable, destination.QuoteIdentifier, true, ""))
 	config.Debug("[DELETE+INSERT] Executing DELETE: %s", deleteSQL)
 
 	if _, err := tx.Exec(ctx, deleteSQL, opts.IntervalStart, opts.IntervalEnd); err != nil {
@@ -1481,6 +1481,7 @@ func (d *PostgresDestination) SupportsDeleteInsertPredicate() bool { return true
 
 // SupportsDeleteInsertStrategy returns true as PostgreSQL supports the delete+insert strategy.
 func (d *PostgresDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *PostgresDestination) SupportsDeleteInsertScope() bool    { return true }
 
 // SupportsSCD2Strategy returns true as PostgreSQL supports the SCD2 strategy.
 func (d *PostgresDestination) SupportsSCD2Strategy() bool { return true }

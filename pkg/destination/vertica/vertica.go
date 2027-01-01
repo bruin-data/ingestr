@@ -484,7 +484,10 @@ func (d *VerticaDestination) DeleteInsertTable(ctx context.Context, opts destina
 	defer func() { _ = tx.Rollback() }()
 
 	key := quoteColumn(opts.IncrementalKey)
-	deleteSQL := fmt.Sprintf("DELETE FROM %s WHERE %s >= ? AND %s <= ?", quoteTable(opts.TargetTable), key, key)
+	deleteSQL := destination.MergeJoinCondition(
+		fmt.Sprintf("DELETE FROM %s WHERE %s >= ? AND %s <= ?", quoteTable(opts.TargetTable), key, key),
+		opts.DeletePredicate("", quoteTable(opts.StagingTable), quoteColumn, true, "CAST(%s AS VARCHAR(65000))"),
+	)
 	if _, err := tx.ExecContext(ctx, deleteSQL, opts.IntervalStart, opts.IntervalEnd); err != nil {
 		config.LogFailedQuery(deleteSQL, err)
 		return fmt.Errorf("failed to delete records: %w", err)
@@ -709,6 +712,7 @@ func (d *VerticaDestination) SupportsReplaceStrategy() bool      { return true }
 func (d *VerticaDestination) SupportsAppendStrategy() bool       { return true }
 func (d *VerticaDestination) SupportsMergeStrategy() bool        { return true }
 func (d *VerticaDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *VerticaDestination) SupportsDeleteInsertScope() bool    { return true }
 func (d *VerticaDestination) SupportsSCD2Strategy() bool         { return false }
 func (d *VerticaDestination) SupportsAtomicSwap() bool           { return true }
 

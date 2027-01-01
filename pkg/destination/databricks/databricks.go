@@ -725,7 +725,7 @@ func (d *DatabricksDestination) buildDeleteInsertSQL(opts destination.DeleteInse
 	startVal := d.formatValue(opts.IntervalStart)
 	endVal := d.formatValue(opts.IntervalEnd)
 
-	deleteSQL := destination.IntervalDeleteSQL(targetFull, "target", quoteIdentifier(opts.IncrementalKey), startVal, endVal, opts.IncrementalPredicate)
+	deleteSQL := destination.IntervalDeleteSQL(targetFull, "target", quoteIdentifier(opts.IncrementalKey), startVal, endVal, opts.DeletePredicate("target", stagingFull, quoteIdentifier, true, ""))
 
 	colList := strings.Join(quoteColumns(opts.Columns), ", ")
 	selectClause := destination.DedupStagingSelect(colList, strings.Join(quoteColumns(opts.PrimaryKeys), ", "), stagingFull, quoteIdentifier(opts.IncrementalKey))
@@ -810,6 +810,7 @@ func (d *DatabricksDestination) SupportsIncrementalPredicate() bool { return tru
 func (d *DatabricksDestination) SupportsDeleteInsertPredicate() bool { return true }
 
 func (d *DatabricksDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *DatabricksDestination) SupportsDeleteInsertScope() bool    { return true }
 func (d *DatabricksDestination) SupportsSCD2Strategy() bool         { return false }
 func (d *DatabricksDestination) SupportsAtomicSwap() bool           { return true }
 

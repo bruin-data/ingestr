@@ -638,6 +638,7 @@ func (d *OneLakeDestination) SupportsReplaceStrategy() bool      { return true }
 func (d *OneLakeDestination) SupportsAppendStrategy() bool       { return true }
 func (d *OneLakeDestination) SupportsMergeStrategy() bool        { return true }
 func (d *OneLakeDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *OneLakeDestination) SupportsDeleteInsertScope() bool    { return true }
 func (d *OneLakeDestination) SupportsSCD2Strategy() bool         { return true }
 func (d *OneLakeDestination) SupportsAtomicSwap() bool           { return false }
 

@@ -1446,7 +1446,7 @@ func (d *DuckDBDestination) DeleteInsertTable(ctx context.Context, opts destinat
 	quotedTargetTable := destination.QuoteTableName(opts.TargetTable)
 	quotedStagingTable := destination.QuoteTableName(opts.StagingTable)
 
-	deleteSQL := destination.IntervalDeleteSQL(quotedTargetTable, "target", quoteIdentifier(opts.IncrementalKey), "?", "?", opts.IncrementalPredicate)
+	deleteSQL := destination.IntervalDeleteSQL(quotedTargetTable, "target", quoteIdentifier(opts.IncrementalKey), "?", "?", opts.DeletePredicate("target", quotedStagingTable, quoteIdentifier, true, ""))
 	config.Debug("[DUCKDB DELETE+INSERT] Executing DELETE: %s", deleteSQL)
 
 	if err := d.exec(ctx, deleteSQL, opts.IntervalStart, opts.IntervalEnd); err != nil {
@@ -1702,6 +1702,7 @@ func (d *DuckDBDestination) SupportsIncrementalPredicate() bool { return true }
 func (d *DuckDBDestination) SupportsDeleteInsertPredicate() bool { return true }
 
 func (d *DuckDBDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *DuckDBDestination) SupportsDeleteInsertScope() bool    { return true }
 func (d *DuckDBDestination) SupportsSCD2Strategy() bool         { return true }
 func (d *DuckDBDestination) SupportsAtomicSwap() bool           { return true }
 func (d *DuckDBDestination) SupportsCDCMerge() bool             { return true }

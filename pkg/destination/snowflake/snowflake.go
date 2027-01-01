@@ -1120,7 +1120,7 @@ func (d *SnowflakeDestination) DeleteInsertTable(ctx context.Context, opts desti
 	startVal := formatSnowflakeValue(opts.IntervalStart, opts.IncrementalKeyType)
 	endVal := formatSnowflakeValue(opts.IntervalEnd, opts.IncrementalKeyType)
 
-	deleteSQL := destination.IntervalDeleteSQL(targetFull, "target", quoteIdentifier(opts.IncrementalKey), startVal, endVal, opts.IncrementalPredicate)
+	deleteSQL := destination.IntervalDeleteSQL(targetFull, "target", quoteIdentifier(opts.IncrementalKey), startVal, endVal, opts.DeletePredicate("target", stagingFull, quoteIdentifier, true, ""))
 	config.Debug("[DELETE+INSERT] Executing DELETE: %s", deleteSQL)
 
 	if _, err := tx.ExecContext(ctx, deleteSQL); err != nil {
@@ -1567,6 +1567,7 @@ func (d *SnowflakeDestination) SupportsIncrementalPredicate() bool { return true
 func (d *SnowflakeDestination) SupportsDeleteInsertPredicate() bool { return true }
 
 func (d *SnowflakeDestination) SupportsDeleteInsertStrategy() bool { return true }
+func (d *SnowflakeDestination) SupportsDeleteInsertScope() bool    { return true }
 func (d *SnowflakeDestination) SupportsSCD2Strategy() bool         { return true }
 func (d *SnowflakeDestination) SupportsAtomicSwap() bool           { return true }
 
