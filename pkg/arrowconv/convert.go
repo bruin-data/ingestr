@@ -174,6 +174,29 @@ func appendInt32(b *array.Int32Builder, i int64) {
 	}
 }
 
+// wholeNumber returns a JSON number as an int64 if it is one, however it is
+// written: JSON has no integer type, so 12, 12.0 and 1.2e1 are the same number.
+func wholeNumber(n json.Number) (int64, bool) {
+	s := n.String()
+	if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return i, true
+	}
+	if !strings.ContainsAny(s, "eE") {
+		digits, fraction, _ := strings.Cut(s, ".")
+		if strings.Trim(fraction, "0") != "" {
+			return 0, false
+		}
+		i, err := strconv.ParseInt(digits, 10, 64)
+		return i, err == nil
+	}
+	// Up to 2^53 every whole number is exact as a float64.
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || f != math.Trunc(f) || math.Abs(f) > 1<<53 {
+		return 0, false
+	}
+	return int64(f), true
+}
+
 // Decimal is an exact decimal that keeps its scale, which decimal128.Num and
 // decimal256.Num leave out, so that it can be written as JSON or text.
 type Decimal[N interface{ ToString(scale int32) string }] struct {
@@ -254,7 +277,7 @@ func AppendValue(builder array.Builder, val interface{}) {
 				b.AppendNull()
 			}
 		case json.Number:
-			if i, err := v.Int64(); err == nil {
+			if i, ok := wholeNumber(v); ok {
 				appendInt8(b, i)
 			} else {
 				b.AppendNull()
@@ -292,7 +315,7 @@ func AppendValue(builder array.Builder, val interface{}) {
 				b.AppendNull()
 			}
 		case json.Number:
-			if i, err := v.Int64(); err == nil {
+			if i, ok := wholeNumber(v); ok {
 				appendInt16(b, i)
 			} else {
 				b.AppendNull()
@@ -332,7 +355,7 @@ func AppendValue(builder array.Builder, val interface{}) {
 				b.AppendNull()
 			}
 		case json.Number:
-			if i, err := v.Int64(); err == nil {
+			if i, ok := wholeNumber(v); ok {
 				appendInt32(b, i)
 			} else {
 				b.AppendNull()
@@ -376,7 +399,7 @@ func AppendValue(builder array.Builder, val interface{}) {
 				b.AppendNull()
 			}
 		case json.Number:
-			if i, err := v.Int64(); err == nil {
+			if i, ok := wholeNumber(v); ok {
 				b.Append(i)
 			} else {
 				b.AppendNull()

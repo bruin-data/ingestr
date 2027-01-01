@@ -973,3 +973,43 @@ func TestAppendDecimalWithScale(t *testing.T) {
 	require.False(t, got256.IsNull(2))
 	require.Equal(t, minNum, got256.Value(2))
 }
+
+func TestAppendValue_JSONWholeNumbersInIntegerColumns(t *testing.T) {
+	values := map[json.Number]string{
+		"12":                   "12",
+		"12.0":                 "12",
+		"-12.00":               "-12",
+		"1.2e1":                "12",
+		"120E-1":               "12",
+		"0.0":                  "0",
+		"12.5":                 "(null)",
+		"125e-1":               "(null)",
+		"1e30":                 "(null)",
+		"1e999999999":          "(null)",
+		"9223372036854775808":  "(null)",
+		"12345678901234567890": "(null)",
+	}
+	types := []arrow.DataType{
+		arrow.PrimitiveTypes.Int8, arrow.PrimitiveTypes.Int16, arrow.PrimitiveTypes.Int32, arrow.PrimitiveTypes.Int64,
+	}
+	for _, dt := range types {
+		for value, want := range values {
+			assert.Equal(t, want, appendedValue(t, dt, value), "%s into %s", value, dt)
+		}
+	}
+
+	// Not rounded through a float.
+	assert.Equal(t, "9007199254740993", appendedValue(t, arrow.PrimitiveTypes.Int64, json.Number("9007199254740993.0")))
+	// Still null when the column is too narrow.
+	assert.Equal(t, "(null)", appendedValue(t, arrow.PrimitiveTypes.Int8, json.Number("300.0")))
+}
+
+func appendedValue(t *testing.T, dt arrow.DataType, value interface{}) string {
+	t.Helper()
+	b := array.NewBuilder(memory.DefaultAllocator, dt)
+	defer b.Release()
+	AppendValue(b, value)
+	arr := b.NewArray()
+	defer arr.Release()
+	return arr.ValueStr(0)
+}
