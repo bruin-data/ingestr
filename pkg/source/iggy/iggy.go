@@ -53,10 +53,15 @@ func (s *Source) Connect(ctx context.Context, raw string) error {
 	if s.group == "" {
 		s.group = "ingestr"
 	}
-	c, err := client.NewIggyClient(client.WithTcp(
+	options, err := tlsOptions(u.Query())
+	if err != nil {
+		return err
+	}
+	options = append(options,
 		tcp.WithServerAddress(u.Host),
 		tcp.WithAutoLogin(tcp.NewUsernamePasswordCredentials(u.User.Username(), password)),
-	))
+	)
+	c, err := client.NewIggyClient(client.WithTcp(options...))
 	if err != nil {
 		return fmt.Errorf("iggy: create client: %w", err)
 	}
@@ -66,6 +71,21 @@ func (s *Source) Connect(ctx context.Context, raw string) error {
 	}
 	s.client = c
 	return nil
+}
+
+func tlsOptions(query url.Values) ([]tcp.Option, error) {
+	domain, caFile := query.Get("tls_domain"), query.Get("tls_ca_file")
+	switch query.Get("tls") {
+	case "true":
+		return []tcp.Option{tcp.WithTLS(tcp.WithTLSDomain(domain), tcp.WithTLSCAFile(caFile))}, nil
+	case "", "false":
+		if domain != "" || caFile != "" {
+			return nil, errors.New("iggy: tls_domain and tls_ca_file require tls=true")
+		}
+		return nil, nil
+	default:
+		return nil, errors.New("iggy: tls must be true or false")
+	}
 }
 
 func (s *Source) Close(ctx context.Context) error {
