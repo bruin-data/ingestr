@@ -244,8 +244,7 @@ func (s *ChessSource) readProfiles(ctx context.Context, opts source.ReadOptions,
 
 		profile, err := s.fetch(ctx, fmt.Sprintf("/player/%s", player))
 		if err != nil {
-			config.Debug("[CHESS] Error fetching profile for %s: %v", player, err)
-			continue
+			return fmt.Errorf("failed to fetch profile for %s: %w", player, err)
 		}
 		if profile == nil {
 			config.Debug("[CHESS] Player not found: %s", player)
@@ -366,8 +365,7 @@ func (s *ChessSource) readGames(ctx context.Context, opts source.ReadOptions, re
 	for _, player := range s.players {
 		archives, err := s.fetch(ctx, fmt.Sprintf("/player/%s/games/archives", player))
 		if err != nil {
-			config.Debug("[CHESS] Error fetching archives for %s: %v", player, err)
-			continue
+			return fmt.Errorf("failed to fetch archives for %s: %w", player, err)
 		}
 		if archives == nil {
 			config.Debug("[CHESS] No archives found for: %s", player)
@@ -401,6 +399,9 @@ func (s *ChessSource) readGames(ctx context.Context, opts source.ReadOptions, re
 
 	config.Debug("[CHESS] Fetching %d archives with parallelism %d", len(allTasks), parallelism)
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	taskChan := make(chan archiveFetchTask, len(allTasks))
 	resultChan := make(chan archiveFetchResult, parallelism*2)
 
@@ -420,7 +421,7 @@ func (s *ChessSource) readGames(ctx context.Context, opts source.ReadOptions, re
 				monthData, err := s.fetch(ctx, endpoint)
 				if err != nil {
 					config.Debug("[CHESS] Error fetching games from %s: %v", endpoint, err)
-					resultChan <- archiveFetchResult{player: task.player, err: err}
+					resultChan <- archiveFetchResult{player: task.player, err: fmt.Errorf("failed to fetch games from %s: %w", endpoint, err)}
 					continue
 				}
 				if monthData == nil {
@@ -486,8 +487,16 @@ func (s *ChessSource) readGames(ctx context.Context, opts source.ReadOptions, re
 		return nil
 	}
 
+	var fetchErr error
 	for result := range resultChan {
 		if result.err != nil {
+			if fetchErr == nil {
+				fetchErr = result.err
+				cancel()
+			}
+			continue
+		}
+		if fetchErr != nil {
 			continue
 		}
 
@@ -519,6 +528,10 @@ func (s *ChessSource) readGames(ctx context.Context, opts source.ReadOptions, re
 		}
 	}
 
+	if fetchErr != nil {
+		return fetchErr
+	}
+
 	if err := sendBatch(); err != nil {
 		return err
 	}
@@ -543,8 +556,7 @@ func (s *ChessSource) readArchives(ctx context.Context, opts source.ReadOptions,
 
 		data, err := s.fetch(ctx, fmt.Sprintf("/player/%s/games/archives", player))
 		if err != nil {
-			config.Debug("[CHESS] Error fetching archives for %s: %v", player, err)
-			continue
+			return fmt.Errorf("failed to fetch archives for %s: %w", player, err)
 		}
 		if data == nil {
 			config.Debug("[CHESS] No archives found for: %s", player)
