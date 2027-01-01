@@ -910,8 +910,32 @@ func appendListValue(b *array.ListBuilder, val interface{}) {
 			vb.AppendNull()
 			continue
 		}
+		if eb, ok := vb.(*array.ExtensionBuilder); ok && eb.Type().(arrow.ExtensionType).ExtensionName() == schema.UnknownExtensionName {
+			appendUnknownListElement(eb.StorageBuilder().(*array.StringBuilder), elem)
+			continue
+		}
 		AppendValue(vb, elem)
 	}
+}
+
+// appendUnknownListElement stores list elements of unknown type as text: values that
+// encode to a JSON string (strings, timestamps) lose their quotes, others stay JSON.
+func appendUnknownListElement(b *array.StringBuilder, val interface{}) {
+	if s, ok := val.(string); ok {
+		b.Append(s)
+		return
+	}
+	jsonBytes, err := marshalJSON(val)
+	if err != nil {
+		b.Append(fmt.Sprintf("%v", val))
+		return
+	}
+	var s string
+	if len(jsonBytes) > 0 && jsonBytes[0] == '"' && json.Unmarshal(jsonBytes, &s) == nil {
+		b.Append(s)
+		return
+	}
+	b.Append(string(jsonBytes))
 }
 
 func parseJSONStringArray(s string) ([]interface{}, bool) {

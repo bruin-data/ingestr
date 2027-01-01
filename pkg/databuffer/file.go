@@ -431,6 +431,9 @@ func castVariableListToList(ctx context.Context, values array.VarLenListLike, ta
 	var total int64
 	nullCount := 0
 	items := values.ListValues()
+	if ext, ok := items.(array.ExtensionArray); ok && isUnknownType(items.DataType()) && !isJSONType(target.Elem()) {
+		items = ext.Storage()
+	}
 	for i := 0; i < values.Len(); i++ {
 		if values.IsNull(i) {
 			nullCount++
@@ -467,6 +470,9 @@ func castVariableListToList(ctx context.Context, values array.VarLenListLike, ta
 	if err != nil {
 		return nil, fmt.Errorf("failed to cast list values from %s to %s: %w", flattened.DataType(), target.Elem(), err)
 	}
+	if isUnknownType(target.Elem()) && !isUnknownType(flattened.DataType()) {
+		castedValues = unquoteUnknownStrings(castedValues)
+	}
 	defer castedValues.Release()
 
 	validityBuffer := memory.NewBufferBytes(validity)
@@ -476,6 +482,29 @@ func castVariableListToList(ctx context.Context, values array.VarLenListLike, ta
 	data := array.NewData(target, values.Len(), []*memory.Buffer{validityBuffer, offsetBuffer}, []arrow.ArrayData{castedValues.Data()}, nullCount, 0)
 	defer data.Release()
 	return array.NewListData(data), nil
+}
+
+// unquoteUnknownStrings stores JSON string values of a list<unknown> as plain text,
+// the same way sources append them, so every element has one encoding.
+func unquoteUnknownStrings(arr arrow.Array) arrow.Array {
+	defer arr.Release()
+	storage := arr.(array.ExtensionArray).Storage()
+	builder := array.NewExtensionBuilder(memory.DefaultAllocator, arr.DataType().(arrow.ExtensionType))
+	defer builder.Release()
+	text := builder.StorageBuilder().(*array.StringBuilder)
+	for i := 0; i < arr.Len(); i++ {
+		if arr.IsNull(i) {
+			builder.AppendNull()
+			continue
+		}
+		raw, _ := schemainfer.StringValueAt(storage, i)
+		var s string
+		if strings.HasPrefix(raw, `"`) && json.Unmarshal([]byte(raw), &s) == nil {
+			raw = s
+		}
+		text.Append(raw)
+	}
+	return builder.NewArray()
 }
 
 func normalizeArrayOffset(arr arrow.Array) (arrow.Array, bool, error) {

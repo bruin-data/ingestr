@@ -1078,6 +1078,77 @@ func TestCastRecordToSchema_PrimitiveVariableListsRemainArrays(t *testing.T) {
 	}
 }
 
+func TestNestedArrayStringsLoadWithoutJSONQuotes(t *testing.T) {
+	nestedType := schema.DataTypeToArrowType(schema.Column{DataType: schema.TypeArray, ArrayType: schema.TypeArray})
+	builder := array.NewBuilder(memory.DefaultAllocator, nestedType)
+	defer builder.Release()
+	ts := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+	arrowconv.AppendValue(builder, []any{[]any{"a", `say "hi"`, "null", " 7 ", "true", int32(1), true, ts, nil}})
+	nested := builder.NewArray()
+	defer nested.Release()
+	want := []any{"a", `say "hi"`, "null", " 7 ", "true", "1", "true", "2024-01-02T03:04:05Z", nil}
+
+	stored := nested.(*array.List).ListValues().(*array.List).ListValues().(array.ExtensionArray).Storage()
+	sourceSchema := arrow.NewSchema([]arrow.Field{{Name: "v", Type: nestedType, Nullable: true}}, nil)
+	targetSchema := arrow.NewSchema([]arrow.Field{{Name: "v", Type: arrow.ListOf(arrow.ListOf(arrow.BinaryTypes.String)), Nullable: true}}, nil)
+	record := array.NewRecordBatch(sourceSchema, []arrow.Array{nested}, 1)
+	defer record.Release()
+	casted, err := CastRecordToSchema(record, targetSchema, true)
+	require.NoError(t, err)
+	defer casted.Release()
+	castValues := casted.Column(0).(*array.List).ListValues().(*array.List).ListValues()
+
+	for name, values := range map[string]arrow.Array{"stored": stored, "cast": castValues} {
+		got := make([]any, values.Len())
+		for i := range got {
+			if !values.IsNull(i) {
+				got[i] = values.(*array.String).Value(i)
+			}
+		}
+		assert.Equal(t, want, got, name)
+	}
+}
+
+func TestNestedArrayCastsKeepValues(t *testing.T) {
+	nestedType := schema.DataTypeToArrowType(schema.Column{DataType: schema.TypeArray, ArrayType: schema.TypeArray})
+	cast := func(arr arrow.Array, target arrow.DataType) string {
+		t.Helper()
+		record := array.NewRecordBatch(arrow.NewSchema([]arrow.Field{{Name: "v", Type: arr.DataType(), Nullable: true}}, nil), []arrow.Array{arr}, int64(arr.Len()))
+		defer record.Release()
+		casted, err := CastRecordToSchema(record, arrow.NewSchema([]arrow.Field{{Name: "v", Type: target, Nullable: true}}, nil), true)
+		require.NoError(t, err)
+		defer casted.Release()
+		return casted.Column(0).(*array.List).ListValues().(*array.List).ListValues().String()
+	}
+	castNested := func(arr arrow.Array) arrow.Array {
+		record := array.NewRecordBatch(arrow.NewSchema([]arrow.Field{{Name: "v", Type: arr.DataType(), Nullable: true}}, nil), []arrow.Array{arr}, int64(arr.Len()))
+		defer record.Release()
+		casted, err := CastRecordToSchema(record, arrow.NewSchema([]arrow.Field{{Name: "v", Type: nestedType, Nullable: true}}, nil), true)
+		require.NoError(t, err)
+		col := casted.Column(0)
+		col.Retain()
+		casted.Release()
+		return col
+	}
+
+	strs := array.NewBuilder(memory.DefaultAllocator, arrow.ListOf(arrow.ListOf(arrow.BinaryTypes.String)))
+	defer strs.Release()
+	require.NoError(t, strs.AppendValueFromString(`[["a", "1", null]]`))
+	native := strs.NewArray()
+	defer native.Release()
+	fromStrings := castNested(native)
+	defer fromStrings.Release()
+	assert.Equal(t, `(extension<unknown>)["a" "1" (null)]`, fromStrings.(*array.List).ListValues().(*array.List).ListValues().String())
+	assert.Equal(t, `["a" "1" (null)]`, cast(fromStrings, arrow.ListOf(arrow.ListOf(arrow.BinaryTypes.String))))
+
+	appended := array.NewBuilder(memory.DefaultAllocator, nestedType)
+	defer appended.Release()
+	arrowconv.AppendValue(appended, []any{[]any{int64(1), "x"}})
+	mixed := appended.NewArray()
+	defer mixed.Release()
+	assert.Equal(t, `(extension<json>)["1" "\"x\""]`, cast(mixed, arrow.ListOf(arrow.ListOf(schema.JSONArrowType))))
+}
+
 func TestCastRecordToSchema_RejectsDuplicateArrowMapKeys(t *testing.T) {
 	builder := array.NewMapBuilder(memory.DefaultAllocator, arrow.BinaryTypes.String, arrow.PrimitiveTypes.Int64, false)
 	keys := builder.KeyBuilder().(*array.StringBuilder)
