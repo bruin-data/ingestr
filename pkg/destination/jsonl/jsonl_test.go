@@ -11,6 +11,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/stretchr/testify/require"
 )
 
@@ -50,6 +51,35 @@ func TestWriteRecordBatchCells(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tt.want, string(got))
 		})
+	}
+}
+
+func TestJSONColumnsKeepTheirNumbers(t *testing.T) {
+	builder := schema.NewJSONBuilder(memory.DefaultAllocator)
+	defer builder.Release()
+	for _, text := range []string{
+		`{"id":9007199254740993,"ids":[18446744073709551615,-9223372036854775808]}`,
+		`{"price":1.10,"rate":0.12345678901234567890}`,
+		`9007199254740993`,
+		`1 2`,
+		`not json`,
+	} {
+		builder.Append(text)
+	}
+	arr := builder.NewArray()
+	defer arr.Release()
+
+	want := []string{
+		`{"id":9007199254740993,"ids":[18446744073709551615,-9223372036854775808]}`,
+		`{"price":1.10,"rate":0.12345678901234567890}`,
+		`9007199254740993`,
+		`"1 2"`,
+		`"not json"`,
+	}
+	for i := range want {
+		got, err := json.Marshal(extractValue(arr, i))
+		require.NoError(t, err)
+		require.Equal(t, want[i], string(got))
 	}
 }
 

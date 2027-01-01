@@ -3,10 +3,13 @@ package jsonl
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -308,8 +311,7 @@ func extractValue(arr arrow.Array, idx int) interface{} {
 		storage := a.Storage()
 		if sb, ok := storage.(*array.String); ok {
 			val := sb.Value(idx)
-			var parsed interface{}
-			if err := json.Unmarshal([]byte(val), &parsed); err == nil {
+			if parsed, err := decodeJSON(val); err == nil {
 				return parsed
 			}
 			return val
@@ -318,6 +320,21 @@ func extractValue(arr arrow.Array, idx int) interface{} {
 	default:
 		return arr.GetOneForMarshal(idx)
 	}
+}
+
+// decodeJSON decodes the text of a JSON column. Numbers keep their digits, which a
+// float64 would round above 2^53.
+func decodeJSON(text string) (interface{}, error) {
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	var decoded interface{}
+	if err := decoder.Decode(&decoded); err != nil {
+		return nil, err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, errors.New("more than one JSON value")
+	}
+	return decoded, nil
 }
 
 var _ destination.Destination = (*JSONLDestination)(nil)
