@@ -586,10 +586,8 @@ func AppendValue(builder array.Builder, val interface{}) {
 				b.AppendNull()
 			}
 		case string:
+			// time.Parse accepts a fraction after the seconds even though the layout has none.
 			if t, err := time.Parse("15:04:05", v); err == nil {
-				micros := int64(t.Hour())*3600000000 + int64(t.Minute())*60000000 + int64(t.Second())*1000000
-				b.Append(arrow.Time64(micros))
-			} else if t, err := time.Parse("15:04:05.999999", v); err == nil {
 				micros := int64(t.Hour())*3600000000 + int64(t.Minute())*60000000 + int64(t.Second())*1000000 + int64(t.Nanosecond())/1000
 				b.Append(arrow.Time64(micros))
 			} else if t, err := dateparse.ParseAny(v); err == nil {

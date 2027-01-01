@@ -338,6 +338,24 @@ func TestAppendValue_TimestampBuilder(t *testing.T) {
 	}
 }
 
+func TestAppendValue_Time64BuilderKeepsFractions(t *testing.T) {
+	values := []string{"23:59:59.999999", "00:00:01.5", "12:30:00.000", "12:30:00", "00:00:00.0000019"}
+	want := []arrow.Time64{86399999999, 1500000, 45000000000, 45000000000, 1}
+
+	builder := array.NewTime64Builder(memory.DefaultAllocator, &arrow.Time64Type{Unit: arrow.Microsecond})
+	defer builder.Release()
+	for _, value := range values {
+		AppendValue(builder, value)
+	}
+	times := builder.NewTime64Array()
+	defer times.Release()
+	for i, value := range values {
+		if times.IsNull(i) || times.Value(i) != want[i] {
+			t.Errorf("%s: got %s, want %d microseconds", value, times.ValueStr(i), want[i])
+		}
+	}
+}
+
 func TestUnixFloatToMicroseconds(t *testing.T) {
 	tests := []struct {
 		name string
