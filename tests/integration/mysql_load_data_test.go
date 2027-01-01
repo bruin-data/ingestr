@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"context"
 	"database/sql"
 	"strings"
 	"testing"
@@ -25,7 +26,7 @@ func TestMySQLLoadDataMatchesInsert(t *testing.T) {
 	ctx := t.Context()
 	container, uri, err := startMySQLContainerRaw(ctx, "load-data")
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = container.Terminate(t.Context()) })
+	t.Cleanup(func() { _ = container.Terminate(context.Background()) })
 
 	admin, err := sql.Open("mysql", mysqlDSN(uri))
 	require.NoError(t, err)
@@ -104,7 +105,7 @@ func TestMySQLLoadDataMatchesInsert(t *testing.T) {
 
 			dest := mysqldest.NewMySQLDestination()
 			require.NoError(t, dest.Connect(ctx, strings.TrimSuffix(uri, mysqlDB)+tt.database))
-			t.Cleanup(func() { _ = dest.Close(t.Context()) })
+			t.Cleanup(func() { _ = dest.Close(context.Background()) })
 
 			arrowSchema := arrow.NewSchema([]arrow.Field{
 				{Name: "id", Type: arrow.PrimitiveTypes.Int64},
