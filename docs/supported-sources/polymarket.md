@@ -23,8 +23,8 @@ Optional URI parameters are passed to supported API filters. Examples:
 Polymarket has three public API surfaces:
 
 - Gamma API (`https://gamma-api.polymarket.com`) for events, markets, tags, series, comments, and search.
-- CLOB API (`https://clob.polymarket.com`) for order books and price data.
-- Data API (`https://data-api.polymarket.com`) for trades, positions, and activity.
+- CLOB API (`https://clob.polymarket.com`) for order books and current prices.
+- Data API v2 (`https://data-api.polymarket.com/v2`) for trades, positions, activity, and price history.
 
 The connector maps each `--source-table` to one read-only endpoint. Rows include selected stable columns plus a `raw` JSON column with the full source payload.
 
@@ -45,7 +45,7 @@ Polymarket interval mappings:
 | --- | --- |
 | `events` | `start_date_min`, `end_date_max` as RFC3339 timestamps. These filter event schedule dates, not `updatedAt`. |
 | `markets` | `start_date_min`, `end_date_max` as RFC3339 timestamps. These filter market schedule dates, not `updatedAt`. |
-| `price_history` | `startTs`, `endTs` as Unix seconds. These filter price-history point timestamps. |
+| `price_history` | `start`, `end` as Unix seconds, at most 15 days apart. These filter price-history point timestamps. |
 
 Tables not listed above do not have a documented API-side time filter, so intervals are not pushed down for those tables.
 
@@ -96,8 +96,8 @@ ingestr ingest \
 | `midpoint` | `token_id` | - | - | - | Current midpoint price. |
 | `spread` | `token_id` | - | - | - | Current bid/ask spread. |
 | `last_trade_price` | `token_id` | - | - | - | Last trade price and side. |
-| `price_history` | `market` | `interval`, `fidelity` | `t` | `t` | Historical price points for a CLOB asset id. |
-| `trades` | - | `takerOnly`, `filterType`, `filterAmount`, `market`, `eventId`, `user`, `side` | `transactionHash` | `timestamp` | Public trade history from Data API. |
+| `price_history` | `market` | `interval`, `fidelity` | `t` | `t` | Historical price points for a CLOB asset id. Needs either `interval` (`1h`, `6h`, `1d`, `1w`, `1m`, `max`) or `--interval-start`. `fidelity` is the time between two points, in minutes. |
+| `trades` | - | `takerOnly`, `filterType`, `filterAmount`, `market`, `eventId`, `user`, `side` | `transactionHash` | `timestamp` | Public trade history from Data API. Without `user`, `market` or `eventId`, this is the feed of the whole platform for the current and previous month: use `--sql-limit` to load only the latest trades. |
 | `positions` | `user` | `market` | - | - | Current positions for a public wallet. |
 | `closed_positions` | `user` | `market` | - | - | Closed positions for a public wallet. |
 | `activity` | `user` | `type` | `transactionHash` | `timestamp` | Public wallet activity. |
@@ -107,5 +107,5 @@ ingestr ingest \
 - CLOB pricing tables use CLOB token ids, not Gamma market ids. Get token ids from `markets.raw.clobTokenIds`. Polymarket may return `clobTokenIds` as a JSON-encoded string, so the typed `clobTokenIds` column can be null even when the value is present in `raw`.
 - A practical smoke-test flow is: ingest `markets`, extract a CLOB token id from `raw`, ingest CLOB tables, ingest `trades`, then use a `proxyWallet` from `trades` for `positions`, `closed_positions`, and `activity`.
 - When loading into DuckDB, `--schema-naming direct` is currently the safest option for Polymarket tables with camelCase columns and primary keys such as `transactionHash`.
-- `raw` is a JSON column containing the full API object.
+- `raw` is a JSON column containing the full API object. For the Data API tables it has the names of Data API v2, such as `token_id` for the `asset` column.
 - Trading, order placement, bridge, relayer, and wallet mutation endpoints are not supported.

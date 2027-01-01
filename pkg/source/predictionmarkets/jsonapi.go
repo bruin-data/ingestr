@@ -40,7 +40,10 @@ type TableSpec struct {
 	ResultPath         []string
 	QueryParams        []string
 	RequiredParams     []string
+	FixedParams        map[string]string // sent with every request
+	ParamNames         map[string]string // URI parameter -> API parameter, when they differ
 	Columns            []schema.Column
+	FieldNames         map[string]string // column -> API field, when they differ
 	PrimaryKeys        []string
 	IncrementalKey     string
 	Strategy           config.IncrementalStrategy
@@ -281,7 +284,7 @@ func (s *JSONAPISource) FetchRows(ctx context.Context, spec TableSpec, opts sour
 		}
 
 		for _, raw := range pageRows {
-			rows = append(rows, projectRow(raw, spec.Columns))
+			rows = append(rows, projectRow(raw, spec))
 			if maxRows > 0 && len(rows) >= maxRows {
 				return rows[:maxRows], nil
 			}
@@ -347,6 +350,9 @@ func (s *JSONAPISource) validateRequired(spec TableSpec) error {
 
 func (s *JSONAPISource) buildQuery(spec TableSpec, opts source.ReadOptions) url.Values {
 	query := url.Values{}
+	for name, value := range spec.FixedParams {
+		query.Set(name, value)
+	}
 	pathParams := pathParamNames(spec)
 	for _, name := range spec.QueryParams {
 		if pathParams[name] {
@@ -355,7 +361,7 @@ func (s *JSONAPISource) buildQuery(spec TableSpec, opts source.ReadOptions) url.
 		if values, ok := s.Params[name]; ok {
 			for _, value := range values {
 				if value != "" {
-					query.Add(name, value)
+					query.Add(renamed(spec.ParamNames, name), value)
 				}
 			}
 		}
@@ -455,18 +461,25 @@ func rowsFromPayload(payload interface{}, path []string) ([]map[string]interface
 	}
 }
 
-func projectRow(raw map[string]interface{}, columns []schema.Column) map[string]interface{} {
-	row := make(map[string]interface{}, len(columns))
-	for _, col := range columns {
+func projectRow(raw map[string]interface{}, spec TableSpec) map[string]interface{} {
+	row := make(map[string]interface{}, len(spec.Columns))
+	for _, col := range spec.Columns {
 		if col.Name == "raw" {
 			row[col.Name] = mustJSON(raw)
 			continue
 		}
-		if value, ok := raw[col.Name]; ok {
+		if value, ok := raw[renamed(spec.FieldNames, col.Name)]; ok {
 			row[col.Name] = value
 		}
 	}
 	return row
+}
+
+func renamed(names map[string]string, name string) string {
+	if other, ok := names[name]; ok {
+		return other
+	}
+	return name
 }
 
 func mustJSON(value interface{}) string {
