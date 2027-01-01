@@ -509,3 +509,75 @@ func TestChessByteCap(t *testing.T) {
 		t.Fatalf("row mismatch off=%d on=%d want %d", offRows, onRows, rowCount)
 	}
 }
+
+func TestChessSource_FetchErrorsSurface(t *testing.T) {
+	newSource := func(t *testing.T, handler http.HandlerFunc) *ChessSource {
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		s := &ChessSource{
+			players: []string{"tester"},
+			client: httpclient.New(
+				httpclient.WithBaseURL(srv.URL),
+				httpclient.WithDisableRetry(),
+			),
+		}
+		t.Cleanup(func() { _ = s.client.Close() })
+		return s
+	}
+
+	collectErr := func(t *testing.T, s *ChessSource, reader tableReader) error {
+		results, err := s.readTable(context.Background(), reader, source.ReadOptions{})
+		require.NoError(t, err)
+		var firstErr error
+		for res := range results {
+			if res.Err != nil && firstErr == nil {
+				firstErr = res.Err
+			}
+			if res.Batch != nil {
+				res.Batch.Release()
+			}
+		}
+		return firstErr
+	}
+
+	alwaysFail := func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusTooManyRequests)
+	}
+
+	t.Run("profiles", func(t *testing.T) {
+		s := newSource(t, alwaysFail)
+		err := collectErr(t, s, s.readProfiles)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "429")
+	})
+
+	t.Run("archives", func(t *testing.T) {
+		s := newSource(t, alwaysFail)
+		err := collectErr(t, s, s.readArchives)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "429")
+	})
+
+	t.Run("games archive list", func(t *testing.T) {
+		s := newSource(t, alwaysFail)
+		err := collectErr(t, s, s.readGames)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "429")
+	})
+
+	t.Run("games month", func(t *testing.T) {
+		s := newSource(t, func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/games/archives") {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"archives": []string{"http://" + r.Host + "/pub/player/tester/games/2024/01"},
+				})
+				return
+			}
+			http.Error(w, "boom", http.StatusServiceUnavailable)
+		})
+		err := collectErr(t, s, s.readGames)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "503")
+	})
+}
