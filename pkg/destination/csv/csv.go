@@ -13,6 +13,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/bruin-data/ingestr/internal/arrowutil"
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/destination"
 	"github.com/bruin-data/ingestr/pkg/schema"
@@ -330,11 +331,7 @@ func formatValue(arr arrow.Array, idx int) string {
 	case *array.Date64:
 		return a.Value(idx).ToTime().Format("2006-01-02")
 	case *array.Time64:
-		t := time.Duration(a.Value(idx)) * a.DataType().(*arrow.Time64Type).Unit.Multiplier()
-		hours := int(t.Hours())
-		mins := int(t.Minutes()) % 60
-		secs := int(t.Seconds()) % 60
-		return fmt.Sprintf("%02d:%02d:%02d", hours, mins, secs)
+		return arrowutil.TimeOfDay(a, idx)
 	case *array.Timestamp:
 		ts := a.Value(idx)
 		// Timestamp is in the unit specified by the type
