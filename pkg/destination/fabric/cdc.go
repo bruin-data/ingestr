@@ -117,6 +117,9 @@ func (d *FabricDestination) resolveTargetIdentity(target string) (fabricTargetId
 		identity.schema, identity.table = parts[0], parts[1]
 	case 3:
 		identity.database, identity.schema, identity.table = parts[0], parts[1], parts[2]
+		if strings.EqualFold(identity.database, d.database) {
+			identity.database = d.database
+		}
 	}
 	return identity, nil
 }

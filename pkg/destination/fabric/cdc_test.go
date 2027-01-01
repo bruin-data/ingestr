@@ -1544,3 +1544,64 @@ func TestSwapTableDropsPreparedCloneWhenSchemaSetupFails(t *testing.T) {
 	require.ErrorContains(t, err, "schema failed")
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestConditionalSwapMatchesWarehouseNameCaseInsensitively(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	mock.ExpectExec(`CREATE SCHEMA \[sales\]`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(`^CREATE TABLE \[sales\]\.\[orders_swap_[0-9]+\] AS CLONE OF \[_bruin_staging\]\.\[orders_stg\]$`).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`FROM sys\.tables`).WithArgs("sales", sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"object_id", "create_date"}).AddRow(int64(31), "2026-01-01T00:02:00"))
+
+	dest := &FabricDestination{db: db, database: "wh"}
+	gotStaging, gotResult, err := dest.CDCConditionalSwapIncarnations(t.Context(), "WH.sales.orders", "_bruin_staging.orders_stg")
+	require.NoError(t, err)
+
+	mock.ExpectExec(`CREATE SCHEMA \[sales\]`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectBegin()
+	mock.ExpectQuery(`FROM sys\.tables`).WithArgs("sales", "orders").
+		WillReturnRows(sqlmock.NewRows([]string{"object_id", "create_date"}).AddRow(int64(11), "2026-01-01T00:00:00"))
+	mock.ExpectQuery(`FROM sys\.tables`).WithArgs("sales", sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"object_id", "create_date"}).AddRow(int64(31), "2026-01-01T00:02:00"))
+	mock.ExpectQuery(`FROM sys\.tables`).WithArgs("sales", "orders").
+		WillReturnRows(sqlmock.NewRows([]string{"object_id", "create_date"}).AddRow(int64(11), "2026-01-01T00:00:00"))
+	mock.ExpectExec(`^EXEC sys\.sp_rename '\[sales\]\.\[orders\]', 'orders_old_[0-9]+', 'OBJECT'$`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(`^EXEC sys\.sp_rename '\[sales\]\.\[orders_swap_[0-9]+\]', 'orders', 'OBJECT'$`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(`^DROP TABLE \[sales\]\.\[orders_old_[0-9]+\]$`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`FROM sys\.tables`).WithArgs("sales", "orders").
+		WillReturnRows(sqlmock.NewRows([]string{"object_id", "create_date"}).AddRow(int64(31), "2026-01-01T00:02:00"))
+	mock.ExpectCommit()
+	mock.ExpectExec(`DROP TABLE \[_bruin_staging\]\.\[orders_stg\]$`).WillReturnResult(sqlmock.NewResult(0, 0))
+
+	err = dest.SwapTable(t.Context(), destination.SwapOptions{
+		StagingTable:                  "_bruin_staging.orders_stg",
+		TargetTable:                   "WH.sales.orders",
+		CDCExpectedIncarnation:        destination.CDCTargetKey("wh", "11", "2026-01-01T00:00:00"),
+		CDCExpectedStagingIncarnation: gotStaging,
+		CDCExpectedResultIncarnation:  gotResult,
+	})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestCDCTargetIncarnationKeysWarehouseCaseVariantsAlike(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	for range 2 {
+		mock.ExpectQuery(`FROM sys\.tables`).WithArgs("sales", "orders").
+			WillReturnRows(sqlmock.NewRows([]string{"object_id", "create_date"}).AddRow(int64(31), "2026-01-01T00:02:00"))
+	}
+
+	dest := &FabricDestination{db: db, database: "wh"}
+	threePart, _, err := dest.CDCTargetIncarnation(t.Context(), "WH.sales.orders")
+	require.NoError(t, err)
+	twoPart, _, err := dest.CDCTargetIncarnation(t.Context(), "sales.orders")
+	require.NoError(t, err)
+	assert.Equal(t, twoPart, threePart)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
