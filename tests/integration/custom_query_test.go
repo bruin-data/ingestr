@@ -426,6 +426,51 @@ func TestCustomQuery_DuckDBToSQLite(t *testing.T) {
 	}
 }
 
+// A query that stops returning rows empties the destination on replace, as the same table read does. The other
+// strategies have nothing to load and leave it alone.
+func TestCustomQuery_EmptyResult_DuckDB(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+
+	for _, tt := range []struct {
+		name      string
+		strategy  config.IncrementalStrategy
+		full      bool
+		wantAfter int
+	}{
+		{name: "replace", strategy: config.StrategyReplace, wantAfter: 0},
+		{name: "append with full refresh", strategy: config.StrategyAppend, full: true, wantAfter: 0},
+		{name: "append", strategy: config.StrategyAppend, wantAfter: 100},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			sourcePath := filepath.Join(tmpDir, "source.duckdb")
+			destPath := filepath.Join(tmpDir, "dest.duckdb")
+			setupDuckDBCustomQueryData(t, sourcePath)
+
+			run := func(where string, full bool) {
+				cfg := &config.IngestConfig{
+					SourceURI:           fmt.Sprintf("duckdb:///%s", sourcePath),
+					SourceTable:         "query:SELECT id, name, price FROM products" + where,
+					DestURI:             fmt.Sprintf("duckdb:///%s", destPath),
+					DestTable:           "main.products",
+					IncrementalStrategy: tt.strategy,
+					FullRefresh:         full,
+				}
+				require.NoError(t, cfg.Validate())
+				require.NoError(t, pipeline.New(cfg).Run(context.Background()))
+			}
+
+			run("", false)
+			require.Equal(t, 100, readDuckDBRowCount(t, destPath, "main.products"))
+
+			run(" WHERE id < 0", tt.full)
+			require.Equal(t, tt.wantAfter, readDuckDBRowCount(t, destPath, "main.products"))
+		})
+	}
+}
+
 func TestCustomQuery_MySQLToSQLite(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
