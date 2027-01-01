@@ -933,9 +933,31 @@ func TestBuildMultiRowInsertSQL(t *testing.T) {
 }
 
 func TestBuildLoadDataSQL(t *testing.T) {
-	got := buildLoadDataSQL("analytics.users", []string{"`id`", "`name`"}, "ingestr_load_1")
+	got := buildLoadDataSQL("analytics.users", []string{"`id`", "`name`"}, []bool{false, false}, "ingestr_load_1")
 	want := "LOAD DATA LOCAL INFILE 'Reader::ingestr_load_1' INTO TABLE `analytics`.`users` FIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\' LINES TERMINATED BY '\\n' (`id`, `name`)"
 	assert.Equal(t, want, got)
+}
+
+func TestBuildLoadDataSQLReadsBinaryColumnsAsHex(t *testing.T) {
+	got := buildLoadDataSQL("files", []string{"`id`", "`body`", "`hash`"}, []bool{false, true, true}, "ingestr_load_1")
+	want := "LOAD DATA LOCAL INFILE 'Reader::ingestr_load_1' INTO TABLE `files` FIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\' LINES TERMINATED BY '\\n' (`id`, @ingestr_hex_1, @ingestr_hex_2) SET `body` = UNHEX(@ingestr_hex_1), `hash` = UNHEX(@ingestr_hex_2)"
+	assert.Equal(t, want, got)
+}
+
+func TestWriteRecordBatchTSVWritesBinaryAsHex(t *testing.T) {
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrow.NewSchema([]arrow.Field{
+		{Name: "name", Type: arrow.BinaryTypes.String},
+		{Name: "body", Type: arrow.BinaryTypes.Binary, Nullable: true},
+	}, nil))
+	defer builder.Release()
+	builder.Field(0).(*array.StringBuilder).AppendValues([]string{"é", "empty", "null"}, nil)
+	builder.Field(1).(*array.BinaryBuilder).AppendValues([][]byte{{0xe2, '\t', 0xff}, {}, nil}, []bool{true, true, false})
+	record := builder.NewRecordBatch()
+	defer record.Release()
+
+	var got strings.Builder
+	assert.NoError(t, writeRecordBatchTSV(&got, record))
+	assert.Equal(t, "é\te209ff\nempty\t\nnull\t\\N\n", got.String())
 }
 
 func TestMapDataTypeToMySQLStringLength(t *testing.T) {

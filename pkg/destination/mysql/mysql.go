@@ -653,8 +653,10 @@ func (d *MySQLDestination) writeRecordBatchLoadData(ctx context.Context, record 
 	}
 
 	colNames := make([]string, numCols)
+	binaryCols := make([]bool, numCols)
 	for i := 0; i < numCols; i++ {
 		colNames[i] = quoteColumn(record.Schema().Field(i).Name)
+		binaryCols[i] = isBinaryColumn(record.Column(i))
 	}
 
 	handlerName := fmt.Sprintf("ingestr_load_%d", atomic.AddUint64(&mysqlLoadDataReaderID, 1))
@@ -668,7 +670,7 @@ func (d *MySQLDestination) writeRecordBatchLoadData(ctx context.Context, record 
 		return 0, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 
-	loadSQL := buildLoadDataSQL(table, colNames, handlerName)
+	loadSQL := buildLoadDataSQL(table, colNames, binaryCols, handlerName)
 	if _, err := tx.ExecContext(ctx, loadSQL); err != nil {
 		config.LogFailedQuery(loadSQL, err)
 		_ = tx.Rollback()
@@ -705,13 +707,38 @@ func buildMultiRowInsertSQL(table string, colNames []string, rows int) string {
 	)
 }
 
-func buildLoadDataSQL(table string, colNames []string, handlerName string) string {
-	return fmt.Sprintf(
+// buildLoadDataSQL reads binary columns as hex. MySQL decodes every field of the
+// input in the database's character set, and rejects bytes that are not valid
+// in it even when they are meant for a BLOB.
+func buildLoadDataSQL(table string, colNames []string, binaryCols []bool, handlerName string) string {
+	fields := make([]string, len(colNames))
+	var assignments []string
+	for i, name := range colNames {
+		fields[i] = name
+		if binaryCols[i] {
+			fields[i] = fmt.Sprintf("@ingestr_hex_%d", i)
+			assignments = append(assignments, fmt.Sprintf("%s = UNHEX(%s)", name, fields[i]))
+		}
+	}
+
+	loadSQL := fmt.Sprintf(
 		"LOAD DATA LOCAL INFILE %s INTO TABLE %s FIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\' LINES TERMINATED BY '\\n' (%s)",
 		quoteStringLiteral("Reader::"+handlerName),
 		quoteTable(table),
-		strings.Join(colNames, ", "),
+		strings.Join(fields, ", "),
 	)
+	if len(assignments) > 0 {
+		loadSQL += " SET " + strings.Join(assignments, ", ")
+	}
+	return loadSQL
+}
+
+func isBinaryColumn(col arrow.Array) bool {
+	if extension, ok := col.(array.ExtensionArray); ok {
+		return isBinaryColumn(extension.Storage())
+	}
+	_, ok := col.(*array.Binary)
+	return ok
 }
 
 func quoteStringLiteral(s string) string {
@@ -742,7 +769,15 @@ func writeRecordBatchTSV(w io.Writer, record arrow.RecordBatch) error {
 					return err
 				}
 			}
-			if err := writeLoadDataField(w, extractValue(record.Column(colIdx), int(rowIdx))); err != nil {
+			col := record.Column(colIdx)
+			value := extractValue(col, int(rowIdx))
+			if data, ok := value.([]byte); ok && isBinaryColumn(col) {
+				if _, err := hex.NewEncoder(w).Write(data); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := writeLoadDataField(w, value); err != nil {
 				return err
 			}
 		}
