@@ -499,6 +499,91 @@ func TestDateRange_WithValues(t *testing.T) {
 	assert.Equal(t, time.December, dr.end.Month())
 }
 
+func TestReadAnalytics_PropagatesFetchErrors(t *testing.T) {
+	start := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr string
+	}{
+		{
+			name:    "HTTP error status",
+			status:  http.StatusInternalServerError,
+			body:    `{"errors": [{"message": "boom"}]}`,
+			wantErr: "status 500",
+		},
+		{
+			name:    "GraphQL errors without data",
+			status:  http.StatusOK,
+			body:    `{"errors": [{"message": "unauthorized"}]}`,
+			wantErr: "graphql errors",
+		},
+		{
+			name:    "Data is not a JSON object",
+			status:  http.StatusOK,
+			body:    `{"data": "not-an-object"}`,
+			wantErr: "failed to parse analytics",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			s := &FirefliesSource{client: ingestrhttp.New(ingestrhttp.WithBaseURL(srv.URL))}
+			results, err := s.read(context.Background(), "analytics", source.ReadOptions{IntervalStart: &start, IntervalEnd: &end})
+			require.NoError(t, err)
+
+			var readErr error
+			for res := range results {
+				if res.Err != nil {
+					readErr = res.Err
+				} else if res.Batch != nil {
+					res.Batch.Release()
+				}
+			}
+			require.Error(t, readErr)
+			assert.Contains(t, readErr.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestReadAnalytics_Success(t *testing.T) {
+	start := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"data": map[string]interface{}{
+				"analytics": map[string]interface{}{"team": map[string]interface{}{}, "users": []interface{}{}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	s := &FirefliesSource{client: ingestrhttp.New(ingestrhttp.WithBaseURL(srv.URL))}
+	results, err := s.read(context.Background(), "analytics", source.ReadOptions{IntervalStart: &start, IntervalEnd: &end})
+	require.NoError(t, err)
+
+	var rows int64
+	for res := range results {
+		require.NoError(t, res.Err)
+		require.NotNil(t, res.Batch)
+		rows += res.Batch.NumRows()
+		res.Batch.Release()
+	}
+	assert.Equal(t, int64(1), rows)
+}
+
 func TestFirefliesByteCap(t *testing.T) {
 	wide := strings.Repeat("x", 2048)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

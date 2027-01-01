@@ -1354,13 +1354,13 @@ func (s *FirefliesSource) readAnalytics(ctx context.Context, table string, opts 
 				data, err := s.executeGraphQL(ctx, analyticsQuery, variables)
 				if err != nil {
 					config.Debug("[FIREFLIES] Error fetching analytics chunk: %v", err)
-					resultChan <- fetchResult{index: job.index}
+					resultChan <- fetchResult{err: fmt.Errorf("failed to fetch analytics chunk %d: %w", job.index, err), index: job.index}
 					continue
 				}
 
 				var result map[string]interface{}
 				if err := json.Unmarshal(data, &result); err != nil {
-					resultChan <- fetchResult{index: job.index}
+					resultChan <- fetchResult{err: fmt.Errorf("failed to parse analytics response for chunk %d: %w", job.index, err), index: job.index}
 					continue
 				}
 
