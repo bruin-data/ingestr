@@ -262,10 +262,10 @@ func (s *NotionSource) readAll(ctx context.Context, databases []notionDatabase, 
 		var wg sync.WaitGroup
 
 		for _, db := range databases {
-			select {
-			case <-workerCtx.Done():
-				return
-			default:
+			// Stop starting reads, but still wait for the running ones below:
+			// they send on results, which closes when this function returns.
+			if workerCtx.Err() != nil {
+				break
 			}
 
 			wg.Add(1)
@@ -277,11 +277,9 @@ func (s *NotionSource) readAll(ctx context.Context, databases []notionDatabase, 
 
 				config.Debug("[notion] reading database %s (%s)", db.name, db.id)
 				if err := s.queryDatabase(workerCtx, db.id, opts, results); err != nil {
+					// Before cancel, or the error itself could be dropped.
+					source.SendResult(workerCtx, results, source.RecordBatchResult{Err: fmt.Errorf("failed to read database %s (%s): %w", db.name, db.id, err)})
 					cancel()
-					select {
-					case results <- source.RecordBatchResult{Err: fmt.Errorf("failed to read database %s (%s): %w", db.name, db.id, err)}:
-					case <-workerCtx.Done():
-					}
 				}
 			}(db)
 		}
@@ -298,7 +296,7 @@ func (s *NotionSource) read(ctx context.Context, databaseID string, opts source.
 	go func() {
 		defer close(results)
 		if err := s.queryDatabase(ctx, databaseID, opts, results); err != nil {
-			results <- source.RecordBatchResult{Err: err}
+			source.SendResult(ctx, results, source.RecordBatchResult{Err: err})
 		}
 	}()
 
@@ -319,7 +317,9 @@ func (s *NotionSource) queryDatabase(ctx context.Context, databaseID string, opt
 		if err != nil {
 			return fmt.Errorf("failed to convert notion results to Arrow: %w", err)
 		}
-		results <- source.RecordBatchResult{Batch: record}
+		if !source.SendResult(ctx, results, source.RecordBatchResult{Batch: record}) {
+			return ctx.Err()
+		}
 		totalSent += len(items)
 		config.Debug("[notion] flushed %d pages from database %s (total: %d)", len(items), databaseID, totalSent)
 		items = nil
