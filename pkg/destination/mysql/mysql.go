@@ -47,6 +47,11 @@ const (
 
 var mysqlLoadDataReaderID uint64
 
+// LOCAL downgrades data errors, such as duplicate keys, to warnings. INSERT
+// raises the ones the session's sql_mode treats as errors, so a batch that loads
+// with warnings is rolled back and written again with INSERT.
+var errLoadDataWarnings = errors.New("LOAD DATA LOCAL INFILE reported warnings")
+
 type mysqlManagedCDCRunLease struct {
 	conn        *sql.Conn
 	name        string
@@ -541,6 +546,8 @@ func (d *MySQLDestination) writeSequential(ctx context.Context, records <-chan s
 
 	config.Debug("[MYSQL] Starting sequential write to %s", opts.Table)
 
+	useLoadData := d.useLoadData
+
 	for result := range records {
 		if result.Err != nil {
 			if result.Batch != nil {
@@ -555,8 +562,16 @@ func (d *MySQLDestination) writeSequential(ctx context.Context, records <-chan s
 		}
 
 		batchNum++
+		if batchNum == 1 && useLoadData {
+			var err error
+			// A load with warnings is rolled back, which only transactional tables allow.
+			if useLoadData, err = d.isTransactionalTable(ctx, opts.Table); err != nil {
+				record.Release()
+				return err
+			}
+		}
 		startBatch := time.Now()
-		rows, err := d.writeRecordBatch(ctx, record, opts.Table)
+		rows, err := d.writeRecordBatch(ctx, record, opts.Table, useLoadData)
 		record.Release()
 		if err != nil {
 			return fmt.Errorf("failed to write batch %d: %w", batchNum, err)
@@ -573,14 +588,18 @@ func (d *MySQLDestination) writeSequential(ctx context.Context, records <-chan s
 	return nil
 }
 
-func (d *MySQLDestination) writeRecordBatch(ctx context.Context, record arrow.RecordBatch, table string) (int64, error) {
-	if d.useLoadData {
+func (d *MySQLDestination) writeRecordBatch(ctx context.Context, record arrow.RecordBatch, table string, useLoadData bool) (int64, error) {
+	if useLoadData {
 		rows, err := d.writeRecordBatchLoadData(ctx, record, table)
 		if err == nil {
 			return rows, nil
 		}
 		if isLoadDataLocalDisabledError(err) {
 			output.Warnf("[WARNING] MySQL LOAD DATA LOCAL INFILE is unavailable (%v); falling back to multi-row INSERT for this batch\n", err)
+			return d.writeRecordBatchInsert(ctx, record, table)
+		}
+		if errors.Is(err, errLoadDataWarnings) {
+			config.Debug("[MYSQL] %v; retrying this batch with multi-row INSERT", err)
 			return d.writeRecordBatchInsert(ctx, record, table)
 		}
 		return rows, err
@@ -653,8 +672,11 @@ func (d *MySQLDestination) writeRecordBatchLoadData(ctx context.Context, record 
 	}
 
 	colNames := make([]string, numCols)
+	binaryCols := make([]bool, numCols)
 	for i := 0; i < numCols; i++ {
-		colNames[i] = quoteColumn(record.Schema().Field(i).Name)
+		field := record.Schema().Field(i)
+		colNames[i] = quoteColumn(field.Name)
+		binaryCols[i] = isBinaryType(field.Type)
 	}
 
 	handlerName := fmt.Sprintf("ingestr_load_%d", atomic.AddUint64(&mysqlLoadDataReaderID, 1))
@@ -668,11 +690,22 @@ func (d *MySQLDestination) writeRecordBatchLoadData(ctx context.Context, record 
 		return 0, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 
-	loadSQL := buildLoadDataSQL(table, colNames, handlerName)
+	loadSQL := buildLoadDataSQL(table, colNames, binaryCols, handlerName)
 	if _, err := tx.ExecContext(ctx, loadSQL); err != nil {
 		config.LogFailedQuery(loadSQL, err)
 		_ = tx.Rollback()
 		return 0, fmt.Errorf("failed to load rows with LOAD DATA LOCAL INFILE: %w", err)
+	}
+	var warnings int64
+	if err := tx.QueryRowContext(ctx, "SELECT @@warning_count").Scan(&warnings); err != nil {
+		_ = tx.Rollback()
+		return 0, fmt.Errorf("failed to read LOAD DATA LOCAL INFILE warning count: %w", err)
+	}
+	if warnings > 0 {
+		if err := tx.Rollback(); err != nil {
+			return 0, fmt.Errorf("failed to roll back LOAD DATA LOCAL INFILE: %w", err)
+		}
+		return 0, fmt.Errorf("%w (%d)", errLoadDataWarnings, warnings)
 	}
 	if err := ctx.Err(); err != nil {
 		_ = tx.Rollback()
@@ -683,6 +716,22 @@ func (d *MySQLDestination) writeRecordBatchLoadData(ctx context.Context, record 
 	}
 
 	return numRows, nil
+}
+
+func (d *MySQLDestination) isTransactionalTable(ctx context.Context, table string) (bool, error) {
+	database, tableName := splitDatabaseTable(table)
+	if database == "" {
+		database = d.database
+	}
+	var transactional bool
+	if err := d.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM information_schema.tables t
+		JOIN information_schema.engines e ON e.engine = t.engine
+		WHERE t.table_schema = ? AND t.table_name = ? AND e.transactions = 'YES')`,
+		database, tableName).Scan(&transactional); err != nil {
+		return false, fmt.Errorf("failed to read storage engine of table %s: %w", table, err)
+	}
+	return transactional, nil
 }
 
 func buildMultiRowInsertSQL(table string, colNames []string, rows int) string {
@@ -705,13 +754,36 @@ func buildMultiRowInsertSQL(table string, colNames []string, rows int) string {
 	)
 }
 
-func buildLoadDataSQL(table string, colNames []string, handlerName string) string {
-	return fmt.Sprintf(
-		"LOAD DATA LOCAL INFILE %s INTO TABLE %s FIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\' LINES TERMINATED BY '\\n' (%s)",
+// The input is declared as utf8mb4 because MySQL otherwise assumes the connected
+// database's default. Binary columns arrive as hex, since their bytes need not be
+// valid UTF-8.
+func buildLoadDataSQL(table string, colNames []string, binaryCols []bool, handlerName string) string {
+	fields := slices.Clone(colNames)
+	var assignments []string
+	for i, isBinary := range binaryCols {
+		if isBinary {
+			fields[i] = fmt.Sprintf("@ingestr_hex_%d", i)
+			assignments = append(assignments, fmt.Sprintf("%s = UNHEX(%s)", colNames[i], fields[i]))
+		}
+	}
+
+	loadSQL := fmt.Sprintf(
+		"LOAD DATA LOCAL INFILE %s INTO TABLE %s CHARACTER SET utf8mb4 FIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\' LINES TERMINATED BY '\\n' (%s)",
 		quoteStringLiteral("Reader::"+handlerName),
 		quoteTable(table),
-		strings.Join(colNames, ", "),
+		strings.Join(fields, ", "),
 	)
+	if len(assignments) > 0 {
+		loadSQL += " SET " + strings.Join(assignments, ", ")
+	}
+	return loadSQL
+}
+
+func isBinaryType(dataType arrow.DataType) bool {
+	if ext, ok := dataType.(arrow.ExtensionType); ok {
+		dataType = ext.StorageType()
+	}
+	return dataType.ID() == arrow.BINARY
 }
 
 func quoteStringLiteral(s string) string {
@@ -759,7 +831,8 @@ func writeLoadDataField(w io.Writer, value interface{}) error {
 		_, err := io.WriteString(w, `\N`)
 		return err
 	case []byte:
-		return writeEscapedLoadDataBytes(w, v)
+		_, err := io.WriteString(w, hex.EncodeToString(v))
+		return err
 	case string:
 		return writeEscapedLoadDataString(w, v)
 	case int:

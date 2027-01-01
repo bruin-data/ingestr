@@ -933,8 +933,8 @@ func TestBuildMultiRowInsertSQL(t *testing.T) {
 }
 
 func TestBuildLoadDataSQL(t *testing.T) {
-	got := buildLoadDataSQL("analytics.users", []string{"`id`", "`name`"}, "ingestr_load_1")
-	want := "LOAD DATA LOCAL INFILE 'Reader::ingestr_load_1' INTO TABLE `analytics`.`users` FIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\' LINES TERMINATED BY '\\n' (`id`, `name`)"
+	got := buildLoadDataSQL("analytics.users", []string{"`id`", "`avatar`", "`name`"}, []bool{false, true, false}, "ingestr_load_1")
+	want := "LOAD DATA LOCAL INFILE 'Reader::ingestr_load_1' INTO TABLE `analytics`.`users` CHARACTER SET utf8mb4 FIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\' LINES TERMINATED BY '\\n' (`id`, @ingestr_hex_1, `name`) SET `avatar` = UNHEX(@ingestr_hex_1)"
 	assert.Equal(t, want, got)
 }
 
@@ -952,7 +952,7 @@ func TestWriteLoadDataFieldEscaping(t *testing.T) {
 	}{
 		{name: "null", value: nil, want: `\N`},
 		{name: "string escapes", value: "a\tb\nc\rd\\e\x00\x1a", want: `a\tb\nc\rd\\e\0\Z`},
-		{name: "bytes escapes", value: []byte("bytes\tvalue"), want: `bytes\tvalue`},
+		{name: "bytes as hex", value: []byte("\xff\t\\"), want: "ff095c"},
 		{name: "integer", value: int64(42), want: "42"},
 		{name: "float", value: 12.5, want: "12.5"},
 	}
