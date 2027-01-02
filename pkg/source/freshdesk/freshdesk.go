@@ -27,6 +27,10 @@ const (
 	maxPages = 300
 )
 
+// Without updated_since, Freshdesk only returns tickets created in the past 30 days.
+// This date predates Freshdesk itself, so it covers every ticket.
+var defaultTicketsUpdatedSince = time.Date(2010, 1, 1, 0, 0, 0, 0, time.UTC)
+
 var supportedTables = []string{
 	"tickets",
 	"agents",
@@ -454,6 +458,9 @@ func (s *FreshdeskSource) readTicketsSearch(ctx context.Context, query string, o
 
 func (s *FreshdeskSource) readTickets(ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
 	config.Debug("[FRESHDESK] reading tickets")
+	if opts.IntervalStart == nil {
+		opts.IntervalStart = &defaultTicketsUpdatedSince
+	}
 	return s.paginateAndSend(ctx, "/api/v2/tickets", "tickets", true, opts, results, map[string]string{"include": "description"})
 }
 

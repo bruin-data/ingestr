@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	httpclient "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/source"
@@ -221,6 +222,81 @@ func TestJsonUseNumber(t *testing.T) {
 		err := jsonUseNumber(data, &result)
 		require.Error(t, err)
 	})
+}
+
+func TestFreshdeskUpdatedSince(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.AddDate(0, 0, -90)
+	recent := now.AddDate(0, 0, -5)
+	start := now.AddDate(0, 0, -10)
+
+	tests := []struct {
+		name             string
+		table            string
+		intervalStart    *time.Time
+		wantUpdatedSince string
+		wantRows         int64
+	}{
+		{name: "tickets without interval start", table: "tickets", wantUpdatedSince: "2010-01-01T00:00:00Z", wantRows: 2},
+		{name: "tickets with interval start", table: "tickets", intervalStart: &start, wantUpdatedSince: start.Format(time.RFC3339), wantRows: 1},
+		{name: "contacts without interval start", table: "contacts", wantRows: 2},
+		{name: "contacts with interval start", table: "contacts", intervalStart: &start, wantUpdatedSince: start.Format(time.RFC3339), wantRows: 1},
+		{name: "companies without interval start", table: "companies", wantRows: 2},
+		{name: "companies with interval start", table: "companies", intervalStart: &start, wantUpdatedSince: start.Format(time.RFC3339), wantRows: 1},
+		{name: "agents without interval start", table: "agents", wantRows: 2},
+		{name: "agents with interval start", table: "agents", intervalStart: &start, wantRows: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotUpdatedSince string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotUpdatedSince = r.URL.Query().Get("updated_since")
+
+				// Mirrors Freshdesk: tickets default to the past 30 days, the other endpoints to everything.
+				var since time.Time
+				if r.URL.Path == "/api/v2/tickets" {
+					since = now.AddDate(0, 0, -30)
+				}
+				if gotUpdatedSince != "" {
+					parsed, err := time.Parse(time.RFC3339, gotUpdatedSince)
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					since = parsed
+				}
+
+				items := []map[string]interface{}{}
+				for i, ts := range []time.Time{recent, old} {
+					if !ts.Before(since) {
+						items = append(items, map[string]interface{}{
+							"id":         i + 1,
+							"created_at": ts.Format(time.RFC3339),
+							"updated_at": ts.Format(time.RFC3339),
+						})
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(items)
+			}))
+			defer srv.Close()
+
+			s := &FreshdeskSource{client: httpclient.New(httpclient.WithBaseURL(srv.URL))}
+			results, err := s.read(context.Background(), tt.table, "", source.ReadOptions{IntervalStart: tt.intervalStart})
+			require.NoError(t, err)
+
+			var rows int64
+			for res := range results {
+				require.NoError(t, res.Err)
+				rows += res.Batch.NumRows()
+				res.Batch.Release()
+			}
+
+			assert.Equal(t, tt.wantUpdatedSince, gotUpdatedSince)
+			assert.Equal(t, tt.wantRows, rows)
+		})
+	}
 }
 
 // TestFreshdeskByteCap proves the MaxBatchBytes flush loop in paginateAndSend: with
