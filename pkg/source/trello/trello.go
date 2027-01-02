@@ -219,7 +219,7 @@ func (s *TrelloSource) read(ctx context.Context, table string, opts source.ReadO
 		}
 
 		if err != nil {
-			results <- source.RecordBatchResult{Err: err}
+			results <- source.RecordBatchResult{Err: httpclient.RedactError(httpclient.RedactError(err, s.apiKey), s.token)}
 		}
 	}()
 

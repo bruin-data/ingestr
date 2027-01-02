@@ -62,6 +62,7 @@ var vatFields = []schema.Column{
 
 type Source struct {
 	client *ingestrhttp.Client
+	apiKey string
 	now    func() time.Time
 }
 
@@ -83,6 +84,7 @@ func (s *Source) Connect(ctx context.Context, uri string) error {
 	if apiKey == "" {
 		return fmt.Errorf("unirate URI needs an api_key parameter: unirate://?api_key=<key> (free keys at https://unirateapi.com)")
 	}
+	s.apiKey = apiKey
 
 	s.client = ingestrhttp.New(
 		ingestrhttp.WithBaseURL(baseURL),
@@ -218,7 +220,7 @@ func (s *Source) read(ctx context.Context, table, base string, opts source.ReadO
 		}
 
 		if err != nil {
-			results <- source.RecordBatchResult{Err: err}
+			results <- source.RecordBatchResult{Err: ingestrhttp.RedactError(err, s.apiKey)}
 		}
 	}()
 
