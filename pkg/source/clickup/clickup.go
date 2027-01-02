@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -436,6 +437,55 @@ func (s *ClickUpSource) readLists(ctx context.Context, opts source.ReadOptions, 
 	return nil
 }
 
+// isUnavailableResponse reports whether ClickUp answered that the token has no access to this
+// one workspace, space, folder or list. Other statuses (invalid token, rate limit, server) say
+// nothing about the item and must fail the load. ClickUp returns 401 both for an invalid token
+// and for "Team not authorized", so those are told apart by the error code, see
+// https://developer.clickup.com/docs/common_errors
+func isUnavailableResponse(resp *ingestrhttp.Response) bool {
+	switch resp.StatusCode() {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound:
+		return true
+	case http.StatusUnauthorized:
+		var body struct {
+			Code string `json:"ECODE"`
+		}
+		if err := json.Unmarshal(resp.Body(), &body); err != nil {
+			return false
+		}
+		code, err := strconv.Atoi(strings.TrimPrefix(body.Code, "OAUTH_"))
+		if err != nil {
+			return false
+		}
+		return code == 23 || code == 26 || code == 27 || (code >= 29 && code <= 45)
+	default:
+		return false
+	}
+}
+
+func (s *ClickUpSource) fetchChildren(ctx context.Context, endpoint, key string) ([]interface{}, error) {
+	resp, err := s.client.R(ctx).Get(endpoint)
+	if err != nil {
+		return nil, err
+	}
+
+	if !resp.IsSuccess() {
+		if isUnavailableResponse(resp) {
+			config.Debug("[ClickUp] %s returned status %d, skipping", endpoint, resp.StatusCode())
+			return nil, nil
+		}
+		return nil, fmt.Errorf("clickup API %s returned status %d: %s", endpoint, resp.StatusCode(), resp.String())
+	}
+
+	var body map[string]interface{}
+	if err := json.Unmarshal(resp.Body(), &body); err != nil {
+		return nil, fmt.Errorf("failed to parse %s response: %w", endpoint, err)
+	}
+
+	children, _ := body[key].([]interface{})
+	return children, nil
+}
+
 func (s *ClickUpSource) getSpaceIDs(ctx context.Context) ([]string, error) {
 	teamIDs, err := s.getTeamIDs(ctx)
 	if err != nil {
@@ -451,23 +501,9 @@ func (s *ClickUpSource) getSpaceIDs(ctx context.Context) ([]string, error) {
 		}
 
 		endpoint := fmt.Sprintf("/team/%s/space", teamID)
-		resp, err := s.client.R(ctx).Get(endpoint)
+		spacesRaw, err := s.fetchChildren(ctx, endpoint, "spaces")
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch spaces for team %s: %w", teamID, err)
-		}
-
-		if !resp.IsSuccess() {
-			continue
-		}
-
-		var body map[string]interface{}
-		if err := json.Unmarshal(resp.Body(), &body); err != nil {
-			continue
-		}
-
-		spacesRaw, ok := body["spaces"].([]interface{})
-		if !ok {
-			continue
 		}
 
 		for _, s := range spacesRaw {
@@ -498,43 +534,22 @@ func (s *ClickUpSource) getAllLists(ctx context.Context) ([]map[string]interface
 
 		// folderless lists
 		endpoint := fmt.Sprintf("/space/%s/list", spaceID)
-		resp, err := s.client.R(ctx).Get(endpoint)
+		listsRaw, err := s.fetchChildren(ctx, endpoint, "lists")
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch folderless lists for space %s: %w", spaceID, err)
 		}
 
-		if resp.IsSuccess() {
-			var body map[string]interface{}
-			if err := json.Unmarshal(resp.Body(), &body); err == nil {
-				if listsRaw, ok := body["lists"].([]interface{}); ok {
-					for _, l := range listsRaw {
-						if list, ok := l.(map[string]interface{}); ok {
-							allLists = append(allLists, list)
-						}
-					}
-				}
+		for _, l := range listsRaw {
+			if list, ok := l.(map[string]interface{}); ok {
+				allLists = append(allLists, list)
 			}
 		}
 
 		// lists inside folders
 		folderEndpoint := fmt.Sprintf("/space/%s/folder", spaceID)
-		resp, err = s.client.R(ctx).Get(folderEndpoint)
+		foldersRaw, err := s.fetchChildren(ctx, folderEndpoint, "folders")
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch folders for space %s: %w", spaceID, err)
-		}
-
-		if !resp.IsSuccess() {
-			continue
-		}
-
-		var folderBody map[string]interface{}
-		if err := json.Unmarshal(resp.Body(), &folderBody); err != nil {
-			continue
-		}
-
-		foldersRaw, ok := folderBody["folders"].([]interface{})
-		if !ok {
-			continue
 		}
 
 		for _, f := range foldersRaw {
@@ -555,23 +570,9 @@ func (s *ClickUpSource) getAllLists(ctx context.Context) ([]map[string]interface
 			}
 
 			listEndpoint := fmt.Sprintf("/folder/%s/list", folderID)
-			resp, err := s.client.R(ctx).Get(listEndpoint)
+			listsRaw, err := s.fetchChildren(ctx, listEndpoint, "lists")
 			if err != nil {
 				return nil, fmt.Errorf("failed to fetch lists for folder %s: %w", folderID, err)
-			}
-
-			if !resp.IsSuccess() {
-				continue
-			}
-
-			var listBody map[string]interface{}
-			if err := json.Unmarshal(resp.Body(), &listBody); err != nil {
-				continue
-			}
-
-			listsRaw, ok := listBody["lists"].([]interface{})
-			if !ok {
-				continue
 			}
 
 			for _, l := range listsRaw {
@@ -655,8 +656,11 @@ func (s *ClickUpSource) readTasks(ctx context.Context, opts source.ReadOptions, 
 			}
 
 			if !resp.IsSuccess() {
-				config.Debug("[ClickUp] List %s returned status %d, skipping", listID, resp.StatusCode())
-				break
+				if isUnavailableResponse(resp) {
+					config.Debug("[ClickUp] List %s returned status %d, skipping", listID, resp.StatusCode())
+					break
+				}
+				return fmt.Errorf("clickup API %s returned status %d: %s", endpoint, resp.StatusCode(), resp.String())
 			}
 
 			var body map[string]interface{}
