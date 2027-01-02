@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -201,6 +202,23 @@ func TestAPIErrors(t *testing.T) {
 		assert.Contains(t, err.Error(), c.want)
 		assert.NotContains(t, err.Error(), "test-key", "the API key never appears in errors")
 	}
+}
+
+func TestReadConnectionErrorRedactsAPIKey(t *testing.T) {
+	const apiKey = "secret-key/with+symbols="
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	deadURL := srv.URL
+	srv.Close()
+
+	s := New()
+	require.NoError(t, s.Connect(context.Background(), "unirate://?"+url.Values{"api_key": {apiKey}}.Encode()))
+	defer func() { _ = s.Close(context.Background()) }()
+	s.client.Resty().SetBaseURL(deadURL + "/").SetRetryCount(0)
+
+	_, err := readAll(t, s, "currencies")
+	require.ErrorContains(t, err, "unirate request to api/currencies failed")
+	assert.NotContains(t, err.Error(), apiKey)
+	assert.NotContains(t, err.Error(), url.QueryEscape(apiKey))
 }
 
 func TestGetTable_Strategies(t *testing.T) {

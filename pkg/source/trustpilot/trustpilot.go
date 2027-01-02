@@ -131,7 +131,7 @@ func (s *TrustpilotSource) read(ctx context.Context, table string, opts source.R
 		}
 
 		if err != nil {
-			results <- source.RecordBatchResult{Err: err}
+			results <- source.RecordBatchResult{Err: httpclient.RedactError(err, s.apiKey)}
 		}
 	}()
 

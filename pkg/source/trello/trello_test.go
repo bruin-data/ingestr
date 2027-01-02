@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -297,5 +298,42 @@ func TestTrelloByteCap(t *testing.T) {
 	}
 	if offR != onR || offR != 50 {
 		t.Fatalf("row mismatch off=%d on=%d", offR, onR)
+	}
+}
+
+func TestReadConnectionErrorRedactsCredentials(t *testing.T) {
+	const apiKey = "secret-key/with+symbols="
+	const token = "secret-token/with+symbols="
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	deadURL := srv.URL
+	srv.Close()
+
+	s := NewTrelloSource()
+	uri := "trello://?" + url.Values{"api_key": {apiKey}, "token": {token}}.Encode()
+	if err := s.Connect(context.Background(), uri); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close(context.Background()) }()
+	s.client.Resty().SetBaseURL(deadURL).SetRetryCount(0)
+
+	results, err := s.read(context.Background(), "boards", source.ReadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var readErr error
+	for res := range results {
+		if res.Err != nil {
+			readErr = res.Err
+		} else {
+			res.Batch.Release()
+		}
+	}
+	if readErr == nil {
+		t.Fatal("expected connection error, got none")
+	}
+	for _, secret := range []string{apiKey, token} {
+		if strings.Contains(readErr.Error(), secret) || strings.Contains(readErr.Error(), url.QueryEscape(secret)) {
+			t.Fatalf("error leaks credential %q: %v", secret, readErr)
+		}
 	}
 }

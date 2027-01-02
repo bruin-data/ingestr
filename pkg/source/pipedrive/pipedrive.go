@@ -227,7 +227,7 @@ func (s *PipedriveSource) read(ctx context.Context, table string, opts source.Re
 		}
 
 		if err != nil {
-			results <- source.RecordBatchResult{Err: err}
+			results <- source.RecordBatchResult{Err: httpclient.RedactError(err, s.apiToken)}
 		}
 	}()
 

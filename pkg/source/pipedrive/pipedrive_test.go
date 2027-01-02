@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -202,5 +203,38 @@ func TestPipedriveByteCap(t *testing.T) {
 	}
 	if offR != onR || offR != 50 {
 		t.Fatalf("row mismatch off=%d on=%d", offR, onR)
+	}
+}
+
+func TestReadConnectionErrorRedactsAPIToken(t *testing.T) {
+	const apiToken = "secret-token/with+symbols="
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	deadURL := srv.URL
+	srv.Close()
+
+	s := NewPipedriveSource()
+	if err := s.Connect(context.Background(), "pipedrive://?"+url.Values{"api_token": {apiToken}}.Encode()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close(context.Background()) }()
+	s.client.Resty().SetBaseURL(deadURL).SetRetryCount(0)
+
+	results, err := s.read(context.Background(), "activity_types", source.ReadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var readErr error
+	for res := range results {
+		if res.Err != nil {
+			readErr = res.Err
+		} else {
+			res.Batch.Release()
+		}
+	}
+	if readErr == nil {
+		t.Fatal("expected connection error, got none")
+	}
+	if strings.Contains(readErr.Error(), apiToken) || strings.Contains(readErr.Error(), url.QueryEscape(apiToken)) {
+		t.Fatalf("error leaks api_token: %v", readErr)
 	}
 }
