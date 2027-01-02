@@ -35,6 +35,10 @@ const (
 	// Bounded concurrency for per-location fan-outs (e.g. cash_drawers). The
 	// shared HTTP rate limiter handles backpressure, so this just caps in-flight.
 	locationWorkers = 5
+
+	// Square defaults begin_time to one year ago for payments and refunds, which
+	// leaves out rows created before that. This date predates Square itself.
+	earliestBeginTime = "2009-01-01T00:00:00Z"
 )
 
 type tableReadFunc func(s *SquareSource, ctx context.Context, opts source.ReadOptions, results chan<- source.RecordBatchResult) error
@@ -434,6 +438,7 @@ func (s *SquareSource) readSearch(ctx context.Context, path, key string, baseBod
 func (s *SquareSource) readUpdatedRangeList(ctx context.Context, path, key string, opts source.ReadOptions, results chan<- source.RecordBatchResult) error {
 	baseQuery := map[string]string{
 		"limit":      strconv.Itoa(maxPageSize),
+		"begin_time": earliestBeginTime,
 		"sort_field": "UPDATED_AT",
 		"sort_order": "ASC",
 	}

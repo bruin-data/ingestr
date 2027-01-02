@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/bruin-data/ingestr/internal/config"
 	httpclient "github.com/bruin-data/ingestr/pkg/http"
 	"github.com/bruin-data/ingestr/pkg/source"
@@ -291,5 +292,85 @@ func TestSquareByteCap(t *testing.T) {
 	}
 	if offR != onR || offR != 50 {
 		t.Fatalf("row mismatch off=%d on=%d", offR, onR)
+	}
+}
+
+// TestPaymentsAndRefundsReadRowsOlderThanOneYear runs against a server that applies
+// Square's documented default for begin_time: one year ago, compared with created_at.
+func TestPaymentsAndRefundsReadRowsOlderThanOneYear(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	rows := []struct {
+		id               string
+		created, updated time.Time
+	}{
+		{"old", now.AddDate(-3, 0, 0), now.AddDate(-3, 0, 0)},
+		{"old-updated-recently", now.AddDate(-3, 0, 0), now.AddDate(0, 0, -2)},
+		{"recent", now.AddDate(0, 0, -20), now.AddDate(0, 0, -20)},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bound := func(name string, def time.Time) time.Time {
+			raw := r.URL.Query().Get(name)
+			if raw == "" {
+				return def
+			}
+			ts, err := time.Parse(time.RFC3339, raw)
+			if err != nil {
+				t.Errorf("%s = %q is not RFC 3339", name, raw)
+			}
+			return ts
+		}
+		createdFrom := bound("begin_time", now.AddDate(-1, 0, 0))
+		updatedFrom := bound("updated_at_begin_time", time.Time{})
+		updatedTo := bound("updated_at_end_time", now)
+
+		items := []map[string]interface{}{}
+		for _, row := range rows {
+			if row.created.Before(createdFrom) || row.updated.Before(updatedFrom) || row.updated.After(updatedTo) {
+				continue
+			}
+			items = append(items, map[string]interface{}{"id": row.id})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{strings.TrimPrefix(r.URL.Path, "/v2/"): items})
+	}))
+	defer srv.Close()
+
+	weekAgo := now.AddDate(0, 0, -7)
+	tests := []struct {
+		name       string
+		start, end *time.Time
+		want       string
+	}{
+		{"no interval", nil, nil, "old,old-updated-recently,recent"},
+		{"interval start", &weekAgo, nil, "old-updated-recently"},
+		{"interval end", nil, &weekAgo, "old,recent"},
+		{"interval start and end", &weekAgo, &now, "old-updated-recently"},
+	}
+
+	for _, table := range []string{"payments", "refunds"} {
+		for _, tt := range tests {
+			t.Run(table+"/"+tt.name, func(t *testing.T) {
+				s := &SquareSource{client: httpclient.New(httpclient.WithBaseURL(srv.URL))}
+				results, err := s.read(context.Background(), table, source.ReadOptions{IntervalStart: tt.start, IntervalEnd: tt.end})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var ids []string
+				for res := range results {
+					if res.Err != nil {
+						t.Fatal(res.Err)
+					}
+					col := res.Batch.Column(0).(array.ExtensionArray).Storage()
+					for i := 0; i < col.Len(); i++ {
+						ids = append(ids, strings.Trim(col.ValueStr(i), `"`))
+					}
+					res.Batch.Release()
+				}
+				if got := strings.Join(ids, ","); got != tt.want {
+					t.Errorf("read %q, want %q", got, tt.want)
+				}
+			})
+		}
 	}
 }
